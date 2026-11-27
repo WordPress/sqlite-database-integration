@@ -615,9 +615,10 @@ class WP_SQLite_Information_Schema_Builder {
 				$table_name,
 				$index_data['index_name'] ?? null
 			);
-			$referential_constraint_data = $this->supports_inline_references()
-				? $this->extract_referential_constraint_data( $column_node, $table_name )
-				: null;
+			$referential_constraint_data = $this->extract_referential_constraint_data(
+				$column_node,
+				$table_name
+			);
 			$key_column_usage_data       = $this->extract_key_column_usage_data(
 				$column_node,
 				$table_name,
@@ -1937,11 +1938,7 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @return array|null                 The referential constraint data as stored in information schema.
 	 */
 	private function extract_referential_constraint_data( WP_Parser_Node $node, string $table_name ): ?array {
-		if ( 'tableConstraintDef' !== $node->rule_name && ! $this->supports_inline_references() ) {
-			return null;
-		}
-
-		$references = $node->get_first_descendant_node( 'references' );
+		$references = $this->get_foreign_key_references( $node );
 		if ( null === $references ) {
 			return null;
 		}
@@ -2033,7 +2030,7 @@ class WP_SQLite_Information_Schema_Builder {
 	): array {
 		$is_primary = $node->get_first_descendant_token( WP_MySQL_Lexer::PRIMARY_SYMBOL );
 		$is_unique  = $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL );
-		$references = ( 'tableConstraintDef' === $node->rule_name || $this->supports_inline_references() ) ? $node->get_first_descendant_node( 'references' ) : null;
+		$references = $this->get_foreign_key_references( $node );
 		if ( null === $references && ! $is_primary && ! $is_unique ) {
 			return array();
 		}
@@ -3054,7 +3051,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return $this->get_value( $name_node->get_first_child_node( 'identifier' ) );
 		}
 
-		$foreign_key      = ( 'tableConstraintDef' === $node->rule_name || $this->supports_inline_references() ) ? $node->get_first_descendant_node( 'references' ) : null;
+		$foreign_key      = $this->get_foreign_key_references( $node );
 		$check_constraint = $node->get_first_descendant_node( 'checkConstraint' );
 
 		// FOREIGN KEY and CHECK constraints without a name get a generated name.
@@ -3112,7 +3109,7 @@ class WP_SQLite_Information_Schema_Builder {
 		if ( $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL ) ) {
 			return 'UNIQUE';
 		}
-		if ( ( 'tableConstraintDef' === $node->rule_name || $this->supports_inline_references() ) && $node->get_first_descendant_node( 'references' ) ) {
+		if ( $this->get_foreign_key_references( $node ) ) {
 			return 'FOREIGN KEY';
 		}
 		if ( $node->get_first_descendant_node( 'checkConstraint' ) ) {
@@ -3122,15 +3119,21 @@ class WP_SQLite_Information_Schema_Builder {
 	}
 
 	/**
-	 * Check whether inline REFERENCES clauses are enforced for foreign keys.
+	 * Get the "references" AST node when the given node defines a foreign key.
 	 *
-	 * In MySQL, inline REFERENCES clauses are parsed but ignored prior to MySQL 9.0.
-	 * Starting with MySQL 9.0, inline REFERENCES clauses define foreign key constraints.
+	 * A table-level FOREIGN KEY constraint always defines one. An inline REFERENCES
+	 * clause in a column definition defines one only from MySQL 9.0. Earlier
+	 * versions parse the clause but ignore it.
 	 *
-	 * @return bool True if inline REFERENCES clauses are enforced, false if ignored.
+	 * @param  WP_Parser_Node $node The "tableConstraintDef" or "columnDefinition" AST node.
+	 * @return WP_Parser_Node|null  The "references" AST node, or null when there is no foreign key.
 	 */
-	private function supports_inline_references(): bool {
-		return $this->mysql_version >= 90000;
+	private function get_foreign_key_references( WP_Parser_Node $node ): ?WP_Parser_Node {
+		$supports_inline_references = $this->mysql_version >= 90000;
+		if ( 'tableConstraintDef' !== $node->rule_name && ! $supports_inline_references ) {
+			return null;
+		}
+		return $node->get_first_descendant_node( 'references' );
 	}
 
 	/**
