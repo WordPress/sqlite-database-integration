@@ -370,12 +370,12 @@ class WP_SQLite_Information_Schema_Builder {
 	 *
 	 * @param string               $reserved_prefix An identifier prefix for internal database objects.
 	 * @param WP_SQLite_Connection $connection      An instance of the SQLite connection.
-	 * @param int                  $mysql_version   Optional. The emulated MySQL version as an integer. Default 80038.
+	 * @param int                  $mysql_version   The emulated MySQL version as an integer.
 	 */
 	public function __construct(
 		string $reserved_prefix,
 		WP_SQLite_Connection $connection,
-		int $mysql_version = WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+		int $mysql_version
 	) {
 		$this->connection             = $connection;
 		$this->table_prefix           = $reserved_prefix . 'mysql_information_schema_';

@@ -2328,7 +2328,11 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 		$configurator = new WP_SQLite_Configurator(
 			$this->engine,
-			new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
 		);
 		$configurator->configure_database();
 
@@ -9305,7 +9309,11 @@ QUERY
 		);
 		$configurator = new WP_SQLite_Configurator(
 			$this->engine,
-			new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
 		);
 		$configurator->configure_database();
 
@@ -9389,7 +9397,11 @@ QUERY
 		);
 		$configurator = new WP_SQLite_Configurator(
 			$this->engine,
-			new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
 		);
 		$configurator->configure_database();
 
@@ -9452,7 +9464,11 @@ QUERY
 			// Earlier AST versions reconstructed the table but missed ON UPDATE metadata.
 			$reconstructor = new WP_SQLite_Information_Schema_Reconstructor(
 				$this->engine,
-				new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+				new WP_SQLite_Information_Schema_Builder(
+					WP_MySQL_On_SQLite::RESERVED_PREFIX,
+					$this->engine->get_connection(),
+					WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+				)
 			);
 			$reconstructor->ensure_correct_information_schema();
 		}
