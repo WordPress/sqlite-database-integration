@@ -384,18 +384,6 @@ class WP_SQLite_Information_Schema_Builder {
 	}
 
 	/**
-	 * Check whether inline REFERENCES clauses are enforced for foreign keys.
-	 *
-	 * In MySQL, inline REFERENCES clauses are parsed but ignored prior to MySQL 9.0.
-	 * Starting with MySQL 9.0, inline REFERENCES clauses define foreign key constraints.
-	 *
-	 * @return bool True if inline REFERENCES clauses are enforced, false if ignored.
-	 */
-	private function supports_inline_references(): bool {
-		return $this->mysql_version >= 90000;
-	}
-
-	/**
 	 * Get SQLite table name for the given MySQL information schema table name.
 	 *
 	 * @param  bool   $table_is_temporary            Whether a temporary table information schema is requested.
@@ -3131,6 +3119,18 @@ class WP_SQLite_Information_Schema_Builder {
 			return 'CHECK';
 		}
 		return null;
+	}
+
+	/**
+	 * Check whether inline REFERENCES clauses are enforced for foreign keys.
+	 *
+	 * In MySQL, inline REFERENCES clauses are parsed but ignored prior to MySQL 9.0.
+	 * Starting with MySQL 9.0, inline REFERENCES clauses define foreign key constraints.
+	 *
+	 * @return bool True if inline REFERENCES clauses are enforced, false if ignored.
+	 */
+	private function supports_inline_references(): bool {
+		return $this->mysql_version >= 90000;
 	}
 
 	/**
