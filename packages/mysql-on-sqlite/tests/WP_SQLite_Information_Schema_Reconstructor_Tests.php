@@ -638,7 +638,8 @@ class WP_SQLite_Information_Schema_Reconstructor_Tests extends TestCase {
 
 		$builder = new WP_SQLite_Information_Schema_Builder(
 			WP_MySQL_On_SQLite::RESERVED_PREFIX,
-			$this->engine->get_connection()
+			$this->engine->get_connection(),
+			WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
 		);
 
 		$this->reconstructor = new WP_SQLite_Information_Schema_Reconstructor(
