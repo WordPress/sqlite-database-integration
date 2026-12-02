@@ -850,6 +850,43 @@ class WP_SQLite_Information_Schema_Builder {
 					'table_name'   => $table_name,
 				)
 			);
+
+			// CHECK_CONSTRAINTS has no table name, so it must be cleaned up
+			// before the TABLE_CONSTRAINTS rows that link it to the table.
+			$this->connection->query(
+				sprintf(
+					"DELETE FROM %s
+					WHERE constraint_schema = ?
+					AND constraint_name IN (
+						SELECT constraint_name
+						FROM %s
+						WHERE table_schema = ?
+						AND table_name = ?
+						AND constraint_type = 'CHECK'
+					)",
+					$this->connection->quote_identifier(
+						$this->get_table_name( $table_is_temporary, 'check_constraints' )
+					),
+					$this->connection->quote_identifier(
+						$this->get_table_name( $table_is_temporary, 'table_constraints' )
+					)
+				),
+				array( self::SAVED_DATABASE_NAME, self::SAVED_DATABASE_NAME, $table_name )
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'referential_constraints' ),
+				array(
+					'constraint_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'        => $table_name,
+				)
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'key_column_usage' ),
+				array(
+					'table_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'   => $table_name,
+				)
+			);
 			$this->delete_values(
 				$this->get_table_name( $table_is_temporary, 'table_constraints' ),
 				array(
