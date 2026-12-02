@@ -517,7 +517,19 @@ class WP_SQLite_Storage {
 			}
 		}
 
-		$this->ensure_file( rtrim( $directory, '/\\' ) . '/.htaccess', 'DENY FROM ALL' );
+		$htaccess_contents = implode(
+			"\n",
+			array(
+				'<IfModule mod_authz_core.c>',
+				'Require all denied',
+				'</IfModule>',
+				'<IfModule !mod_authz_core.c>',
+				'Deny from all',
+				'</IfModule>',
+				'',
+			)
+		);
+		$this->ensure_file( rtrim( $directory, '/\\' ) . '/.htaccess', $htaccess_contents );
 		$this->ensure_file( rtrim( $directory, '/\\' ) . '/index.php', '<?php // Silence is golden.' );
 	}
 
