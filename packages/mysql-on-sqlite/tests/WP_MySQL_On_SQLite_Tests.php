@@ -15915,6 +15915,104 @@ END;
 		$this->assertCount( 2, $result );
 	}
 
+	public function testCheckConstraintNameUsedByAnotherTable(): void {
+		/*
+		 * MySQL requires CHECK constraint names to be unique per schema, but
+		 * MariaDB scopes them per table, so MariaDB dumps can reuse a name in
+		 * different tables. The duplicate gets a generated name instead.
+		 */
+		$this->assertQuery( 'CREATE TABLE t1 (id INT, CONSTRAINT c CHECK (id > 0))' );
+		$this->assertQuery( 'CREATE TABLE t2 (id INT, CONSTRAINT c CHECK (id < 10))' );
+
+		$this->assertQuery( 'SHOW CREATE TABLE t1' );
+		$this->assertEquals(
+			implode(
+				"\n",
+				array(
+					'CREATE TABLE `t1` (',
+					'  `id` int DEFAULT NULL,',
+					'  CONSTRAINT `c` CHECK (id > 0)',
+					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
+				)
+			),
+			$this->last_result[0]->{'Create Table'}
+		);
+
+		$this->assertQuery( 'SHOW CREATE TABLE t2' );
+		$this->assertEquals(
+			implode(
+				"\n",
+				array(
+					'CREATE TABLE `t2` (',
+					'  `id` int DEFAULT NULL,',
+					'  CONSTRAINT `t2_chk_1` CHECK (id < 10)',
+					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
+				)
+			),
+			$this->last_result[0]->{'Create Table'}
+		);
+
+		// Both constraints are enforced.
+		$this->assertQueryError(
+			'INSERT INTO t1 (id) VALUES (0)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: c'
+		);
+		$this->assertQueryError(
+			'INSERT INTO t2 (id) VALUES (10)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: t2_chk_1'
+		);
+
+		// ALTER TABLE ... ADD CONSTRAINT resolves the conflict the same way.
+		$this->assertQuery( 'ALTER TABLE t2 ADD CONSTRAINT c CHECK (id != 5)' );
+		$this->assertQueryError(
+			'INSERT INTO t2 (id) VALUES (5)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: t2_chk_2'
+		);
+
+		// The generated names can be dropped.
+		$this->assertQuery( 'ALTER TABLE t2 DROP CHECK t2_chk_1' );
+		$this->assertQuery( 'ALTER TABLE t2 DROP CONSTRAINT t2_chk_2' );
+		$this->assertQuery( 'INSERT INTO t2 (id) VALUES (5), (10)' );
+
+		$this->assertQuery( 'DROP TABLE t1, t2' );
+		$result = $this->assertQuery( 'SELECT * FROM information_schema.check_constraints' );
+		$this->assertCount( 0, $result );
+	}
+
+	public function testCheckConstraintNameUsedByAnotherTableMatchesGeneratedName(): void {
+		// A renamed copy of a table keeps the CHECK name generated for the original.
+		$this->assertQuery( 'CREATE TABLE t_old (id INT, CONSTRAINT t_chk_1 CHECK (id > 0))' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, CONSTRAINT t_chk_1 CHECK (id > 0))' );
+
+		$result = $this->assertQuery(
+			"SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.table_constraints
+			WHERE CONSTRAINT_TYPE = 'CHECK' ORDER BY TABLE_NAME"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'TABLE_NAME'      => 't',
+					'CONSTRAINT_NAME' => 't_chk_2',
+				),
+				(object) array(
+					'TABLE_NAME'      => 't_old',
+					'CONSTRAINT_NAME' => 't_chk_1',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testCheckConstraintNameUsedTwiceInOneTable(): void {
+		$exception = null;
+		try {
+			$this->query( 'CREATE TABLE t (id INT, CONSTRAINT c CHECK (id > 0), CONSTRAINT c CHECK (id < 10))' );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+		$this->assertNotNull( $exception, 'A duplicate CHECK constraint name in one table must be rejected.' );
+	}
+
 	public function testCheckConstraintNotEnforced(): void {
 		$this->assertQuery( 'CREATE TABLE t (id INT, CONSTRAINT c CHECK (id > 0) NOT ENFORCED)' );
 
