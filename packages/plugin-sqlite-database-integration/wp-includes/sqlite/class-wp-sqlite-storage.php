@@ -523,25 +523,31 @@ class WP_SQLite_Storage {
 				'<IfModule mod_authz_core.c>',
 				'Require all denied',
 				'</IfModule>',
+				'<IfModule mod_access_compat.c>',
+				'Deny from all',
+				'</IfModule>',
 				'<IfModule !mod_authz_core.c>',
 				'Deny from all',
 				'</IfModule>',
 				'',
 			)
 		);
-		$this->ensure_file( rtrim( $directory, '/\\' ) . '/.htaccess', $htaccess_contents );
+		$this->ensure_file( rtrim( $directory, '/\\' ) . '/.htaccess', $htaccess_contents, 'DENY FROM ALL' );
 		$this->ensure_file( rtrim( $directory, '/\\' ) . '/index.php', '<?php // Silence is golden.' );
 	}
 
 	/**
-	 * Create a protected file when it does not already exist.
+	 * Create a protected file when it does not already exist, or replace legacy generated contents.
 	 *
-	 * @param string $path     Absolute file path.
-	 * @param string $contents File contents.
+	 * @param string      $path            Absolute file path.
+	 * @param string      $contents        File contents.
+	 * @param string|null $legacy_contents Optional legacy contents to upgrade if matched exactly.
 	 */
-	private function ensure_file( string $path, string $contents ): void {
+	private function ensure_file( string $path, string $contents, ?string $legacy_contents = null ): void {
 		if ( @is_file( $path ) ) {
-			return;
+			if ( null === $legacy_contents || @file_get_contents( $path ) !== $legacy_contents ) {
+				return;
+			}
 		}
 		if ( false === @file_put_contents( $path, $contents ) ) {
 			throw new RuntimeException( 'Failed to create SQLite database protection file.' );
