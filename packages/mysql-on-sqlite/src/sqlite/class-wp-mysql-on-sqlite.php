@@ -2768,7 +2768,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		// Translate UPDATE list, applying relevant type casting and IMPLICIT DEFAULT values.
-		$update_list = $this->translate_update_list( $update_target_table, $node, $update_target );
+		$update_list = $this->translate_update_list( $update_target_table, $node, $update_target, $table_alias_map );
 
 		// Translate WHERE, ORDER BY, and LIMIT clauses.
 		if ( $where_subquery ) {
@@ -6186,7 +6186,9 @@ class WP_MySQL_On_SQLite extends PDO {
 		 *
 		 *   INSERT INTO ... SELECT <select-list> FROM (<values-from-original-query>)
 		 */
-		$select_list = array();
+		$select_list         = array();
+		$select_column_metas = array();
+		$select_alias_map    = array();
 		if ( 'insertQueryExpression' === $node->rule_name ) {
 			// When inserting from a SELECT query, we don't know the column names.
 			// Let's wrap the query with a "SELECT (...) LIMIT 0" to obtain them.
@@ -6214,8 +6216,13 @@ class WP_MySQL_On_SQLite extends PDO {
 						return $this->translate( $node );
 					}
 				}
-				$select_list[] = $stmt->getColumnMeta( $i )['name'];
+				$column_meta           = $stmt->getColumnMeta( $i );
+				$select_list[]         = $column_meta['name'];
+				$select_column_metas[] = $column_meta;
 			}
+
+			// Map aliases of plain column references to the column names.
+			$select_alias_map = $this->create_select_alias_column_map( $expr );
 		} else {
 			// When inserting from a VALUES list, SQLite uses a "columnN" naming.
 			// This also applies to the SET syntax, which is converted to VALUES.
@@ -6253,9 +6260,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				$fragment .= null === $default ? 'NULL' : $this->quote_sqlite_value( $default );
 			} else {
 				// When a column value is included, we need to apply type casting.
+				// The YEAR conversion also depends on the source data type.
 				$position          = array_search( $column['COLUMN_NAME'], $insert_list, true );
 				$identifier        = $this->quote_sqlite_identifier( $select_list[ $position ] );
-				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $identifier );
+				$source_data_type  = 'year' === strtolower( $column['DATA_TYPE'] )
+					? $this->get_result_column_data_type( $select_column_metas[ $position ] ?? array(), $select_alias_map )
+					: null;
+				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $identifier, $source_data_type );
 				$is_auto_increment = str_contains( $column['EXTRA'], 'auto_increment' );
 
 				/*
@@ -6396,10 +6407,12 @@ class WP_MySQL_On_SQLite extends PDO {
 	 *
 	 * @param  string         $table_name  The name of the target table.
 	 * @param  WP_Parser_Node $parent_node The "updateList" AST node parent node.
-	 * @param  string|null    $table_alias Optional. The target table alias. Defaults to the table name.
-	 * @return string                      The translated UPDATE list.
+	 * @param  string|null    $table_alias     Optional. The target table alias. Defaults to the table name.
+	 * @param  array          $table_alias_map Optional. The table reference map of a multi-table UPDATE.
+	 *                                         @see WP_MySQL_On_SQLite::create_table_reference_map()
+	 * @return string                          The translated UPDATE list.
 	 */
-	private function translate_update_list( string $table_name, WP_Parser_Node $parent_node, ?string $table_alias = null ): string {
+	private function translate_update_list( string $table_name, WP_Parser_Node $parent_node, ?string $table_alias = null, array $table_alias_map = array() ): string {
 		$node = $parent_node->get_first_child_node( 'updateList' );
 
 		// This method is always used with the main database.
@@ -6457,6 +6470,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$default     = $column_info['COLUMN_DEFAULT'];
 
 			// Get the UPDATE value. It's either an expression or a DEFAULT keyword.
+			$source_data_type = null;
 			if ( null === $expr ) {
 				// Emulate "column = DEFAULT".
 				$value = null === $default ? 'NULL' : $this->format_sqlite_column_default( $column_info );
@@ -6471,10 +6485,15 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 			} else {
 				$value = $this->translate( $expr );
+
+				// The YEAR conversion depends on the source data type.
+				if ( 'year' === strtolower( $data_type ) ) {
+					$source_data_type = $this->get_column_ref_data_type( $expr, $column_map, $table_name, $table_alias, $table_alias_map );
+				}
 			}
 
 			// Apply type casting.
-			$value = $this->cast_value_for_saving( $data_type, $value );
+			$value = $this->cast_value_for_saving( $data_type, $value, $source_data_type );
 
 			/*
 			 * In MySQL non-STRICT mode, when a column is declared as NOT NULL,
@@ -7052,16 +7071,173 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Create a map of SELECT item aliases to column names for plain column references.
+	 *
+	 * For example, "SELECT t.a AS x, (b) AS y" gives array( 'x' => 'a', 'y' => 'b' ).
+	 * Only a single SELECT is considered. For other queries, such as UNIONs,
+	 * the map is empty.
+	 *
+	 * @param  WP_Parser_Node $node The "queryExpressionOrParens" AST node.
+	 * @return array                The map of SELECT item aliases to column names.
+	 */
+	private function create_select_alias_column_map( WP_Parser_Node $node ): array {
+		$body = $node->get_first_descendant_node( 'queryExpressionBody' );
+		if ( null === $body || 1 !== count( $body->get_children() ) ) {
+			return array();
+		}
+		$term = $body->get_first_child_node( 'queryTerm' );
+		if ( null === $term || 1 !== count( $term->get_children() ) ) {
+			return array();
+		}
+		$select_item_list = $term->get_first_child_node( 'queryPrimary' );
+		$select_item_list = $select_item_list ? $select_item_list->get_first_child_node( 'querySpecification' ) : null;
+		$select_item_list = $select_item_list ? $select_item_list->get_first_child_node( 'selectItemList' ) : null;
+		if ( null === $select_item_list ) {
+			return array();
+		}
+
+		$map = array();
+		foreach ( $select_item_list->get_child_nodes( 'selectItem' ) as $select_item ) {
+			$expr  = $select_item->get_first_child_node( 'expr' );
+			$alias = $select_item->get_first_child_node( 'selectAlias' );
+			if ( null === $expr || null === $alias ) {
+				continue;
+			}
+
+			// Consider only simple and parenthesized column references.
+			$column_ref = $expr->get_first_descendant_node( 'columnRef' );
+			if (
+				null === $column_ref
+				|| $this->translate( $this->unnest_parenthesized_expression( $expr ) ) !== $this->translate( $column_ref )
+			) {
+				continue;
+			}
+
+			$parts       = $column_ref->get_descendant_nodes( 'identifier' );
+			$alias_name  = $this->unquote_sqlite_identifier( $this->translate( $alias->get_first_child_node() ) );
+			$column_name = $this->unquote_sqlite_identifier( $this->translate( end( $parts ) ) );
+
+			$map[ $alias_name ] = $column_name;
+		}
+		return $map;
+	}
+
+	/**
+	 * Get the MySQL data type of a result column that comes from a table column.
+	 *
+	 * SQLite reports the source table of a result column that is a plain column
+	 * reference. For other result columns, such as expressions, the data type is
+	 * unknown.
+	 *
+	 * @param  array $column_meta      The result column metadata from PDOStatement::getColumnMeta().
+	 * @param  array $select_alias_map The map of SELECT item aliases to column names.
+	 * @return string|null             The MySQL data type, or null when it is unknown.
+	 */
+	private function get_result_column_data_type( array $column_meta, array $select_alias_map ): ?string {
+		$table = $column_meta['table'] ?? null;
+		if ( null === $table || '' === $table ) {
+			return null;
+		}
+		$column_name = $select_alias_map[ $column_meta['name'] ] ?? $column_meta['name'];
+		return $this->get_table_column_data_type( $table, $column_name );
+	}
+
+	/**
+	 * Get the MySQL data type of a table column from the information schema.
+	 *
+	 * @param  string $table_name  The table name.
+	 * @param  string $column_name The column name.
+	 * @return string|null         The MySQL data type, or null when the column doesn't exist.
+	 */
+	private function get_table_column_data_type( string $table_name, string $column_name ): ?string {
+		$is_temporary  = $this->information_schema_builder->temporary_table_exists( $table_name );
+		$columns_table = $this->information_schema_builder->get_table_name( $is_temporary, 'columns' );
+		$data_type     = $this->execute_sqlite_query(
+			sprintf(
+				'SELECT DATA_TYPE FROM %s WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+				$this->quote_sqlite_identifier( $columns_table )
+			),
+			array( $this->get_saved_db_name( $this->main_db_name ), $table_name, $column_name )
+		)->fetchColumn();
+		return false === $data_type ? null : $data_type;
+	}
+
+	/**
+	 * Get the MySQL data type of an UPDATE value that is a plain column reference.
+	 *
+	 * Columns of the target table are resolved, such as "col", "(col)", or
+	 * "alias.col", and in a multi-table UPDATE, also columns of the other tables.
+	 * For other expressions, the data type is unknown.
+	 *
+	 * @param  WP_Parser_Node $expr            The "expr" AST node.
+	 * @param  array          $column_map      The target table columns (lowercase column name => column info).
+	 * @param  string         $table_name      The name of the target table.
+	 * @param  string|null    $table_alias     The target table alias, if any.
+	 * @param  array          $table_alias_map The table reference map of a multi-table UPDATE.
+	 * @return string|null                     The MySQL data type, or null when it is unknown.
+	 */
+	private function get_column_ref_data_type( WP_Parser_Node $expr, array $column_map, string $table_name, ?string $table_alias, array $table_alias_map ): ?string {
+		$column_ref = $expr->get_first_descendant_node( 'columnRef' );
+		if ( null === $column_ref ) {
+			return null;
+		}
+
+		// Consider only simple and parenthesized column references.
+		$unnested_expr = $this->unnest_parenthesized_expression( $expr );
+		if ( $this->translate( $unnested_expr ) !== $this->translate( $column_ref ) ) {
+			return null;
+		}
+
+		$parts = $column_ref->get_descendant_nodes( 'identifier' );
+		if ( count( $parts ) > 2 ) {
+			return null;
+		}
+		$column_name = $this->unquote_sqlite_identifier( $this->translate( end( $parts ) ) );
+		$target      = $table_alias ?? $table_name;
+
+		// A qualified column, such as "t.col".
+		if ( 2 === count( $parts ) ) {
+			$qualifier = $this->unquote_sqlite_identifier( $this->translate( $parts[0] ) );
+			if ( 0 === strcasecmp( $qualifier, $target ) ) {
+				return $column_map[ strtolower( $column_name ) ]['DATA_TYPE'] ?? null;
+			}
+			$other_table = $table_alias_map[ $qualifier ]['table_name'] ?? null;
+			return null === $other_table ? null : $this->get_table_column_data_type( $other_table, $column_name );
+		}
+
+		// An unqualified column of the target table.
+		if ( isset( $column_map[ strtolower( $column_name ) ] ) ) {
+			return $column_map[ strtolower( $column_name ) ]['DATA_TYPE'];
+		}
+
+		// An unqualified column of another table. It must be unambiguous.
+		$data_types = array();
+		foreach ( $table_alias_map as $alias => $data ) {
+			if ( $alias === $target || null === $data['table_name'] ) {
+				continue;
+			}
+			$data_type = $this->get_table_column_data_type( $data['table_name'], $column_name );
+			if ( null !== $data_type ) {
+				$data_types[] = $data_type;
+			}
+		}
+		return 1 === count( $data_types ) ? $data_types[0] : null;
+	}
+
+	/**
 	 * Emulate MySQL type casting for values to be saved to the database
 	 * using INSERT, REPLACE, or UPDATE statements.
 	 *
-	 * @param  string $mysql_data_type  The MySQL data type.
-	 * @param  string $translated_value The original translated value.
-	 * @return string                   The translated value.
+	 * @param  string      $mysql_data_type  The MySQL data type.
+	 * @param  string      $translated_value The original translated value.
+	 * @param  string|null $source_data_type Optional. The MySQL data type of the value when it is
+	 *                                       a plain column reference. Defaults to null (unknown).
+	 * @return string                        The translated value.
 	 */
 	private function cast_value_for_saving(
 		string $mysql_data_type,
-		string $translated_value
+		string $translated_value,
+		?string $source_data_type = null
 	): string {
 		// TODO: This is also a good place to implement checks for maximum column
 		//       lengths with truncating or bailing out depending on the SQL mode.
@@ -7118,7 +7294,20 @@ class WP_MySQL_On_SQLite extends PDO {
 					 *     it is 4 bytes long. E.g., '0', '00', or '0.0' is 2000, but
 					 *     '0000' is 0000. Like MySQL, the conversion skips leading
 					 *     spaces and tabs, and it needs a number at the start.
+					 *
+					 * Values of JSON, temporal, and other non-string columns are
+					 * stored as text in SQLite, but MySQL converts them to numbers.
+					 * For example, a JSON 0 or a DATE '0000-00-00' is the year 0000.
+					 * Cast them to integers, so that the string rule doesn't apply.
 					 */
+					$raw_value = $translated_value;
+					if (
+						null !== $source_data_type
+						&& ! str_contains( $source_data_type, 'char' )
+						&& ! str_contains( $source_data_type, 'text' )
+					) {
+						$raw_value = sprintf( 'CAST(%s AS INTEGER)', $translated_value );
+					}
 					return sprintf(
 						"(
 							SELECT CASE
@@ -7147,7 +7336,7 @@ class WP_MySQL_On_SQLite extends PDO {
 						$is_strict_mode
 							? sprintf( "THROW('Out of range value: ''' || %s || '''')", $translated_value )
 							: "'0000'",
-						$translated_value
+						$raw_value
 					);
 				}
 

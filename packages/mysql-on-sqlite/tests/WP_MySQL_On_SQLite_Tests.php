@@ -9146,6 +9146,67 @@ QUERY
 		);
 	}
 
+	public function testSavesYearZeroFromNonStringColumns(): void {
+		/*
+		 * JSON and temporal values are stored as text in SQLite, but MySQL reads
+		 * them as numbers, so their zeros are the year 0000. Only a string column,
+		 * or an expression such as CONCAT(), gives 2000. The expected values are
+		 * from MySQL 8.0.46.
+		 */
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery( 'CREATE TABLE _tmp_table (id INT PRIMARY KEY, y YEAR, j JSON, j_dec JSON, d DATE, dt DATETIME, t TIME, v VARCHAR(10), tx TEXT)' );
+		$this->assertQuery( 'CREATE TABLE _tmp_other (id INT PRIMARY KEY, y YEAR)' );
+		$this->assertQuery( "INSERT INTO _tmp_table VALUES (1, NULL, '0', '0.0', '0000-00-00', '0000-00-00 00:00:00', '00:00:00', '0', '0')" );
+
+		$statements = array(
+			'UPDATE'                          => array( '_tmp_table', 'UPDATE _tmp_table SET y = %s' ),
+			'UPDATE with qualified column'    => array( '_tmp_table', 'UPDATE _tmp_table SET y = (_tmp_table.%s)' ),
+			'UPDATE with table alias'         => array( '_tmp_table', 'UPDATE _tmp_table AS a SET a.y = a.%s' ),
+			'ON DUPLICATE KEY UPDATE'         => array( '_tmp_table', 'INSERT INTO _tmp_table (id) VALUES (1) ON DUPLICATE KEY UPDATE y = _tmp_table.%s' ),
+			'UPDATE with JOIN'                => array( '_tmp_other', 'UPDATE _tmp_other JOIN _tmp_table AS s ON s.id = _tmp_other.id SET _tmp_other.y = s.%s' ),
+			'UPDATE with other table column'  => array( '_tmp_other', 'UPDATE _tmp_other, _tmp_table SET _tmp_other.y = %s WHERE _tmp_table.id = _tmp_other.id' ),
+			'INSERT ... SELECT'               => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s FROM _tmp_table' ),
+			'INSERT ... SELECT with an alias' => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS y FROM _tmp_table' ),
+		);
+
+		// SQLite versions before 3.33.0 do not support UPDATE with FROM.
+		if ( version_compare( $this->engine->get_sqlite_version(), '3.33.0', '<' ) ) {
+			unset( $statements['UPDATE with JOIN'], $statements['UPDATE with other table column'] );
+		}
+
+		$expected_years = array(
+			'j'     => '0000',
+			'j_dec' => '0000',
+			'd'     => '0000',
+			'dt'    => '0000',
+			't'     => '0000',
+			'v'     => '2000',
+			'tx'    => '2000',
+		);
+
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET sql_mode = '$sql_mode'" );
+			foreach ( $expected_years as $column => $expected_year ) {
+				foreach ( $statements as $name => list( $table, $statement ) ) {
+					$this->assertQuery( 'UPDATE _tmp_table SET y = NULL' );
+					$this->assertQuery( 'DELETE FROM _tmp_other' );
+					$this->assertQuery( 'INSERT INTO _tmp_other (id, y) VALUES (1, NULL)' );
+
+					$this->assertQuery( sprintf( $statement, $column ) );
+					$this->assertQuery( "SELECT y FROM $table ORDER BY id DESC LIMIT 1" );
+					$this->assertSame( $expected_year, $this->last_result[0]->y, "$name, column $column, SQL mode: '$sql_mode'" );
+				}
+			}
+
+			// An expression is a string, even when it reads a JSON column.
+			$this->assertQuery( 'DELETE FROM _tmp_other' );
+			$this->assertQuery( 'UPDATE _tmp_table SET y = CONCAT(j)' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, CONCAT(j) FROM _tmp_table' );
+			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id = 2' );
+			$this->assertSame( array( '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+		}
+	}
+
 	public function testYearStringZeroDefaults(): void {
 		$this->assertQuery(
 			"CREATE TABLE _tmp_table (
