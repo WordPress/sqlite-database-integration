@@ -1233,7 +1233,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 
 		$bytes = ltrim( $value, "\0" );
 		if ( strlen( $bytes ) > 8 ) {
-			throw new Exception( 'Out of range value for a BIT column.' );
+			throw new Exception( 'Data too long for a BIT column.' );
 		}
 
 		return sprintf( '%u', unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1] );

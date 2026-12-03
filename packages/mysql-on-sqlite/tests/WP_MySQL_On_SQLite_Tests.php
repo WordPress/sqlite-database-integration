@@ -2877,13 +2877,14 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 
 	public function testRejectBinaryStringsOfMoreThan64BitsInBitColumns(): void {
 		$this->assertQuery( 'CREATE TABLE t (b BIT(64))' );
-		// Leading zero bytes are ignored.
-		$this->assertQuery( "INSERT INTO t VALUES (x'007fffffffffffffff')" );
+
+		// Leading zero bytes of a binary string are ignored.
+		$this->assertQuery( "INSERT INTO t VALUES (_binary '\\0\x7f\xff\xff\xff\xff\xff\xff\xff')" );
 		$this->assertSame( '9223372036854775807', $this->assertQuery( 'SELECT b + 0 AS b FROM t' )[0]->b );
 
 		$this->assertQueryError(
-			"INSERT INTO t VALUES (x'01ffffffffffffffff')",
-			'Out of range value for a BIT column.'
+			"INSERT INTO t VALUES (_binary '\x01\xff\xff\xff\xff\xff\xff\xff\xff')",
+			'Data too long for a BIT column.'
 		);
 	}
 
