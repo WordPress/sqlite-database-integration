@@ -1354,7 +1354,8 @@ class WP_SQLite_PDO_User_Defined_Functions {
 
 	/**
 	 * Escape pattern delimiters and NUL bytes that are not already escaped, read
-	 * "\K" as "K", and, if asked, make "\G" never match.
+	 * "\K" as "K", escape a hyphen after a shorthand class, and, if asked, make
+	 * "\G" never match.
 	 *
 	 * PHP before 8.2 rejects NUL bytes in patterns, so they become "\x00".
 	 *
@@ -1380,6 +1381,30 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			$escapes['G'] = '\\b\\B';
 		}
 
+		/*
+		 * ICU reads the hyphen in "[\w-.]" literally. PCRE2 rejects the range.
+		 * Leave ICU set operations alone. Skip comments, quoted text and control
+		 * escapes because they can hide set boundaries.
+		 *
+		 * Check the rest of the pattern too. Rewriting the hyphen could make
+		 * PCRE2 accept syntax ICU rejects, such as a Python-style named group,
+		 * a quantified lookahead, a bare "\N" or the property "\p{Xan}".
+		 */
+		$escape_hyphens = PHP_VERSION_ID >= 70300
+			&& false !== strpos( $pattern, '-' )
+			&& false !== strpos( $pattern, '\\' )
+			&& preg_match(
+				'~\A(?:
+					[^(\[\]{}\\\\#]++ | \((?:\?:|(?![?*])) |
+					\{[0-9]++(?:,[0-9]*+)?\} | \\\\[dDhHsSvVwWAbBGZzafnrtKRX[:punct:]] |
+					\[\^?(?:
+						[a-zA-Z0-9._](?:-[a-zA-Z0-9._])?+ |
+						\\\\[dDhHsSvVwW]-?+ | \\\\[.\]-] | (?<!-)-(?=\])
+					)++\]
+				)*+\z~x',
+				$pattern
+			);
+
 		$escaped = '';
 		$quoted  = false;
 		$length  = strlen( $pattern );
@@ -1402,6 +1427,11 @@ class WP_SQLite_PDO_User_Defined_Functions {
 				$escaped .= isset( $escapes[ $next ] ) ? $escapes[ $next ] : $character . $next;
 				$quoted   = 'Q' === $next;
 				++$i;
+
+				if ( $escape_hyphens && false !== strpos( 'dDhHsSvVwW', $next ) && '-' === substr( $pattern, $i + 1, 1 ) ) {
+					$escaped .= '\\-';
+					++$i;
+				}
 			} elseif ( isset( $special[ $character ] ) ) {
 				$escaped .= $special[ $character ];
 			} else {
