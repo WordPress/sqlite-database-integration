@@ -1322,13 +1322,17 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		 * characters like "ą" (0xC4 0x85). (*ANYCRLF) misses only the rare VT and FF.
 		 */
 		if ( $unix_lines ) {
-			$newline = '(*LF)';
+			$prefix = '(*LF)';
 		} elseif ( $binary_mode ) {
-			$newline = '(*ANYCRLF)';
+			$prefix = '(*ANYCRLF)';
 		} else {
-			$newline = '(*ANY)';
+			$prefix = '(*ANY)';
 		}
-		$compiled = '/' . $newline . $this->regexp_escape_pattern( $pattern, $without_g ) . '/' . $modifiers;
+
+		if ( $this->regexp_requires_no_jit( $pattern, $case_sensitive, $binary_mode ) ) {
+			$prefix = '(*NO_JIT)' . $prefix;
+		}
+		$compiled = '/' . $prefix . $this->regexp_escape_pattern( $pattern, $without_g ) . '/' . $modifiers;
 
 		/*
 		 * Compile the pattern by matching it against an empty string. Only a compile
@@ -1353,9 +1357,44 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	}
 
 	/**
-	 * Escape pattern delimiters and NUL bytes that are not already escaped, read
-	 * "\K" as "K", escape a hyphen after a shorthand class, and, if asked, make
-	 * "\G" never match.
+	 * Before PCRE2 10.40, JIT can split a UTF-8 character or crash PHP when
+	 * a case-insensitive set excludes a single letter. Inline options can
+	 * enable case folding or turn on UTF in a binary pattern.
+	 *
+	 * Before the caret, PCRE2 skips "\E" and empty "\Q\E" quotes. In "(?xx)"
+	 * mode it also skips spaces and tabs. Keep JIT when the set clearly
+	 * excludes a character with no case variants or multiple distinct characters.
+	 *
+	 * Quoted text can look like a set and select the interpreter too.
+	 * Without JIT, long scans can slow down or hit a backtrack or depth
+	 * limit. The version check also covers builds with a backported fix.
+	 *
+	 * @param string $pattern        The MySQL pattern.
+	 * @param bool   $case_sensitive Whether matching starts in case-sensitive mode.
+	 * @param bool   $binary_mode    Whether matching starts in byte mode.
+	 * @return bool Whether to disable JIT for this pattern.
+	 */
+	private function regexp_requires_no_jit( $pattern, $case_sensitive, $binary_mode ) {
+		return PHP_VERSION_ID >= 70300 && false !== strpos( $pattern, '^' )
+			&& ( ! $binary_mode || false !== strpos( $pattern, '(*UTF' ) )
+			&& version_compare( explode( ' ', PCRE_VERSION )[0], '10.40', '<' )
+			&& ( ! $case_sensitive || 0 !== preg_match( '/\(\?\^?[a-zA-Z]*i/', $pattern ) )
+			&& 0 !== preg_match(
+				'~\[(?:[ \t]|\\\\E|\\\\Q\\\\E)*+\^ (?!
+					[ ]\] | (?![a-zA-Z\[\\\\])[\x21-\x7e]                # Space alone, ASCII digit or punctuation.
+					| \\\\ (?:[dDhHsSvVwW]|(?=[\x21-\x7e])[[:punct:]])   # Shorthand class or escaped punctuation.
+					| \[:\^?[a-z]++:\]                                   # POSIX class.
+					| ([a-zA-Z]) (?:
+						-(?!\1)[a-zA-Z0-9]                   # Distinct range endpoints.
+						| (?!(?i:\1)|[-\[\]\\\\])[\x21-\x7e] # A second literal distinct under /i.
+					)
+				)~x',
+				$pattern
+			);
+	}
+
+	/**
+	 * Prepare a MySQL regex for use as a slash-delimited PCRE pattern.
 	 *
 	 * PHP before 8.2 rejects NUL bytes in patterns, so they become "\x00".
 	 *
@@ -1405,6 +1444,16 @@ class WP_SQLite_PDO_User_Defined_Functions {
 				$pattern
 			);
 
+		/*
+		 * PCRE 8 has no "(*NO_JIT)". Its JIT can split a UTF-8 character when
+		 * matching "[^s]" case-insensitively. Writing "[^ss]" avoids the bug.
+		 * Equivalent forms such as "[^\x73]" and "[^s-s]" can still split a character.
+		 *
+		 * Skip patterns with "\c". In "\c\\Q", the control escape consumes
+		 * the first backslash, so the second backslash starts a "\Q" quote.
+		 */
+		$splits_characters = PHP_VERSION_ID < 70300 && false === strpos( $pattern, '\c' );
+
 		$escaped = '';
 		$quoted  = false;
 		$length  = strlen( $pattern );
@@ -1432,6 +1481,13 @@ class WP_SQLite_PDO_User_Defined_Functions {
 					$escaped .= '\\-';
 					++$i;
 				}
+			} elseif (
+				$splits_characters && '[' === $character
+				// (*NO_START_OPT) avoids searching for "]" at every "[".
+				&& preg_match( '/(*NO_START_OPT)\[\^([a-zA-Z]|[\xC2-\xF4][\x80-\xBF]{1,3})\]/A', $pattern, $match, 0, $i )
+			) {
+				$escaped .= '[^' . $match[1] . $match[1] . ']';
+				$i       += strlen( $match[0] ) - 1;
 			} elseif ( isset( $special[ $character ] ) ) {
 				$escaped .= $special[ $character ];
 			} else {

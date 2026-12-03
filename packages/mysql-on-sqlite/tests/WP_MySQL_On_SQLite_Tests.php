@@ -526,6 +526,62 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * @dataProvider regexpNegatedSetDepthLimitCases
+	 */
+	public function testRegexpNegatedSetUsesNativeDepthLimit( $separator, $pattern, $match_type ) {
+		$this->iniSet( 'pcre.recursion_limit', '100' );
+		$subject   = implode( $separator, array_fill( 0, 100, 'item' ) );
+		$sql       = sprintf( "SELECT REGEXP_LIKE('%s', %s, '%s') AS r", $subject, $this->engine->quote( $pattern ), $match_type );
+		$modifiers = 'c' === $match_type ? 'uX' : 'iuX';
+
+		// Native matching can hit the depth limit when PHP runs without JIT.
+		if ( false === preg_match( "/(*ANY)$pattern/$modifiers", $subject ) ) {
+			$this->assertSame( PREG_RECURSION_LIMIT_ERROR, preg_last_error() );
+			$this->assertQueryError( $sql, 'Regular expression evaluation exceeded internal limits.' );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public static function regexpNegatedSetDepthLimitCases() {
+		return array(
+			'case-sensitive letter' => array( 'x', '^[^x]+(x[^x]+)*$', 'c' ),
+			'comma, default case'   => array( ',', '^[^,]+(,[^,]+)*$', '' ),
+			'space, default case'   => array( ' ', '^[^ ]+( [^ ]+)*$', '' ),
+			'digit, default case'   => array( '0', '^[^0]+(0[^0]+)*$', '' ),
+			'escaped punctuation'   => array( '.', '^[^\.]+(\.[^\.]+)*$', '' ),
+			'escaped bracket'       => array( ']', '^[^\]x]+(\][^\]x]+)*$', '' ),
+			'letter range'          => array( 'a', '^[^a-d]+(a[^a-d]+)*$', '' ),
+			'letter pair'           => array( 'x', '^[^xy]+(x[^xy]+)*$', '' ),
+			'digit shorthand'       => array( '1', '^[^\d]+(1[^\d]+)*$', '' ),
+			'POSIX class'           => array( '1', '^[^[:digit:]]+(1[^[:digit:]]+)*$', '' ),
+			'letter then comma'     => array( ',', '^[^x,]+(,[^x,]+)*$', '' ),
+			'comma then letter'     => array( ',', '^[^,x]+(,[^,x]+)*$', '' ),
+			'punctuation pair'      => array( ',', '^[^,.]+(,[^,.]+)*$', '' ),
+			'punctuation and class' => array( '@', '^[^@\s]+(@[^@\s]+)*$', '' ),
+		);
+	}
+
+	public function testRegexpNegatedLetterUsesInterpreterDepthLimitOnOldPcre2() {
+		$this->iniSet( 'pcre.recursion_limit', '100' );
+		$subject = str_repeat( 'itemx', 100 );
+		$pattern = '^([^x]+x)+$';
+		$sql     = sprintf( "SELECT REGEXP_LIKE('%s', %s) AS r", $subject, $this->engine->quote( $pattern ) );
+
+		$prefix = PHP_VERSION_ID >= 70300 && version_compare( explode( ' ', PCRE_VERSION )[0], '10.40', '<' ) ? '(*NO_JIT)' : '';
+		if ( false === preg_match( "/$prefix(*ANY)$pattern/iuX", $subject ) ) {
+			$this->assertSame( PREG_RECURSION_LIMIT_ERROR, preg_last_error() );
+			$this->assertQueryError( $sql, 'Regular expression evaluation exceeded internal limits.' );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
 	public function testRegexpLimitWithoutJit() {
 		// Matching without JIT has a limit, too.
 		if ( PHP_VERSION_ID < 70300 ) {
@@ -1578,6 +1634,79 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 			'Unicode property intersection' => array( '5', '^[\w-.\p{L}&[:alpha:]]$' ),
 			'extended mode, spaced hyphens' => array( '-', '(?x)^[\w- -a]$' ),
 			'stray end quote'               => array( 'x-', '^\Ex[\w-.]$' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpNegatedSetOfOneLetterCases
+	 */
+	public function testRegexpNegatedSetOfOneLetter( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpNegatedSetOfOneLetterCases() {
+		return array(
+			// Check the bytes so a partial UTF-8 character is visible on failure.
+			'one match'          => array( "HEX(REGEXP_REPLACE('日本s', '[^s]', '-', 1, 1))", '2DE69CAC73' ),
+			'all matches'        => array( "REGEXP_REPLACE('日本s', '[^s]', '-')", '--s' ),
+			'REGEXP_SUBSTR'      => array( "REGEXP_SUBSTR('日本', '[^s]')", '日' ),
+			'REGEXP_INSTR'       => array( "REGEXP_INSTR('s日', '[^s]', 1, 1, 1)", '3' ),
+			'anchored'           => array( "REGEXP_LIKE('日', '^[^s]\$')", '1' ),
+			'operator'           => array( "'日' REGEXP '^[^s]\$'", '1' ),
+			// MySQL 8.4 rejects a binary pattern with a text subject.
+			'binary, inline UTF' => array( "'日' REGEXP BINARY '(*UTF)(?i)^[^s]\$'", '1' ),
+			'binary, byte mode'  => array( "'日' REGEXP BINARY '(?i)^[^s]\$'", '0' ),
+			'punctuation'        => array( "REGEXP_REPLACE('日本,', '[^,]', '-')", '--,' ),
+			'between characters' => array( "REGEXP_LIKE('a日b', 'a[^s]b')", '1' ),
+			'with a count'       => array( "REGEXP_REPLACE('日本', '[^s]{2}', '-')", '-' ),
+			'uppercase'          => array( "REGEXP_REPLACE('日S', '[^S]', '-')", '-S' ),
+			'Greek letter'       => array( "REGEXP_REPLACE('日σ', '[^σ]', '-')", '-σ' ),
+			'three-byte letter'  => array( "REGEXP_REPLACE('日ṡ', '[^ṡ]', '-')", '-ṡ' ),
+			'other cases'        => array( "REGEXP_REPLACE('sSſx', '[^s]', '-')", 'sSſ-' ),
+			'other cases, Greek' => array( "REGEXP_REPLACE('σςΣx', '[^σ]', '-')", 'σςΣ-' ),
+			'case-sensitive'     => array( "REGEXP_REPLACE('sSx', '[^s]', '-', 1, 0, 'c')", 's--' ),
+			'quoted'             => array( "REGEXP_LIKE('[^s]', '^\\\\Q[^s]\\\\E\$')", '1' ),
+			'control then quote' => array( "REGEXP_LIKE('\x1C[^s]', '^\\\\c\\\\\\\\Q[^s]\\\\E\$')", '1' ),
+			'extra quoted s'     => array( "REGEXP_LIKE('\x1C[^ss]', '^\\\\c\\\\\\\\Q[^s]\\\\E\$')", '0' ),
+		);
+	}
+
+	/**
+	 * @requires PHP >= 7.3
+	 * @dataProvider regexpNegatedSetOnPcre2Cases
+	 */
+	public function testRegexpNegatedSetOnPcre2( $pattern, $match_type, $min_pcre_version = null ) {
+		$quoted_pattern = $this->engine->quote( $pattern );
+		$match_type     = $this->engine->quote( $match_type );
+		$sql            = "SELECT HEX(REGEXP_SUBSTR('日', $quoted_pattern, 1, 1, $match_type)) AS r,
+		                          REGEXP_REPLACE('日', $quoted_pattern, '-', 1, 1, $match_type) AS replaced";
+
+		if ( null !== $min_pcre_version && version_compare( explode( ' ', PCRE_VERSION )[0], $min_pcre_version, '<' ) ) {
+			$this->assertQueryError( $sql, "Invalid regular expression: $pattern." );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( 'E697A5', $this->last_result[0]->r );
+		$this->assertSame( '-', $this->last_result[0]->replaced );
+	}
+
+	public static function regexpNegatedSetOnPcre2Cases() {
+		return array(
+			'empty quote before caret' => array( '[\Q\E^s]', '' ),
+			'space before caret'       => array( '(?xx)[ ^s]', '' ),
+			// PCRE ignores a stray "\E". MySQL 8.4 finds no match for these two patterns.
+			'end quote before caret'   => array( '[\E^s]', '' ),
+			'mixed before caret'       => array( "(?xx)[\\E \t\\Q\\E^s]", '' ),
+			'quote inside a comment'   => array( "(?x)#\\Q\n[^s]", '' ),
+			'hex escape'               => array( '[^\x73]', '' ),
+			'range at a word boundary' => array( '[^s-s]\b', '' ),
+			'combined inline options'  => array( '(?mi:[^s-s])', 'ic' ),
+			'inline case folding'      => array( '(?i:[^s-s])', 'c' ),
+			'case-sensitive multibyte' => array( '[^s]', 'c' ),
+			// PCRE2 added this inline option reset in 10.32. MySQL 8.4 rejects it.
+			'reset and enable folding' => array( '(?^i:[^s-s])', 'c', '10.32' ),
 		);
 	}
 
