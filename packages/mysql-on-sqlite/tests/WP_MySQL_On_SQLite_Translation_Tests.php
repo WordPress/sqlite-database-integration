@@ -1807,21 +1807,21 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 	public function testCharsetIntroducers(): void {
 		// A "_binary" string is a blob.
 		$this->assertQuery(
-			"SELECT x'616263' AS `_binary 'abc'`",
+			"SELECT x'616263' AS `abc`",
 			"SELECT _binary 'abc'"
 		);
 		$this->assertQuery(
-			"SELECT x'00' AS `_binary '\\0'`",
+			"SELECT x'00' AS ``",
 			"SELECT _binary '\\0'"
 		);
 
 		// Other introducers are omitted.
 		$this->assertQuery(
-			"SELECT 'abc' AS `_utf8mb4'abc'`",
+			"SELECT 'abc' AS `abc`",
 			"SELECT _utf8mb4'abc'"
 		);
 		$this->assertQuery(
-			"SELECT 'abc' AS `_LATIN1 'abc'`",
+			"SELECT 'abc' AS `abc`",
 			"SELECT _LATIN1 'abc'"
 		);
 
@@ -1842,15 +1842,15 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 	public function testAdjacentStringLiterals(): void {
 		$this->assertQuery(
-			"SELECT 'abc' AS `'a' 'b' 'c'`",
+			"SELECT 'abc' AS `a`",
 			"SELECT 'a' 'b' 'c'"
 		);
 		$this->assertQuery(
-			"SELECT 'ab' AS `N'a' 'b'`",
+			"SELECT 'ab' AS `a`",
 			"SELECT N'a' 'b'"
 		);
 		$this->assertQuery(
-			"SELECT x'6162' AS `_binary 'a' 'b'`",
+			"SELECT x'6162' AS `a`",
 			"SELECT _binary 'a' 'b'"
 		);
 	}

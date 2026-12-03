@@ -1779,6 +1779,12 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 			),
 			$result
 		);
+
+		// MySQL names the column after the first string, without its introducer.
+		$this->assertQuery( "SELECT 'a' 'b', _utf8mb4 'c' 'd'" );
+		$this->assertSame( array( 'a', 'c' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+		$result = $this->assertQuery( "SELECT a FROM (SELECT 'a' 'b') AS t" );
+		$this->assertSame( 'ab', $result[0]->a );
 	}
 
 	public function testCastAsBinary() {

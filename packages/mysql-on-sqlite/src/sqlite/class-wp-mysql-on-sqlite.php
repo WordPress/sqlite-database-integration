@@ -5670,23 +5670,25 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * For example, for "SELECT 'abc'", the resulting column name is "abc"
 		 * in MySQL, but would be "'abc'" in SQLite if an alias was not used.
 		 *
-		 * Descend the AST until we reach a textStringLiteral. If at any level
-		 * we don't have a single child node, bail out; it's not a bare literal.
+		 * Descend the AST until we reach a textLiteral. If at any level we
+		 * don't have a single child node, bail out; it's not a bare literal.
+		 *
+		 * MySQL names the column after the first string of the literal, without
+		 * its introducer. For example, "SELECT _binary 'a' 'b'" is named "a".
 		 * A national string, such as N'abc', is a single NCHAR_TEXT token.
 		 */
 		$current = $node;
-		while ( 'textStringLiteral' !== $current->rule_name ) {
+		while ( 'textLiteral' !== $current->rule_name ) {
 			$children = $current->get_children();
 			if ( 1 !== count( $children ) || ! $children[0] instanceof WP_Parser_Node ) {
 				break;
 			}
 			$current = $children[0];
 		}
-		if (
-			'textStringLiteral' === $current->rule_name
-			|| ( 1 === count( $current->get_children() ) && $current->has_child_token( WP_MySQL_Lexer::NCHAR_TEXT ) )
-		) {
-			$alias = $current->get_first_child_token()->get_value();
+		if ( 'textLiteral' === $current->rule_name ) {
+			$first_token = $current->get_first_child_token( WP_MySQL_Lexer::NCHAR_TEXT )
+				?? $current->get_first_child_node( 'textStringLiteral' )->get_first_child_token();
+			$alias       = $first_token->get_value();
 
 			// When the literal value contains a NULL byte, MySQL truncates the
 			// resulting identifier at the position of the first one of them.
