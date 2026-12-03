@@ -129,3 +129,25 @@ jobs:
       - name: Run PHPUnit suite
         run: php ./vendor/bin/phpunit -c ./phpunit.xml.dist
         working-directory: packages/mysql-on-sqlite
+
+      - name: Check REGEXP matching with PCRE2 10.39 and JIT
+        if: matrix.php == '8.1'
+        run: |
+          docker run --rm -i --network none \
+            -v "$GITHUB_WORKSPACE:/project:ro" -w /project/packages/mysql-on-sqlite \
+            php:8.1.34-cli@sha256:76e563191d1ade120313a8736df24154d21da5155c0756f147c0b01bd19d9087 \
+            bash -eo pipefail <<'SH'
+          # This match succeeds only with JIT at the selected depth limit.
+          php -d pcre.jit=1 -d pcre.recursion_limit=100 -r '
+            exit(explode(" ", PCRE_VERSION)[0] === "10.39" &&
+              preg_match("/^(item,)+$/", str_repeat("item,", 100)) === 1 ? 0 : 1);
+          '
+          # Use ASCII depth tests to distinguish JIT from the interpreter on this old engine.
+          # The punctuation case checks a whole UTF-8 character on the JIT path.
+          php -d pcre.jit=1 vendor/bin/phpunit --do-not-cache-result \
+            --filter 'testRegexpNegated.*DepthLimit|testRegexpNegatedSetOfOneLetter.*punctuation' \
+            --log-junit /tmp/regexp.xml
+          for method in SetUsesNativeDepthLimit LetterUsesInterpreterDepthLimit SetOfOneLetter; do
+            grep -q "name=\"testRegexpNegated$method" /tmp/regexp.xml
+          done
+          SH
