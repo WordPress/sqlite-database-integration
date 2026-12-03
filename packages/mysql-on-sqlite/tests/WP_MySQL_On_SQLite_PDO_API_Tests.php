@@ -956,6 +956,10 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		);
 		$this->assertSame( '_binary' . $quoted, $this->driver->quote( $value, PDO::PARAM_LOB ) );
 		$this->assertSame(
+			$value,
+			$this->driver->query( 'SELECT ' . $this->driver->quote( $value, PDO::PARAM_LOB ) )->fetchColumn()
+		);
+		$this->assertSame(
 			'_binary' . $quoted,
 			$this->driver->quote( $value, PDO::PARAM_LOB | PDO::PARAM_STR_NATL )
 		);

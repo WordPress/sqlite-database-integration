@@ -4383,8 +4383,12 @@ class WP_MySQL_On_SQLite extends PDO {
 					}
 				}
 				return $value;
+			case 'literal':
+				return $this->translate_literal( $node );
+			case 'textLiteral':
+				return $this->translate_text_literal( $node );
 			case 'textStringLiteral':
-				return $this->translate_string_literal( $node->get_first_child_token() );
+				return $this->translate_string_literal( $node->get_first_child_token()->get_value() );
 			case 'dataType':
 			case 'nchar':
 				$child = $node->get_first_child();
@@ -4614,7 +4618,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $value;
 			case WP_MySQL_Lexer::NCHAR_TEXT:
 				// A national string, such as N'abc', is a regular string in SQLite.
-				return $this->translate_string_literal( $token );
+				return $this->translate_string_literal( $token->get_value() );
 			case WP_MySQL_Lexer::AUTO_INCREMENT_SYMBOL:
 				return 'AUTOINCREMENT';
 			case WP_MySQL_Lexer::BINARY_SYMBOL:
@@ -4663,14 +4667,76 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
-	 * Translate a MySQL string literal to SQLite.
+	 * Translate a MySQL literal to SQLite.
 	 *
-	 * @param  WP_MySQL_Token $token The string literal token.
-	 * @return string                The translated value.
+	 * This handles hex and bit-value literals with a character set introducer,
+	 * such as "_binary 0x41" or "_utf8mb4 b'01000001'". A text literal has its
+	 * introducer in the "textLiteral" node, and other literals have none.
+	 *
+	 * @param  WP_Parser_Node $node The "literal" AST node.
+	 * @return string|null          The translated value.
 	 */
-	private function translate_string_literal( WP_MySQL_Token $token ): string {
-		$value = $token->get_value();
+	private function translate_literal( WP_Parser_Node $node ): ?string {
+		$introducer = $node->get_first_child_token( WP_MySQL_Lexer::UNDERSCORE_CHARSET );
+		if ( null === $introducer ) {
+			return $this->translate_sequence( $node->get_children() );
+		}
 
+		/*
+		 * Hex and bit-value literals translate to SQLite blobs. With "_binary",
+		 * the literal is a binary string, and it stays a blob. With any other
+		 * character set, the literal is a string with the same bytes.
+		 */
+		$value = $this->translate( $node->get_child_tokens()[1] );
+		if ( '_binary' === strtolower( $introducer->get_value() ) ) {
+			return $value;
+		}
+		return sprintf( 'CAST(%s AS TEXT)', $value );
+	}
+
+	/**
+	 * Translate a MySQL text literal to SQLite.
+	 *
+	 * A text literal is one or more adjacent strings, which MySQL concatenates
+	 * ('a' 'b' is 'ab'). The first string can be a national string (N'a'), or
+	 * it can have a character set introducer (_binary 'a', _utf8mb4 'a').
+	 *
+	 * @param  WP_Parser_Node $node The "textLiteral" AST node.
+	 * @return string               The translated value.
+	 */
+	private function translate_text_literal( WP_Parser_Node $node ): string {
+		$value      = '';
+		$introducer = null;
+		foreach ( $node->get_children() as $child ) {
+			if ( $child instanceof WP_Parser_Node ) {
+				$value .= $child->get_first_child_token()->get_value();
+			} elseif ( WP_MySQL_Lexer::UNDERSCORE_CHARSET === $child->id ) {
+				$introducer = $child->get_value();
+			} else {
+				$value .= $child->get_value();
+			}
+		}
+
+		/*
+		 * A "_binary" string is a binary string, which is a blob in SQLite.
+		 * This keeps all the bytes, including NUL bytes.
+		 *
+		 * Other introducers set the character set of the string. The driver
+		 * uses UTF-8 for all strings, so the introducer is omitted.
+		 */
+		if ( null !== $introducer && '_binary' === strtolower( $introducer ) ) {
+			return sprintf( "x'%s'", bin2hex( $value ) );
+		}
+		return $this->translate_string_literal( $value );
+	}
+
+	/**
+	 * Translate a MySQL string literal value to SQLite.
+	 *
+	 * @param  string $value The string literal value.
+	 * @return string        The translated value.
+	 */
+	private function translate_string_literal( string $value ): string {
 		/*
 		 * Translate datetime literals.
 		 *
