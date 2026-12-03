@@ -2798,6 +2798,89 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertEquals( array( (object) array( 'maintenance' => '5' ) ), $results );
 	}
 
+	/**
+	 * @dataProvider sqlModesForBitValues
+	 */
+	public function testSaveBinaryStringsToBitColumns( string $sql_mode ): void {
+		$this->assertQuery( "SET sql_mode = '$sql_mode'" );
+		$this->assertQuery( 'CREATE TABLE t (id INT, b BIT(16))' );
+		$this->assertQuery(
+			"INSERT INTO t (id, b) VALUES
+				(1, b'101'),
+				(2, 0x0102),
+				(3, _binary '\x01'),
+				(4, _binary '\\0'),
+				(5, x''),
+				(6, 7),
+				(7, NULL)"
+		);
+		$this->assertQuery( "UPDATE t SET b = b'11' WHERE id = 6" );
+		$this->assertQuery( 'INSERT INTO t (id, b) SELECT 8, 0x00ff00 FROM t WHERE id = 1' );
+
+		$result = $this->assertQuery( 'SELECT id, b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame(
+			array( '5', '258', '1', '0', '0', '3', null, '65280' ),
+			array_column( $result, 'b' )
+		);
+	}
+
+	public static function sqlModesForBitValues(): array {
+		return array(
+			'non-strict mode' => array( 'NO_AUTO_VALUE_ON_ZERO' ),
+			'strict mode'     => array( 'STRICT_TRANS_TABLES' ),
+		);
+	}
+
+	public function testSaveMysqldumpRowWithBitColumns(): void {
+		// A row of the Ninja Forms "nf3_forms" table, as mysqldump writes it.
+		$this->assertQuery( "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'" );
+		$this->assertQuery(
+			'CREATE TABLE `wp_nf3_forms` (
+				`id` int NOT NULL AUTO_INCREMENT,
+				`title` longtext,
+				`key` longtext,
+				`created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+				`updated_at` datetime DEFAULT NULL,
+				`views` int DEFAULT NULL,
+				`subs` int DEFAULT NULL,
+				`form_title` longtext,
+				`default_label_pos` varchar(15),
+				`show_title` bit(1),
+				`clear_complete` bit(1),
+				`hide_complete` bit(1),
+				`logged_in` bit(1),
+				`seq_num` int,
+				PRIMARY KEY (`id`)
+			)'
+		);
+		$this->assertQuery(
+			"INSERT INTO `wp_nf3_forms` VALUES (1,'Contact Me','','2016-08-24 16:39:20',NULL,NULL,NULL,'Contact Me','above',_binary '\x01',_binary '\x01',_binary '\x01',_binary '\\0',6)"
+		);
+
+		$result = $this->assertQuery( 'SELECT show_title + 0 AS show_title, logged_in + 0 AS logged_in FROM `wp_nf3_forms`' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'show_title' => '1',
+					'logged_in'  => '0',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testRejectBinaryStringsOfMoreThan64BitsInBitColumns(): void {
+		$this->assertQuery( 'CREATE TABLE t (b BIT(64))' );
+		// Leading zero bytes are ignored.
+		$this->assertQuery( "INSERT INTO t VALUES (x'007fffffffffffffff')" );
+		$this->assertSame( '9223372036854775807', $this->assertQuery( 'SELECT b + 0 AS b FROM t' )[0]->b );
+
+		$this->assertQueryError(
+			"INSERT INTO t VALUES (x'01ffffffffffffffff')",
+			'Out of range value for a BIT column.'
+		);
+	}
+
 	public function testSelectIndexHintForce() {
 		$this->assertQuery( "INSERT INTO _options (option_name) VALUES ('first');" );
 		$result = $this->assertQuery(

@@ -91,6 +91,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
+		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
 	);
 
 	/**
@@ -1212,6 +1213,30 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		$pattern = preg_replace( '/\\\\(.)/s', '$1', $pattern );
 
 		return $pattern;
+	}
+
+	/**
+	 * A helper to convert a binary string to the value of a BIT column.
+	 *
+	 * The value is the integer that the bytes represent in big-endian order.
+	 * Values that use the 64th bit are returned as unsigned decimal strings.
+	 *
+	 * @param string|null $value The binary string.
+	 * @return int|string|null   The BIT value.
+	 * @throws Exception         When the value has more than 64 bits.
+	 */
+	public function _helper_binary_to_bit_value( $value ) {
+		if ( null === $value ) {
+			return null;
+		}
+
+		$bytes = ltrim( $value, "\0" );
+		if ( strlen( $bytes ) > 8 ) {
+			throw new Exception( 'Out of range value for a BIT column.' );
+		}
+
+		$bit_value = unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1];
+		return $bit_value < 0 ? sprintf( '%u', $bit_value ) : $bit_value;
 	}
 
 	/**

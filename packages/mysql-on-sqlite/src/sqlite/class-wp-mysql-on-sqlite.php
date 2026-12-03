@@ -7245,6 +7245,25 @@ class WP_MySQL_On_SQLite extends PDO {
 						'{fallback}'            => $fallback,
 					)
 				);
+			case 'bit':
+				/*
+				 * MySQL saves a binary string to a BIT column as the integer value
+				 * of its bytes in big-endian order. For example, b'101', 0x05, and
+				 * _binary '\x05' are all saved as 5. These literals are blobs in
+				 * SQLite, which casts a blob to an integer as if it was text, so
+				 * they need to be converted using a helper function.
+				 */
+				return sprintf(
+					"(
+						SELECT CASE
+							WHEN typeof(value) = 'blob' THEN _helper_binary_to_bit_value(value)
+							ELSE %s
+						END
+						FROM (SELECT %s AS value)
+					)",
+					$is_strict_mode ? 'value' : 'CAST(value AS INTEGER)',
+					$translated_value
+				);
 			default:
 				/*
 				 * For all other data types, cast to the SQLite types as follows:
