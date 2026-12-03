@@ -165,6 +165,54 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * Create tables with binary column defaults, as driver versions <= 3.1.2 did.
+	 *
+	 * These versions stored BINARY and VARBINARY defaults as written, and they used
+	 * them and the expression defaults of binary columns as TEXT defaults in SQLite.
+	 */
+	private function createBinaryDefaultTablesFromOlderVersion(): void {
+		$this->assertQuery(
+			"CREATE TABLE t (
+				id INT PRIMARY KEY,
+				hex_string BINARY(2) NOT NULL DEFAULT x'0000',
+				hex_number VARBINARY(4) NOT NULL DEFAULT 0xDEADBEEF,
+				bit_string VARBINARY(4) NOT NULL DEFAULT b'01000001',
+				plain_text VARBINARY(4) NOT NULL DEFAULT 'abcd',
+				empty_text VARBINARY(4) NOT NULL DEFAULT '',
+				expression BLOB DEFAULT ('abc')
+			)"
+		);
+		$this->assertQuery( "CREATE TABLE t_expression (id INT PRIMARY KEY, expression BLOB DEFAULT ('abc'))" );
+
+		$statement = $this->sqlite->prepare(
+			"UPDATE _wp_sqlite_mysql_information_schema_columns SET column_default = ? WHERE table_name = 't' AND column_name = ?"
+		);
+		$statement->execute( array( "x'0000'", 'hex_string' ) );
+		$statement->execute( array( '0xdeadbeef', 'hex_number' ) );
+		$statement->execute( array( "b'01000001'", 'bit_string' ) );
+		$statement->execute( array( 'abcd', 'plain_text' ) );
+
+		$is_legacy_sqlite = version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' );
+		$strict           = $is_legacy_sqlite ? '' : ' STRICT';
+
+		$this->sqlite->exec( 'DROP TABLE t' );
+		$this->sqlite->exec(
+			"CREATE TABLE `t` (
+				`id` INT NOT NULL,
+				`hex_string` BLOB NOT NULL DEFAULT 'x''0000''',
+				`hex_number` BLOB NOT NULL DEFAULT '0xdeadbeef',
+				`bit_string` BLOB NOT NULL DEFAULT 'b''01000001''',
+				`plain_text` BLOB NOT NULL DEFAULT 'abcd',
+				`empty_text` BLOB NOT NULL DEFAULT '',
+				`expression` BLOB DEFAULT ('abc'),
+				PRIMARY KEY (`id`)
+			)$strict"
+		);
+		$this->sqlite->exec( 'DROP TABLE t_expression' );
+		$this->sqlite->exec( "CREATE TABLE `t_expression` (`id` INT NOT NULL, `expression` BLOB DEFAULT ('abc'), PRIMARY KEY (`id`))$strict" );
+	}
+
 	public function testRegexp() {
 		$this->assertQuery(
 			"INSERT INTO _options (option_name, option_value) VALUES ('rss_0123456789abcdef0123456789abcdef', '1');"
@@ -215,6 +263,1281 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 			array( 'NOT RLIKE', '^RSS_.+$', $lowercase_transient ),
 			array( 'NOT REGEXP BINARY', '^RSS_.+$', $lowercase_rss ),
 			array( 'NOT RLIKE BINARY', '^RSS_.+$', $lowercase_rss ),
+		);
+	}
+
+	public function testRegexpFunctionsWithTableColumns() {
+		$this->assertQuery(
+			"INSERT INTO _options (option_name, option_value) VALUES
+				('test-ignore', 'unchanged'),
+				('test-remove', 'unchanged'),
+				('keep', 'unchanged');"
+		);
+
+		$this->assertQuery(
+			"SELECT
+				option_name,
+				REGEXP_REPLACE(option_name, '(-ignore|-remove)\$', '') AS replacement_result,
+				REGEXP_SUBSTR(option_name, '[^-]+\$') AS substring_result,
+				REGEXP_INSTR(option_name, '-') AS position_result
+			FROM _options
+			WHERE REGEXP_LIKE(option_name, '^test-')
+			ORDER BY option_name"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'option_name'        => 'test-ignore',
+					'replacement_result' => 'test',
+					'substring_result'   => 'ignore',
+					'position_result'    => '5',
+				),
+				(object) array(
+					'option_name'        => 'test-remove',
+					'replacement_result' => 'test',
+					'substring_result'   => 'remove',
+					'position_result'    => '5',
+				),
+			),
+			$this->last_result
+		);
+
+		$this->assertQuery(
+			"UPDATE _options
+			SET option_value = REGEXP_REPLACE(option_name, '^test-', '')
+			WHERE REGEXP_LIKE(option_name, '^test-')"
+		);
+		$this->assertQuery( "SELECT option_name, option_value FROM _options WHERE option_value != 'unchanged' ORDER BY option_name" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'option_name'  => 'test-ignore',
+					'option_value' => 'ignore',
+				),
+				(object) array(
+					'option_name'  => 'test-remove',
+					'option_value' => 'remove',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	/**
+	 * @dataProvider regexpLikeQueries
+	 */
+	public function testRegexpLike( $query, $expected_result ) {
+		$this->assertQuery( $query );
+		$this->assertSame( $expected_result, $this->last_result[0]->result );
+	}
+
+	public static function regexpLikeQueries() {
+		return array(
+			'no match type'                    => array( "SELECT REGEXP_LIKE('ABC', 'b') AS result", '1' ),
+			'empty match type'                 => array( "SELECT REGEXP_LIKE('ABC', 'b', '') AS result", '1' ),
+			'case-sensitive'                   => array( "SELECT REGEXP_LIKE('ABC', 'b', 'c') AS result", '0' ),
+			'case-insensitive'                 => array( "SELECT REGEXP_LIKE('ABC', 'b', 'i') AS result", '1' ),
+			'last "i" wins'                    => array( "SELECT REGEXP_LIKE('ABC', 'b', 'ci') AS result", '1' ),
+			'last "c" wins'                    => array( "SELECT REGEXP_LIKE('ABC', 'b', 'ic') AS result", '0' ),
+			'single line'                      => array( "SELECT REGEXP_LIKE('a\\nb', '^b') AS result", '0' ),
+			'multiline'                        => array( "SELECT REGEXP_LIKE('a\\nb', '^b', 'm') AS result", '1' ),
+			'dot without line break'           => array( "SELECT REGEXP_LIKE('a\\nb', 'a.b') AS result", '0' ),
+			'dot with line break'              => array( "SELECT REGEXP_LIKE('a\\nb', 'a.b', 'n') AS result", '1' ),
+			'Unix line breaks'                 => array( "SELECT REGEXP_LIKE('a\\nb', '^b', 'mu') AS result", '1' ),
+			'repeated letters'                 => array( "SELECT REGEXP_LIKE('a\\nb', '^b', 'mm') AS result", '1' ),
+			'NULL subject'                     => array( "SELECT REGEXP_LIKE(NULL, 'b') AS result", null ),
+			'NULL pattern'                     => array( "SELECT REGEXP_LIKE('ABC', NULL) AS result", null ),
+			'NULL match type'                  => array( "SELECT REGEXP_LIKE('ABC', 'b', NULL) AS result", null ),
+			'NULL match type, invalid pattern' => array( "SELECT REGEXP_LIKE('ABC', '(b', NULL) AS result", null ),
+			'NULL REGEXP subject'              => array( "SELECT NULL REGEXP 'b' AS result", null ),
+			'NULL REGEXP pattern'              => array( "SELECT 'ABC' REGEXP NULL AS result", null ),
+			'NULL NOT REGEXP'                  => array( "SELECT NULL NOT REGEXP 'b' AS result", null ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpLikeInvalidMatchTypeQueries
+	 */
+	public function testRegexpLikeWithInvalidMatchType( $query ) {
+		$this->assertQueryError( $query, 'Incorrect arguments to regexp_like' );
+	}
+
+	public static function regexpLikeInvalidMatchTypeQueries() {
+		return array(
+			'subject and pattern' => array( "SELECT REGEXP_LIKE('ABC', 'b', 'x')" ),
+			'NULL subject'        => array( "SELECT REGEXP_LIKE(NULL, 'b', 'x')" ),
+			'NULL pattern'        => array( "SELECT REGEXP_LIKE('ABC', NULL, 'x')" ),
+			'number'              => array( "SELECT REGEXP_LIKE('ABC', 'b', 1)" ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpLikeErrors
+	 */
+	public function testRegexpLikeErrors( $sql, $message ) {
+		$this->assertQueryError( "SELECT $sql", $message );
+	}
+
+	public static function regexpLikeErrors() {
+		return array(
+			'invalid pattern' => array( "REGEXP_LIKE('abc', '(abc')", 'Invalid regular expression: (abc.' ),
+			'unknown escape'  => array( "REGEXP_LIKE('y', '\\\\y')", 'Invalid regular expression: \\y.' ),
+			'ICU escape'      => array( "REGEXP_LIKE('A', '\\\\u0041')", 'Invalid regular expression: \\u0041.' ),
+			'bad property'    => array( "REGEXP_LIKE('a', '\\\\p{Foo}')", 'Invalid regular expression: \\p{Foo}.' ),
+			'operator escape' => array( "'y' REGEXP '\\\\y'", 'Invalid regular expression: \\y.' ),
+			'binary escape'   => array( "X'FF' REGEXP '\\\\y'", 'Invalid regular expression: \\y.' ),
+			'extra argument'  => array(
+				"REGEXP_LIKE('abc', 'abc', 'c', 'extra')",
+				'SQLSTATE[HY000]: General error: 1 wrong number of arguments to function REGEXP_LIKE()',
+			),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpMatchTypeFlagCases
+	 */
+	public function testRegexpMatchTypeMultipleFlags( $match_type, $expected ) {
+		// "^a.b$" matches the last two lines only when case is ignored, "^" matches after
+		// a line break ("m"), and "." matches a line break ("n").
+		$this->assertQuery( "SELECT REGEXP_LIKE('X\\nA\\nB', '^a.b\$', '$match_type') AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpMatchTypeFlagCases() {
+		return array(
+			'"i" after "c"' => array( 'cimn', '1' ),
+			'"c" after "i"' => array( 'imnc', '0' ),
+			'no "m"'        => array( 'cin', '0' ),
+			'no "n"'        => array( 'cim', '0' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpBinaryDataCases
+	 */
+	public function testRegexpFunctionsMatchBinaryDataByBytes( $value, $sql, $expected ) {
+		// Like the REGEXP operator, the functions match data that is not valid UTF-8 byte
+		// by byte, and case-sensitively, unless the match type says otherwise. Positions
+		// count bytes then, like in MySQL binary strings.
+		$this->assertQuery( 'CREATE TABLE blobs (b BLOB)' );
+		$this->assertQuery( "INSERT INTO blobs VALUES ($value)" );
+		$this->assertQuery( "SELECT $sql AS r FROM blobs" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpBinaryDataCases() {
+		return array(
+			'any byte'                         => array( "X'61FF62'", "REGEXP_LIKE(b, 'a.b')", '1' ),
+			'other case'                       => array( "X'61FF62'", "REGEXP_LIKE(b, 'A.B')", '0' ),
+			'ignore case'                      => array( "X'61FF62'", "REGEXP_LIKE(b, 'A.B', 'i')", '1' ),
+			'match case'                       => array( "X'61FF62'", "REGEXP_LIKE(b, 'a.b', 'c')", '1' ),
+			'0x85 in a character'              => array( "X'78C485FF79'", "REGEXP_LIKE(b, 'x.*y')", '1' ),
+			'CR'                               => array( "X'610D62FF'", "REGEXP_LIKE(b, 'a.b')", '0' ),
+			'CR, Unix line break'              => array( "X'610D62FF'", "REGEXP_LIKE(b, 'a.b', 'u')", '1' ),
+
+			'REGEXP_REPLACE, any byte'         => array( "X'61FF62'", "REGEXP_REPLACE(b, 'a.b', 'x')", 'x' ),
+			'REGEXP_REPLACE, other case'       => array( "X'61FF41'", "REGEXP_REPLACE(b, 'a', 'x')", "x\xFFA" ),
+			'REGEXP_REPLACE, ignore case'      => array( "X'61FF41'", "REGEXP_REPLACE(b, 'a', 'x', 1, 0, 'i')", "x\xFFx" ),
+			'REGEXP_REPLACE, pos'              => array( "X'C485FF61'", "REGEXP_REPLACE(b, '.', 'x', 3)", "\xC4\x85xx" ),
+			'REGEXP_REPLACE, pos one past end' => array( "X'C485FF'", "REGEXP_REPLACE(b, '\$', 'x', 4)", "\xC4\x85\xFFx" ),
+			'REGEXP_REPLACE, occurrence'       => array( "X'C485FF'", "REGEXP_REPLACE(b, '(.)', '[\$1]', 2, 1)", "\xC4[\x85]\xFF" ),
+			'REGEXP_REPLACE, empty matches'    => array( "X'C485FF'", "REGEXP_REPLACE(b, 'x*', '-')", "-\xC4-\x85-\xFF-" ),
+
+			'REGEXP_SUBSTR, any byte'          => array( "X'61FF62'", "REGEXP_SUBSTR(b, 'a.b')", "a\xFFb" ),
+			'REGEXP_SUBSTR, other case'        => array( "X'61FF41'", "REGEXP_SUBSTR(b, 'a.a')", null ),
+			'REGEXP_SUBSTR, ignore case'       => array( "X'61FF41'", "REGEXP_SUBSTR(b, 'a.a', 1, 1, 'i')", "a\xFFA" ),
+			'REGEXP_SUBSTR, pos'               => array( "X'C485FF61'", "REGEXP_SUBSTR(b, '.', 2)", "\x85" ),
+			'REGEXP_SUBSTR, pos one past end'  => array( "X'C485FF'", "REGEXP_SUBSTR(b, 'x*', 4)", '' ),
+			'REGEXP_SUBSTR, occurrence'        => array( "X'C485FF'", "REGEXP_SUBSTR(b, '.', 1, 3)", "\xFF" ),
+			'REGEXP_SUBSTR, empty matches'     => array( "X'C485FF'", "REGEXP_SUBSTR(b, 'x*', 1, 4)", '' ),
+
+			'REGEXP_INSTR, other case'         => array( "X'61FF41'", "REGEXP_INSTR(b, 'A')", '3' ),
+			'REGEXP_INSTR, ignore case'        => array( "X'61FF41'", "REGEXP_INSTR(b, 'A', 1, 1, 0, 'i')", '1' ),
+			'REGEXP_INSTR, position'           => array( "X'C485FF61'", "REGEXP_INSTR(b, 'a')", '4' ),
+			'REGEXP_INSTR, end position'       => array( "X'C485FF61'", "REGEXP_INSTR(b, '.\$', 1, 1, 1)", '5' ),
+			'REGEXP_INSTR, pos'                => array( "X'C485FF61'", "REGEXP_INSTR(b, '^.', 2)", '2' ),
+			'REGEXP_INSTR, occurrence'         => array( "X'C485FF'", "REGEXP_INSTR(b, '.', 1, 3)", '3' ),
+			'REGEXP_INSTR, empty matches'      => array( "X'C485FF'", "REGEXP_INSTR(b, 'x*', 1, 3)", '3' ),
+		);
+	}
+
+	public function testRegexpBacktrackLimit() {
+		// Classic exponential-backtracking pattern that exceeds PCRE's default
+		// backtrack limit; exercises the PREG_BACKTRACK_LIMIT_ERROR branch of
+		// regexp_fail().
+		$subject = str_repeat( 'a', 30 );
+		$this->assertQueryError(
+			"SELECT REGEXP_LIKE('$subject', '^(a?){30}a{30}\$')",
+			'Regular expression evaluation exceeded internal limits.'
+		);
+	}
+
+	public function testRegexpLimitOnlyOnEmptySubject() {
+		// Only an empty subject exceeds the backtrack limit, so other subjects still match.
+		$pattern = 'x|(?:a?|b?){20}(?!$)';
+		$this->assertQuery(
+			"SELECT 'x' REGEXP '$pattern' AS operator_result, REGEXP_LIKE('x', '$pattern') AS like_result"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'operator_result' => '1',
+					'like_result'     => '1',
+				),
+			),
+			$this->last_result
+		);
+		$this->assertQueryError(
+			"SELECT REGEXP_LIKE('', '$pattern')",
+			'Regular expression evaluation exceeded internal limits.'
+		);
+	}
+
+	public function testRegexpJitStackLimit() {
+		// A repeated group exhausts PHP's JIT stack after a few thousand characters.
+		$subject = str_repeat( 'a', 20000 );
+		if ( PHP_VERSION_ID < 70300 ) {
+			// PHP 7.2 can't retry without JIT. With JIT off, its PCRE 8 recurses on
+			// the C stack, and the default limit of 100,000 overflows the stack.
+			$this->iniSet( 'pcre.recursion_limit', '1000' );
+			$this->assertQueryError(
+				"SELECT REGEXP_LIKE('$subject', '^(a|b)*\$')",
+				'Regular expression evaluation exceeded internal limits.'
+			);
+			return;
+		}
+		$this->assertQuery(
+			"SELECT
+				'$subject' REGEXP '^(a|b)*\$' AS operator_result,
+				REGEXP_LIKE('$subject', '^(a|b)*\$') AS like_result,
+				LENGTH(REGEXP_SUBSTR('$subject', '(a|b)+')) AS substr_length,
+				REGEXP_INSTR('$subject', '(a|b)+\$', 1, 1, 1) AS instr_result"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'operator_result' => '1',
+					'like_result'     => '1',
+					'substr_length'   => '20000',
+					'instr_result'    => '20001',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	public function testRegexpLimitWithoutJit() {
+		// Matching without JIT has a limit, too.
+		if ( PHP_VERSION_ID < 70300 ) {
+			// With JIT off, PHP 7.2's PCRE 8 recurses on the C stack, and the
+			// default limit of 100,000 overflows the stack.
+			$this->iniSet( 'pcre.recursion_limit', '1000' );
+		}
+		$subject = str_repeat( 'a', 200000 );
+		$this->assertQueryError(
+			"SELECT REGEXP_LIKE('$subject', '^(a|b)*\$')",
+			'Regular expression evaluation exceeded internal limits.'
+		);
+	}
+
+	public function testRegexpLegacyOperatorRegression() {
+		// The legacy REGEXP operator must keep working alongside REGEXP_LIKE.
+		$this->assertQuery( "SELECT 'abc' REGEXP 'ABC' AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT 'abc' REGEXP 'xyz' AS r" );
+		$this->assertSame( '0', $this->last_result[0]->r );
+	}
+
+	public function testRegexpLegacyOperatorNullPropagation() {
+		$this->assertQuery( "SELECT NULL REGEXP 'a' AS r" );
+		$this->assertNull( $this->last_result[0]->r );
+		$this->assertQuery( "SELECT 'a' RLIKE NULL AS r" );
+		$this->assertNull( $this->last_result[0]->r );
+	}
+
+	public function testRegexpLegacyOperatorInvalidPattern() {
+		$this->assertQueryError(
+			"SELECT 'abc' REGEXP '(abc'",
+			'Invalid regular expression: (abc.'
+		);
+		$this->assertQueryError(
+			"SELECT 'abc' RLIKE ''",
+			'Illegal argument to a regular expression.'
+		);
+	}
+
+	public function testRegexpLegacyOperatorEscapedDelimiter() {
+		$this->assertQuery( "SELECT '/' REGEXP '\\\\/' AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT '/' REGEXP '\\\\Q/\\\\E' AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public function testRegexpLegacyOperatorNumericOperands() {
+		$this->assertQuery( "SELECT 123 REGEXP '^12' AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT 'x123' NOT REGEXP 123 AS r" );
+		$this->assertSame( '0', $this->last_result[0]->r );
+	}
+
+	public function testRegexpLegacyOperatorUtf8Handling() {
+		$this->assertQuery( "SELECT 'é' REGEXP '^.\$' AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT CAST(X'FF' AS CHAR) REGEXP BINARY CAST(X'FF' AS CHAR) AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public function testRegexpNulBytePattern() {
+		// A pattern starting with a NUL byte is an ordinary case-insensitive pattern.
+		// NUL bytes also match in quoted text and after a backslash.
+		$this->assertQuery( 'CREATE TABLE nul_patterns (id INT PRIMARY KEY, s TEXT, p TEXT)' );
+		$this->assertQuery(
+			"INSERT INTO nul_patterns VALUES
+				(1, X'610062', X'0042'),
+				(2, 'aBc', X'0062'),
+				(3, 'abc', 'B'),
+				(4, X'61002F62', CONCAT('\\\\Qa', X'00', '/b\\\\E')),
+				(5, X'610062', CONCAT('a\\\\', X'00', 'B'))"
+		);
+		$this->assertQuery(
+			'SELECT
+				s REGEXP p AS matched,
+				s NOT REGEXP p AS not_matched,
+				s REGEXP BINARY p AS binary_matched,
+				REGEXP_LIKE(s, p) AS like_matched,
+				REGEXP_INSTR(s, p) AS position
+			FROM nul_patterns ORDER BY id'
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'matched'        => '1',
+					'not_matched'    => '0',
+					'binary_matched' => '0',
+					'like_matched'   => '1',
+					'position'       => '2',
+				),
+				(object) array(
+					'matched'        => '0',
+					'not_matched'    => '1',
+					'binary_matched' => '0',
+					'like_matched'   => '0',
+					'position'       => '0',
+				),
+				(object) array(
+					'matched'        => '1',
+					'not_matched'    => '0',
+					'binary_matched' => '0',
+					'like_matched'   => '1',
+					'position'       => '2',
+				),
+				(object) array(
+					'matched'        => '1',
+					'not_matched'    => '0',
+					'binary_matched' => '1',
+					'like_matched'   => '1',
+					'position'       => '1',
+				),
+				(object) array(
+					'matched'        => '1',
+					'not_matched'    => '0',
+					'binary_matched' => '0',
+					'like_matched'   => '1',
+					'position'       => '1',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	public function testRegexpLegacyOperatorPrecedence() {
+		// REGEXP binds tighter than comparison operators.
+		$this->assertQuery(
+			"SELECT
+				1 = 'a' REGEXP 'a' AS a,
+				0 = 'a' REGEXP 'b' AS b,
+				'a' REGEXP 'a' = 1 AS c,
+				1 = 'a' NOT REGEXP 'b' AS d,
+				1 + 1 REGEXP '2' AS e,
+				NOT 'a' REGEXP 'b' AS f"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '1',
+					'b' => '1',
+					'c' => '1',
+					'd' => '1',
+					'e' => '1',
+					'f' => '1',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	public function testRegexpLegacyOperatorMatchesBinaryDataByBytes() {
+		// Non-UTF-8 data is matched like MySQL binary strings: byte by byte and case-sensitively.
+		$this->assertQuery( 'CREATE TABLE blobs (id INT PRIMARY KEY, b BLOB)' );
+		$this->assertQuery( "INSERT INTO blobs VALUES (1, X'61FF62'), (2, NULL)" );
+		$this->assertQuery(
+			"SELECT
+				b REGEXP 'a.b' AS any_byte,
+				b REGEXP '^a.b\$' AS anchored,
+				b REGEXP 'A' AS other_case,
+				b NOT REGEXP 'zzz' AS negated,
+				b REGEXP X'FF62' AS binary_pattern,
+				b REGEXP X'FE' AS other_byte
+			FROM blobs ORDER BY id"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'any_byte'       => '1',
+					'anchored'       => '1',
+					'other_case'     => '0',
+					'negated'        => '1',
+					'binary_pattern' => '1',
+					'other_byte'     => '0',
+				),
+				(object) array(
+					'any_byte'       => null,
+					'anchored'       => null,
+					'other_case'     => null,
+					'negated'        => null,
+					'binary_pattern' => null,
+					'other_byte'     => null,
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	/**
+	 * @dataProvider regexpBinaryLineBreakCases
+	 */
+	public function testRegexpBinaryLineBreaks( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpBinaryLineBreakCases() {
+		// MySQL reads CR and LF as line breaks in binary data, but not the byte 0x85,
+		// which is a part of characters like "ą" (0xC4 0x85).
+		return array(
+			'0x85 in a character' => array( "CAST('xąy' AS BINARY) REGEXP BINARY 'x.*y'", '1' ),
+			'0x85 alone'          => array( "X'788579' REGEXP BINARY 'x.y'", '1' ),
+			'CR'                  => array( "X'780D79' REGEXP BINARY 'x.y'", '0' ),
+			'LF'                  => array( "X'780A79' REGEXP BINARY 'x.y'", '0' ),
+		);
+	}
+
+	public function testRegexpLineBreaksInInvalidUtf8() {
+		// Data that is not valid UTF-8 is matched as binary data.
+		$this->assertQuery( 'CREATE TABLE blobs (id INT PRIMARY KEY, b BLOB)' );
+		$this->assertQuery( "INSERT INTO blobs VALUES (1, X'78C485FF79')" );
+		$this->assertQuery( "SELECT b REGEXP 'x.*y' AS r FROM blobs" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public function testRegexpCachedPatterns() {
+		// A pattern compiles differently for text and binary data, and for each match
+		// type. The second row reuses the compiled patterns of the first one.
+		$this->assertQuery( 'CREATE TABLE blobs (id INT PRIMARY KEY, b BLOB)' );
+		$this->assertQuery( "INSERT INTO blobs VALUES (1, X'61FF62'), (2, X'61FF62')" );
+		$this->assertQuery(
+			"SELECT
+				'aXb' REGEXP 'A.B' AS text_result,
+				b REGEXP 'A.B' AS bytes_result,
+				REGEXP_LIKE('aXb', 'A.B', 'c') AS match_case,
+				REGEXP_LIKE('aXb', 'A.B', 'i') AS ignore_case
+			FROM blobs ORDER BY id"
+		);
+		$row = (object) array(
+			'text_result'  => '1',
+			'bytes_result' => '0',
+			'match_case'   => '0',
+			'ignore_case'  => '1',
+		);
+		$this->assertEquals( array( $row, $row ), $this->last_result );
+	}
+
+	public function testRegexpMorePatternsThanCached() {
+		$this->assertQuery( 'CREATE TABLE patterns (id INT PRIMARY KEY, s TEXT, p TEXT)' );
+		$values = array();
+		for ( $i = 1; $i <= 200; $i++ ) {
+			$values[] = "($i, 'value $i', '^value $i\$')";
+		}
+		$this->assertQuery( 'INSERT INTO patterns VALUES ' . implode( ', ', $values ) );
+		$this->assertQuery( 'SELECT COUNT(*) AS matched FROM patterns WHERE s REGEXP p' );
+		$this->assertSame( '200', $this->last_result[0]->matched );
+		$this->assertQuery( 'SELECT COUNT(*) AS matched FROM patterns a JOIN patterns b ON a.s REGEXP b.p' );
+		$this->assertSame( '200', $this->last_result[0]->matched );
+	}
+
+	public function testRegexpLikeEscapedDelimiter() {
+		$this->assertQuery( "SELECT REGEXP_LIKE('/', '\\\\/') AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_LIKE('/', '\\\\Q/\\\\E', 'c') AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public function testRegexpEscapedKIsLiteral() {
+		// Like ICU, read "\K" as "K", also in a set. In quoted text, it stays "\K".
+		$this->assertQuery(
+			"SELECT
+				REGEXP_LIKE('K', '\\\\K') AS letter,
+				REGEXP_LIKE('ab', 'a\\\\Kb') AS no_reset,
+				'aKb' REGEXP 'a\\\\Kb' AS operator_result,
+				REGEXP_LIKE('K', '[\\\\K]') AS in_set,
+				REGEXP_LIKE('\\\\K', '^\\\\Q\\\\K\\\\E\$') AS quoted"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'letter'          => '1',
+					'no_reset'        => '0',
+					'operator_result' => '1',
+					'in_set'          => '1',
+					'quoted'          => '1',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	/**
+	 * @dataProvider regexpUnterminatedQuoteCases
+	 */
+	public function testRegexpUnterminatedQuote( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpUnterminatedQuoteCases() {
+		// Quoted text without "\E" runs to the end of the pattern, so a trailing backslash is literal.
+		return array(
+			'trailing backslash'           => array( "REGEXP_LIKE('a\\\\', '\\\\Qa\\\\')", '1' ),
+			'trailing backslash, no match' => array( "REGEXP_LIKE('a', '\\\\Qa\\\\')", '0' ),
+			'trailing backslash, operator' => array( "'a\\\\' REGEXP '\\\\Qa\\\\'", '1' ),
+			'two trailing backslashes'     => array( "REGEXP_LIKE('a\\\\\\\\', '^\\\\Qa\\\\\\\\')", '1' ),
+			'literal dot'                  => array( "REGEXP_LIKE('a.b', '^\\\\Qa.b')", '1' ),
+			'literal dot, no match'        => array( "REGEXP_LIKE('axb', '^\\\\Qa.b')", '0' ),
+			'empty'                        => array( "REGEXP_LIKE('', '\\\\Q')", '1' ),
+		);
+	}
+
+	public function testRegexpLikeNumericOperands() {
+		$this->assertQuery( 'SELECT REGEXP_LIKE(123, 2) AS r' );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public function testRegexpUnicodeNewlineHandling() {
+		$this->assertQuery( "SELECT REGEXP_LIKE(CAST(X'610D62' AS CHAR), 'a.b', 'c') AS r" );
+		$this->assertSame( '0', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_LIKE(CAST(X'610D62' AS CHAR), '^b', 'cm') AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_LIKE(CAST(X'610D62' AS CHAR), 'a.b', 'cu') AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_LIKE(CAST(X'61E280A862' AS CHAR), '^b', 'cm') AS r" );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	/**
+	 * @dataProvider regexpReplaceBasicCases
+	 */
+	public function testRegexpReplaceBasic( $expr, $pattern, $replacement, $expected ) {
+		$this->assertQuery(
+			sprintf(
+				"SELECT REGEXP_REPLACE('%s', '%s', '%s') AS r",
+				addslashes( $expr ),
+				addslashes( $pattern ),
+				addslashes( $replacement )
+			)
+		);
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpReplaceBasicCases() {
+		return array(
+			'simple'           => array( 'abcabc', 'b', 'X', 'aXcaXc' ),
+			'no match'         => array( 'abc', 'z', 'X', 'abc' ),
+			'quantifier'       => array( 'aabbcc', 'b+', 'B', 'aaBcc' ),
+			'groups'           => array( 'John Doe', '(\\w+) (\\w+)', '$2 $1', 'Doe John' ),
+			'case-insensitive' => array( 'ABC', 'abc', 'x', 'x' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpReplaceErrors
+	 */
+	public function testRegexpReplaceErrors( $sql, $message ) {
+		$this->assertQueryError( "SELECT $sql", $message );
+	}
+
+	public static function regexpReplaceErrors() {
+		// Like MySQL, check the pattern and pos before NULL arguments make the result NULL.
+		$pos_error = "Incorrect parameters in the call to native function 'regexp_replace'";
+		return array(
+			'pos zero'                             => array( "REGEXP_REPLACE('abc', 'a', 'X', 0)", $pos_error ),
+			'pos negative'                         => array( "REGEXP_REPLACE('abc', 'a', 'X', -1)", $pos_error ),
+			'pos zero, empty subject'              => array( "REGEXP_REPLACE('', 'a', 'X', 0)", $pos_error ),
+			'pos zero, NULL subject'               => array( "REGEXP_REPLACE(NULL, 'a', 'X', 0)", $pos_error ),
+			'pos zero, NULL pattern'               => array( "REGEXP_REPLACE('abc', NULL, 'X', 0)", $pos_error ),
+			'pos zero, NULL replacement'           => array( "REGEXP_REPLACE('abc', 'a', NULL, 0)", $pos_error ),
+			'invalid pattern, pos zero'            => array( "REGEXP_REPLACE('abc', '(', 'X', 0)", 'Invalid regular expression: (.' ),
+			'invalid pattern, NULL subject'        => array( "REGEXP_REPLACE(NULL, '(', 'X')", 'Invalid regular expression: (.' ),
+			'invalid pattern, NULL pos'            => array( "REGEXP_REPLACE('abc', '(', 'X', NULL)", 'Invalid regular expression: (.' ),
+			'empty pattern, NULL subject'          => array( "REGEXP_REPLACE(NULL, '', 'X')", 'Illegal argument to a regular expression.' ),
+			'pos two past end'                     => array( "REGEXP_REPLACE('abc', 'a', 'X', 5)", 'Index out of bounds in regular expression search.' ),
+			'pos far past end'                     => array( "REGEXP_REPLACE('abc', 'a', 'X', 10)", 'Index out of bounds in regular expression search.' ),
+			'invalid match type'                   => array( "REGEXP_REPLACE('abc', 'a', 'X', 1, 0, 'x')", 'Incorrect arguments to regexp_replace' ),
+			'invalid match type, NULL subject'     => array( "REGEXP_REPLACE(NULL, 'a', 'X', 1, 0, 'x')", 'Incorrect arguments to regexp_replace' ),
+			'invalid match type, NULL replacement' => array( "REGEXP_REPLACE('abc', 'a', NULL, 1, 0, 'x')", 'Incorrect arguments to regexp_replace' ),
+			'extra argument'                       => array(
+				"REGEXP_REPLACE('abc', 'a', 'x', 1, 0, 'c', 'extra')",
+				'SQLSTATE[HY000]: General error: 1 wrong number of arguments to function REGEXP_REPLACE()',
+			),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpReplaceFullCases
+	 */
+	public function testRegexpReplaceFull( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpReplaceFullCases() {
+		return array(
+			// pos: only replace from position 3 onward (1-based, character).
+			'pos=3'                   => array( "REGEXP_REPLACE('abcabc', 'b', 'X', 3)", 'abcaXc' ),
+			// occurrence=1: replace only the first match after pos.
+			'occurrence=1 from start' => array( "REGEXP_REPLACE('abcabc', 'b', 'X', 1, 1)", 'aXcabc' ),
+			// occurrence=2 from start.
+			'occurrence=2 from start' => array( "REGEXP_REPLACE('abcabc', 'b', 'X', 1, 2)", 'abcaXc' ),
+			// occurrence=0 means all matches from pos.
+			'occurrence=0 from pos 3' => array( "REGEXP_REPLACE('abcabc', 'b', 'X', 3, 0)", 'abcaXc' ),
+			// match_type c with default pos/occurrence.
+			'match_type c'            => array( "REGEXP_REPLACE('ABC', 'abc', 'x', 1, 0, 'c')", 'ABC' ),
+			// match_type i.
+			'match_type i'            => array( "REGEXP_REPLACE('ABC', 'abc', 'x', 1, 0, 'i')", 'x' ),
+			// Multi-byte pos: skip the first character, replace only in the rest.
+			'multibyte pos'           => array( "REGEXP_REPLACE('éabc', 'a', 'X', 2)", 'éXbc' ),
+			// MySQL allows pos = char_count + 1.
+			'pos one past end'        => array( "REGEXP_REPLACE('abc', 'a', 'X', 4)", 'abc' ),
+			'zero-width at end'       => array( "REGEXP_REPLACE('abc', '\$', 'X', 4)", 'abcX' ),
+			'null expr'               => array( "REGEXP_REPLACE(NULL, 'a', 'b')", null ),
+			'null pattern'            => array( "REGEXP_REPLACE('abc', NULL, 'b')", null ),
+			'null replacement'        => array( "REGEXP_REPLACE('abc', 'a', NULL)", null ),
+			// A NULL match_type returns NULL before the pattern and pos are checked.
+			'null match_type first'   => array( "REGEXP_REPLACE('abc', '(abc', 'x', 0, 0, NULL)", null ),
+			// A NULL occurrence returns NULL before pos is checked.
+			'null occurrence, pos 0'  => array( "REGEXP_REPLACE('abc', 'a', 'x', 0, NULL)", null ),
+		);
+	}
+
+	public function testRegexpReplaceNumericOperands() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE(123, '2', 9) AS r" );
+		$this->assertSame( '193', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceOccurrenceBeyondMatches() {
+		// MySQL: if occurrence exceeds the number of matches, return subject unchanged.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', 'a', 'X', 1, 5) AS r" );
+		$this->assertSame( 'abc', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceNegativeOccurrenceClamped() {
+		// MySQL clamps negative occurrence to 1; 0 still means "replace all".
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abcabc', 'b', 'X', 1, -100) AS r" );
+		$this->assertSame( 'aXcabc', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceOccurrenceBackreferenceForms() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(a)(b)(c)', '\$2\$1', 1, 1) AS r" );
+		$this->assertSame( 'ba', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceBraceBackrefIsInvalid() {
+		// MySQL/ICU rejects "${N}"; only named groups are referenced with braces.
+		$this->assertQueryError(
+			"SELECT REGEXP_REPLACE('abc', '(a)(b)(c)', '\${2}\${1}', 1, 1)",
+			'A capture group has an invalid name.'
+		);
+	}
+
+	public function testRegexpReplaceNamedGroupReference() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<x>b)', '[\${x}]') AS r" );
+		$this->assertSame( 'a[b]c', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<x>b)(?<y>c)', '[\${y}\${x}\$1]') AS r" );
+		$this->assertSame( 'a[cbb]', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<x1>b)', '[\${x1}]') AS r" );
+		$this->assertSame( 'a[b]c', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<B>b)', '[\${B}]') AS r" );
+		$this->assertSame( 'a[b]c', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<x>b)', '[\${x}1]') AS r" );
+		$this->assertSame( 'a[b1]c', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(?<x>b)', '\\\\\${x}') AS r" );
+		$this->assertSame( 'a${x}c', $this->last_result[0]->r );
+
+		// Unmatched named groups expand to an empty string.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('ac', '(?<x>b)?c', '[\${x}]') AS r" );
+		$this->assertSame( 'a[]', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', 'a(?<x>b)?', '[\${x}]') AS r" );
+		$this->assertSame( '[]', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceInvalidNamedGroupReference() {
+		$cases = array(
+			array( '(?<x>b)', '[${x]' ),
+			array( '(?<x>b)', '[${}]' ),
+			array( '(?<x>b)', '[${y}]' ),
+			array( '(?<x>b)', '[${ x}]' ),
+			array( '(?<x>b)', '[$x]' ),
+			array( '(?<ab>b)', '[${a}]' ),
+			array( '(?<B>b)', '[${b}]' ),
+			// ICU names in "${name}" exclude the digit 0.
+			array( '(?<x0>b)', '[${x0}]' ),
+		);
+		foreach ( $cases as $case ) {
+			list( $pattern, $replacement ) = $case;
+			$this->assertQueryError(
+				"SELECT REGEXP_REPLACE('abc', '$pattern', '$replacement')",
+				'A capture group has an invalid name.'
+			);
+		}
+	}
+
+	public function testRegexpReplaceBackslashDigitIsLiteral() {
+		// MySQL strips backslash before any character; "\2\1" becomes "21".
+		$this->assertQuery( "SELECT REGEXP_REPLACE('xyzabc', '(a)(b)(c)', '\\\\2\\\\1', 1, 1) AS r" );
+		$this->assertSame( 'xyz21', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceFullMatchBackref() {
+		// "$0" is the whole match.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', 'b', '[\$0]') AS r" );
+		$this->assertSame( 'a[b]c', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceBackslashZeroIsLiteral() {
+		// "\0" is literal "0", not the full match.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', 'b', '[\\\\0]') AS r" );
+		$this->assertSame( 'a[0]c', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceDollarDigitGreedyFallback() {
+		// "$10" with a single capture group is "$1" followed by literal "0".
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', '(b)', '[\$10]') AS r" );
+		$this->assertSame( 'a[b0]c', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceDollarWithoutDigitErrors() {
+		$this->assertQueryError(
+			"SELECT REGEXP_REPLACE('abc', 'b', 'x\$y')",
+			'A capture group has an invalid name.'
+		);
+	}
+
+	public function testRegexpReplaceDollarOutOfBoundsErrors() {
+		$this->assertQueryError(
+			"SELECT REGEXP_REPLACE('abc', '(b)', '[\$9]')",
+			'Index out of bounds in regular expression search.'
+		);
+	}
+
+	public function testRegexpReplacePreservesNumericCaptureIndexes() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', '(?<x>a)(?<y>b)?', '[\$2]') AS r" );
+		$this->assertSame( '[]', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', '(a)|(b)', '[\$2]') AS r" );
+		$this->assertSame( '[]', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceTrailingUnmatchedGroups() {
+		// Unmatched groups at the end of the pattern still count as groups.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', 'a(b)?', '[\$1]') AS r" );
+		$this->assertSame( '[]', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('aa', 'a(b)?', '[\$1]') AS r" );
+		$this->assertSame( '[][]', $this->last_result[0]->r );
+
+		// "$10" refers to the tenth group even when groups 2-10 did not match.
+		$pattern = '(a)(b)?(c)?(d)?(e)?(f)?(g)?(h)?(i)?(j)?';
+		$this->assertQuery( "SELECT REGEXP_REPLACE('ab', '$pattern', '[\$10]') AS r" );
+		$this->assertSame( '[]', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('ab', '$pattern', '[\$11]') AS r" );
+		$this->assertSame( '[a1]', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceTrailingBackslashDropped() {
+		// Trailing lone backslash is dropped (matches MySQL).
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', 'a', 'x\\\\') AS r" );
+		$this->assertSame( 'x', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceBackslashLetterIsLiteral() {
+		// "\q" -> "q" (backslash stripped before any char, including letters).
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', 'b', '[\\\\q]') AS r" );
+		$this->assertSame( 'a[q]c', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceOccurrenceLookbehind() {
+		// A lookbehind sees the text before the match, also when only one match is replaced.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abcabc', '(?<=a)b', 'X', 1, 1) AS r" );
+		$this->assertSame( 'aXcabc', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abcabc', '(?<=a)b', 'X', 1, 2) AS r" );
+		$this->assertSame( 'abcaXc', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceLookbehindAcrossPos() {
+		// The lookbehind sees bytes before pos because the full subject is kept.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('ab', '(?<=a)b', 'X', 2) AS r" );
+		$this->assertSame( 'aX', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceOccurrenceZeroWidth() {
+		// Zero-width match at a word boundary.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc def', '\\\\b', '|', 1, 1) AS r" );
+		$this->assertSame( '|abc def', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc def', '\\\\b', '|', 1, 2) AS r" );
+		$this->assertSame( 'abc| def', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceOccurrenceLiteralEscapes() {
+		// \\ -> literal backslash in the replacement. SQL string literal tricks:
+		// PHP source "\\\\\\\\" is 4 backslashes, which SQL parses as 2 backslashes
+		// received by the function; the replacement grammar expander folds those
+		// to a single literal backslash.
+		$this->assertQuery( "SELECT REGEXP_REPLACE('a', 'a', '\\\\\\\\', 1, 1) AS r" );
+		$this->assertSame( '\\', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceEmptyReplacement() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE('abc', 'b', '') AS r" );
+		$this->assertSame( 'ac', $this->last_result[0]->r );
+	}
+
+	public function testRegexpReplaceLeavesEmptySubjectUnchanged() {
+		$this->assertQuery( "SELECT REGEXP_REPLACE('', '\$', 'X') AS r" );
+		$this->assertSame( '', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_REPLACE('', '\$', '\$x') AS r" );
+		$this->assertSame( '', $this->last_result[0]->r );
+	}
+
+	/**
+	 * @dataProvider regexpMatchEndAnchorCases
+	 */
+	public function testRegexpMatchEndAnchor( $sql, $expected ) {
+		// Like in ICU, "\G" matches only at the start of the subject and where the
+		// previous match ended. So it doesn't match at pos, or after an empty match.
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpMatchEndAnchorCases() {
+		return array(
+			'REGEXP_REPLACE, empty matches'     => array( "REGEXP_REPLACE('abc', '\\\\G', '-')", '-abc' ),
+			'REGEXP_REPLACE, after a match'     => array( "REGEXP_REPLACE('aab', '\\\\Ga', '-')", '--b' ),
+			'REGEXP_REPLACE, after empty match' => array( "REGEXP_REPLACE('000123', '\\\\G0*', 'x')", 'xx123' ),
+			'REGEXP_REPLACE, pos'               => array( "REGEXP_REPLACE('aab', '\\\\Ga', '-', 2)", 'aab' ),
+			'REGEXP_REPLACE, second occurrence' => array( "REGEXP_REPLACE('aab', '\\\\Ga', '-', 1, 2)", 'a-b' ),
+			'REGEXP_REPLACE, in a comment'      => array( "REGEXP_REPLACE('aa', '(?#\\\\G)a', 'x', 2)", 'ax' ),
+			'REGEXP_REPLACE, escaped backslash' => array( "REGEXP_REPLACE('a\\\\Gb', '\\\\\\\\G', '-', 2)", 'a-b' ),
+
+			'REGEXP_SUBSTR, after empty match'  => array( "REGEXP_SUBSTR('abc', '\\\\G', 1, 2)", null ),
+			'REGEXP_SUBSTR, pos'                => array( "REGEXP_SUBSTR('abc', '\\\\G.', 2)", null ),
+			'REGEXP_SUBSTR, in a comment'       => array( "REGEXP_SUBSTR('aa', '(?#\\\\G)a', 2)", 'a' ),
+			'REGEXP_SUBSTR, second occurrence'  => array( "REGEXP_SUBSTR('abc', '\\\\G.', 1, 2)", 'b' ),
+
+			// REGEXP_INSTR() searches the subject from pos on, as if it started there.
+			'REGEXP_INSTR, after empty match'   => array( "REGEXP_INSTR('abc', '\\\\G', 1, 2)", '0' ),
+			'REGEXP_INSTR, pos'                 => array( "REGEXP_INSTR('abc', '\\\\G.', 2)", '2' ),
+			'REGEXP_INSTR, second occurrence'   => array( "REGEXP_INSTR('abc', '\\\\G.', 2, 2)", '3' ),
+			'REGEXP_INSTR, in a comment'        => array( "REGEXP_INSTR('aa', '(?#\\\\G)a', 1, 2)", '2' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpSubstrCases
+	 */
+	public function testRegexpSubstr( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpSubstrCases() {
+		return array(
+			'basic match'            => array( "REGEXP_SUBSTR('abc123def', '[0-9]+')", '123' ),
+			'no match'               => array( "REGEXP_SUBSTR('abcdef', '[0-9]+')", null ),
+			'pos'                    => array( "REGEXP_SUBSTR('abc123def456', '[0-9]+', 5)", '23' ),
+			'pos with occurrence=2'  => array( "REGEXP_SUBSTR('abc123def456', '[0-9]+', 5, 2)", '456' ),
+			'occurrence'             => array( "REGEXP_SUBSTR('a1 b2 c3', '[a-z][0-9]', 1, 2)", 'b2' ),
+			'occurrence too high'    => array( "REGEXP_SUBSTR('a1 b2', '[a-z][0-9]', 1, 5)", null ),
+			'match_type c'           => array( "REGEXP_SUBSTR('ABC', 'abc', 1, 1, 'c')", null ),
+			'multibyte match'        => array( "REGEXP_SUBSTR('café', 'é')", 'é' ),
+			// MySQL allows pos = char_count + 1.
+			'pos one past end'       => array( "REGEXP_SUBSTR('abc', 'a', 4)", null ),
+			'zero-width at end'      => array( "REGEXP_SUBSTR('abc', '\$', 4)", '' ),
+			'null expr'              => array( 'REGEXP_SUBSTR(NULL, \'abc\')', null ),
+			'null pattern'           => array( "REGEXP_SUBSTR('abc', NULL)", null ),
+			'null pos'               => array( "REGEXP_SUBSTR('abc', 'a', NULL)", null ),
+			'null occurrence'        => array( "REGEXP_SUBSTR('abc', 'a', 1, NULL)", null ),
+			'null match_type'        => array( "REGEXP_SUBSTR('abc', 'a', 1, 1, NULL)", null ),
+			// A NULL match_type returns NULL before the pattern and pos are checked.
+			'null match_type first'  => array( "REGEXP_SUBSTR('abc', '(abc', 0, 1, NULL)", null ),
+			// A NULL occurrence returns NULL before pos is checked.
+			'null occurrence, pos 0' => array( "REGEXP_SUBSTR('abc', 'a', 0, NULL)", null ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpSubstrErrors
+	 */
+	public function testRegexpSubstrErrors( $sql, $message ) {
+		$this->assertQueryError( "SELECT $sql", $message );
+	}
+
+	public static function regexpSubstrErrors() {
+		// Like MySQL, check the pattern and pos before NULL arguments make the result NULL.
+		$pos_error = "Incorrect parameters in the call to native function 'regexp_substr'";
+		return array(
+			'invalid pattern'                  => array( "REGEXP_SUBSTR('abc', '(abc')", 'Invalid regular expression: (abc.' ),
+			'invalid pattern, pos zero'        => array( "REGEXP_SUBSTR('abc', '(', 0)", 'Invalid regular expression: (.' ),
+			'invalid pattern, NULL subject'    => array( "REGEXP_SUBSTR(NULL, '(')", 'Invalid regular expression: (.' ),
+			'invalid pattern, NULL occurrence' => array( "REGEXP_SUBSTR('abc', '(', 1, NULL)", 'Invalid regular expression: (.' ),
+			'empty pattern, NULL subject'      => array( "REGEXP_SUBSTR(NULL, '')", 'Illegal argument to a regular expression.' ),
+			'invalid match type'               => array( "REGEXP_SUBSTR('abc', 'a', 1, 1, 'x')", 'Incorrect arguments to regexp_substr' ),
+			'invalid match type, NULL subject' => array( "REGEXP_SUBSTR(NULL, 'a', 1, 1, 'x')", 'Incorrect arguments to regexp_substr' ),
+			'invalid match type, NULL pos'     => array( "REGEXP_SUBSTR('abc', 'a', NULL, 1, 'x')", 'Incorrect arguments to regexp_substr' ),
+			'pos zero'                         => array( "REGEXP_SUBSTR('abc', 'a', 0)", $pos_error ),
+			'pos negative'                     => array( "REGEXP_SUBSTR('abc', 'a', -1)", $pos_error ),
+			'pos zero, empty subject'          => array( "REGEXP_SUBSTR('', 'a', 0)", $pos_error ),
+			'pos zero, NULL subject'           => array( "REGEXP_SUBSTR(NULL, 'a', 0)", $pos_error ),
+			'pos zero, NULL pattern'           => array( "REGEXP_SUBSTR('abc', NULL, 0)", $pos_error ),
+			'pos two past end'                 => array( "REGEXP_SUBSTR('abc', 'a', 5)", 'Index out of bounds in regular expression search.' ),
+			'pos far past end'                 => array( "REGEXP_SUBSTR('abc', 'a', 10)", 'Index out of bounds in regular expression search.' ),
+			'extra argument'                   => array(
+				"REGEXP_SUBSTR('abc', 'a', 1, 1, 'c', 'extra')",
+				'SQLSTATE[HY000]: General error: 1 wrong number of arguments to function REGEXP_SUBSTR()',
+			),
+		);
+	}
+
+	public function testRegexpSubstrOccurrenceClampedToOne() {
+		// MySQL clamps occurrence <= 0 to 1.
+		$this->assertQuery( "SELECT REGEXP_SUBSTR('abcabc', 'b', 1, 0) AS r" );
+		$this->assertSame( 'b', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_SUBSTR('abcabc', 'b', 1, -5) AS r" );
+		$this->assertSame( 'b', $this->last_result[0]->r );
+	}
+
+	public function testRegexpSubstrLookbehindAcrossPos() {
+		// The lookbehind sees bytes before pos because the full subject is kept.
+		$this->assertQuery( "SELECT REGEXP_SUBSTR('ab', '(?<=a)b', 2) AS r" );
+		$this->assertSame( 'b', $this->last_result[0]->r );
+	}
+
+	public function testRegexpSubstrNumericSubject() {
+		$this->assertQuery( "SELECT REGEXP_SUBSTR(123, '2') AS r" );
+		$this->assertSame( '2', $this->last_result[0]->r );
+	}
+
+	/**
+	 * @dataProvider regexpInstrCases
+	 */
+	public function testRegexpInstr( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpInstrCases() {
+		return array(
+			'basic'                  => array( "REGEXP_INSTR('dog cat dog', 'dog')", '1' ),
+			'no match'               => array( "REGEXP_INSTR('abc', 'xyz')", '0' ),
+			'second match'           => array( "REGEXP_INSTR('dog cat dog', 'dog', 1, 2)", '9' ),
+			'pos skips first match'  => array( "REGEXP_INSTR('dog cat dog', 'dog', 5)", '9' ),
+			'return_option=1 (end)'  => array( "REGEXP_INSTR('dog cat dog', 'dog', 1, 1, 1)", '4' ),
+			'match_type c miss'      => array( "REGEXP_INSTR('DOG', 'dog', 1, 1, 0, 'c')", '0' ),
+			'multibyte position'     => array( "REGEXP_INSTR('café123', '[0-9]+')", '5' ),
+			'null expr'              => array( "REGEXP_INSTR(NULL, 'abc')", null ),
+			'null pattern'           => array( "REGEXP_INSTR('abc', NULL)", null ),
+			// A NULL match_type returns NULL before the pattern and pos are checked.
+			'null match_type first'  => array( "REGEXP_INSTR('abc', '(abc', 0, 1, 0, NULL)", null ),
+			// NULL arguments return NULL before pos is checked.
+			'null expr, pos 0'       => array( "REGEXP_INSTR(NULL, 'a', 0)", null ),
+			'null expr, pos -1'      => array( "REGEXP_INSTR(NULL, 'a', -1)", null ),
+			'null expr, pos 5'       => array( "REGEXP_INSTR(NULL, 'a', 5)", null ),
+			'null pattern, pos 0'    => array( "REGEXP_INSTR('abc', NULL, 0)", null ),
+			'null occurrence, pos 0' => array( "REGEXP_INSTR('abc', 'a', 0, NULL)", null ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpInstrErrors
+	 */
+	public function testRegexpInstrErrors( $sql, $message ) {
+		$this->assertQueryError( "SELECT $sql", $message );
+	}
+
+	public static function regexpInstrErrors() {
+		$return_option = 'Incorrect arguments to regexp_instr: return_option must be 1 or 0.';
+		return array(
+			'invalid pattern'                        => array( "REGEXP_INSTR('abc', '(abc')", 'Invalid regular expression: (abc.' ),
+			// Like MySQL, check the pattern before NULL arguments make the result NULL.
+			'invalid pattern, NULL subject'          => array( "REGEXP_INSTR(NULL, '(')", 'Invalid regular expression: (.' ),
+			'invalid pattern, NULL return_option'    => array( "REGEXP_INSTR('abc', '(', 1, 1, NULL)", 'Invalid regular expression: (.' ),
+			'empty pattern, NULL subject'            => array( "REGEXP_INSTR(NULL, '')", 'Illegal argument to a regular expression.' ),
+			'invalid match type'                     => array( "REGEXP_INSTR('abc', 'a', 1, 1, 0, 'x')", 'Incorrect arguments to regexp_instr' ),
+			'invalid match type, NULL subject'       => array( "REGEXP_INSTR(NULL, 'a', 1, 1, 0, 'x')", 'Incorrect arguments to regexp_instr' ),
+			'invalid match type, NULL return_option' => array( "REGEXP_INSTR('abc', 'a', 1, 1, NULL, 'x')", 'Incorrect arguments to regexp_instr' ),
+			'pos zero'                               => array( "REGEXP_INSTR('abc', 'a', 0)", 'Index out of bounds in regular expression search.' ),
+			// Unlike REGEXP_SUBSTR() and REGEXP_REPLACE(), pos can't be one past the end.
+			'pos one past end'                       => array( "REGEXP_INSTR('abc', 'a', 4)", 'Index out of bounds in regular expression search.' ),
+			'pos far past end'                       => array( "REGEXP_INSTR('abc', 'a', 10)", 'Index out of bounds in regular expression search.' ),
+			'invalid return_option'                  => array( "REGEXP_INSTR('abc', 'a', 1, 1, 2)", $return_option ),
+			'invalid return_option, NULL subject'    => array( "REGEXP_INSTR(NULL, 'a', 1, 1, 2)", $return_option ),
+			'invalid return_option, NULL match type' => array( "REGEXP_INSTR('abc', 'a', 1, 1, 2, NULL)", $return_option ),
+			'invalid return_option and match type'   => array( "REGEXP_INSTR('abc', 'a', 1, 1, 2, 'x')", $return_option ),
+			'extra argument'                         => array(
+				"REGEXP_INSTR('abc', 'a', 1, 1, 0, 'c', 'extra')",
+				'SQLSTATE[HY000]: General error: 1 wrong number of arguments to function REGEXP_INSTR()',
+			),
+		);
+	}
+
+	public function testRegexpInstrEmptySubjectSkipsPosCheck() {
+		// MySQL does not check pos for an empty subject and reports a match at pos.
+		$cases = array(
+			"'a', 2"  => '0',
+			"'^', 5"  => '5',
+			"'^', -3" => '-3',
+		);
+		foreach ( $cases as $args => $expected ) {
+			$this->assertQuery( "SELECT REGEXP_INSTR('', $args) AS r" );
+			$this->assertSame( $expected, $this->last_result[0]->r, $args );
+		}
+
+		$this->assertQueryError(
+			"SELECT REGEXP_INSTR('', '(', 2)",
+			'Invalid regular expression: (.'
+		);
+	}
+
+	public function testRegexpInstrOccurrenceClampedToOne() {
+		// MySQL clamps occurrence <= 0 to 1.
+		$this->assertQuery( "SELECT REGEXP_INSTR('abcabc', 'b', 1, 0) AS r" );
+		$this->assertSame( '2', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_INSTR('abcabc', 'b', 1, -5) AS r" );
+		$this->assertSame( '2', $this->last_result[0]->r );
+	}
+
+	public function testRegexpInstrStraddlingMatch() {
+		// A match that starts before pos is not returned; the next match at or
+		// after pos is returned instead.
+		$this->assertQuery( "SELECT REGEXP_INSTR('abc123def', '[0-9]+', 5) AS r" );
+		$this->assertSame( '5', $this->last_result[0]->r );
+	}
+
+	public function testRegexpInstrMultibyteReturnOptionEnd() {
+		// Multibyte match ('é' is 2 bytes) with return_option=1 (one past end).
+		// 'aéb' char positions: a=1, é=2, b=3. 'é' matches at char 2, end char position = 3.
+		$this->assertQuery( "SELECT REGEXP_INSTR('aéb', 'é', 1, 1, 1) AS r" );
+		$this->assertSame( '3', $this->last_result[0]->r );
+	}
+
+	public function testRegexpInstrPatternIsRelativeToPos() {
+		$this->assertQuery( "SELECT REGEXP_INSTR('abc', '^b', 2) AS r" );
+		$this->assertSame( '2', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_INSTR('ab', '(?<=a)b', 2) AS r" );
+		$this->assertSame( '0', $this->last_result[0]->r );
+	}
+
+	public function testRegexpInstrNumericSubject() {
+		$this->assertQuery( "SELECT REGEXP_INSTR(123, '2') AS r" );
+		$this->assertSame( '2', $this->last_result[0]->r );
+	}
+
+	public function testRegexpEmptyPatternRejected() {
+		// MySQL rejects the empty pattern with ERROR 3685.
+		$this->assertQueryError(
+			"SELECT REGEXP_LIKE('abc', '')",
+			'Illegal argument to a regular expression.'
+		);
+		$this->assertQueryError(
+			"SELECT REGEXP_REPLACE('abc', '', 'x')",
+			'Illegal argument to a regular expression.'
+		);
+		$this->assertQueryError(
+			"SELECT REGEXP_SUBSTR('abc', '')",
+			'Illegal argument to a regular expression.'
+		);
+		$this->assertQueryError(
+			"SELECT REGEXP_INSTR('abc', '')",
+			'Illegal argument to a regular expression.'
+		);
+	}
+
+	/**
+	 * @dataProvider regexpEmptyMatchSteppingCases
+	 */
+	public function testRegexpEmptyMatchStepping( $sql, $expected ) {
+		// Like in ICU, the search continues one character after an empty match, even
+		// when the pattern could match a non-empty string at the same position.
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpEmptyMatchSteppingCases() {
+		return array(
+			'lazy star'                 => array( "REGEXP_REPLACE('aaa', 'a*?', '[\$0]')", '[]a[]a[]a[]' ),
+			'lazy optional'             => array( "REGEXP_REPLACE('aaa', 'a??', '[\$0]')", '[]a[]a[]a[]' ),
+			'empty alternative first'   => array( "REGEXP_REPLACE('aaa', '|a', '[\$0]')", '[]a[]a[]a[]' ),
+			'boundary alternative'      => array( "REGEXP_REPLACE('ab', '\\\\b|a', '[\$0]')", '[]ab[]' ),
+			'anchor alternative'        => array( "REGEXP_REPLACE('abc', '^|b', '[\$0]')", '[]a[b]c' ),
+			'lookahead alternative'     => array( "REGEXP_REPLACE('ab', '(?=b)|a', '[\$0]')", '[a][]b' ),
+			'greedy, ends with empty'   => array( "REGEXP_REPLACE('aaa', 'a*', '[\$0]')", '[aaa][]' ),
+			'greedy, starts with empty' => array( "REGEXP_REPLACE('baaa', 'a*', '[\$0]')", '[]b[aaa][]' ),
+			'multibyte character'       => array( "REGEXP_REPLACE('éa', 'a*?', '[\$0]')", '[]é[]a[]' ),
+			'astral character'          => array( "REGEXP_REPLACE('a😀b', 'x*', '[\$0]')", '[]a[]😀[]b[]' ),
+			'replace second'            => array( "REGEXP_REPLACE('aaa', 'a*?', '[\$0]', 1, 2)", 'a[]aa' ),
+			'replace past the matches'  => array( "REGEXP_REPLACE('ab', '\\\\b|a', '[\$0]', 1, 3)", 'ab' ),
+			'substr, empty match'       => array( "REGEXP_SUBSTR('aaa', 'a*?', 1, 2)", '' ),
+			'substr, one past the end'  => array( "REGEXP_SUBSTR('aaa', 'a*?', 1, 4)", '' ),
+			'substr, after an empty'    => array( "REGEXP_SUBSTR('baaa', 'a*', 1, 2)", 'aaa' ),
+			'substr, no more matches'   => array( "REGEXP_SUBSTR('aaa', 'a*', 1, 3)", null ),
+			'instr, empty match'        => array( "REGEXP_INSTR('aaa', 'a*?', 1, 3)", '3' ),
+			'instr, boundary'           => array( "REGEXP_INSTR('ab', '\\\\b|a', 1, 2)", '3' ),
+			'instr, astral character'   => array( "REGEXP_INSTR('a😀b', 'x*', 1, 3)", '3' ),
+			'instr, no more matches'    => array( "REGEXP_INSTR('aaa', 'a*', 1, 3)", '0' ),
+		);
+	}
+
+	public function testRegexpAstralPlaneCharacter() {
+		// 4-byte UTF-8 encodes as one code point; char offsets should reflect that.
+		// "x😀y" has three characters (x at 1, 😀 at 2, y at 3).
+		$this->assertQuery( "SELECT REGEXP_SUBSTR('x😀y', '.', 2) AS r" );
+		$this->assertSame( '😀', $this->last_result[0]->r );
+		$this->assertQuery( "SELECT REGEXP_INSTR('😀z', 'z', 1, 1, 1) AS r" );
+		$this->assertSame( '3', $this->last_result[0]->r );
+	}
+
+	public function testRegexpEscapedKInLookbehind() {
+		// "\K" is a literal "K". In PCRE, it could move the start of a match in a lookbehind
+		// to before the search, so that the next search found the same match forever.
+		$this->assertQuery(
+			"SELECT
+				REGEXP_REPLACE('ab', '(?<=\\\\Ka)', 'X') AS replace_result,
+				REGEXP_REPLACE('Kab', '(?<=\\\\Ka)', 'X') AS replace_after_k,
+				REGEXP_SUBSTR('ab', '(?<=\\\\Ka)', 1, 2) AS substr_result,
+				REGEXP_INSTR('Kab', '(?<=\\\\Ka)') AS instr_result"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'replace_result'  => 'ab',
+					'replace_after_k' => 'KaXb',
+					'substr_result'   => null,
+					'instr_result'    => '3',
+				),
+			),
+			$this->last_result
+		);
+	}
+
+	/**
+	 * @dataProvider regexpQuoteInCommentCases
+	 */
+	public function testRegexpEscapedKAfterQuoteInComment( $sql, $pattern ) {
+		// The escaper reads a "\Q" in a comment as quoted text, so a later "\K" reaches
+		// PCRE. A match that starts before the search is then an error, not an endless loop.
+		$this->assertQueryError(
+			'SELECT ' . sprintf( $sql, $this->engine->quote( $pattern ) ),
+			"Invalid regular expression: $pattern."
+		);
+	}
+
+	public static function regexpQuoteInCommentCases() {
+		$comment  = '(?#\Q)(?<=\Ka)';
+		$extended = "(?x)#\\Q\n(?<=\\Ka)";
+		return array(
+			'REGEXP_REPLACE, comment'          => array( "REGEXP_REPLACE('ab', %s, 'X')", $comment ),
+			'REGEXP_REPLACE, extended comment' => array( "REGEXP_REPLACE('ab', %s, 'X')", $extended ),
+			'REGEXP_SUBSTR, comment'           => array( "REGEXP_SUBSTR('ab', %s, 1, 2)", $comment ),
+			'REGEXP_SUBSTR, extended comment'  => array( "REGEXP_SUBSTR('ab', %s, 1, 2)", $extended ),
+			'REGEXP_INSTR, comment'            => array( "REGEXP_INSTR('ab', %s, 1, 2)", $comment ),
+			'REGEXP_INSTR, extended comment'   => array( "REGEXP_INSTR('ab', %s, 1, 2)", $extended ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpBigIntegerCases
+	 */
+	public function testRegexpBigIntegerOperands( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpBigIntegerCases() {
+		return array(
+			// The smallest values that don't fit in 32 bits.
+			'2^31, subject'        => array( "REGEXP_LIKE(2147483648, '^2147483648\$')", '1' ),
+			'-2^31 - 1, subject'   => array( "REGEXP_LIKE(-2147483649, '^-2147483649\$')", '1' ),
+			'largest BIGINT'       => array( "REGEXP_LIKE(9223372036854775807, '^9223372036854775807\$')", '1' ),
+
+			'REGEXP_LIKE subject'  => array( "REGEXP_LIKE(9999999999, '^9')", '1' ),
+			'REGEXP_LIKE pattern'  => array( "REGEXP_LIKE('9999999999', 9999999999)", '1' ),
+			'REGEXP_SUBSTR'        => array( "REGEXP_SUBSTR(9999999999, '9+')", '9999999999' ),
+			'REGEXP_SUBSTR regex'  => array( "REGEXP_SUBSTR('9999999999', 9999999999)", '9999999999' ),
+			'REGEXP_INSTR'         => array( "REGEXP_INSTR(9999999999, '99', 1, 2)", '3' ),
+			'REGEXP_INSTR pattern' => array( "REGEXP_INSTR('x9999999999', 9999999999)", '2' ),
+			'REGEXP_REPLACE'       => array( "REGEXP_REPLACE(9999999999, '9', '1')", '1111111111' ),
+			'REGEXP_REPLACE regex' => array( "REGEXP_REPLACE('9999999999', 9999999999, 'x')", 'x' ),
+			'replacement'          => array( "REGEXP_REPLACE('a', 'a', 9999999999)", '9999999999' ),
+			'operator subject'     => array( "9999999999 REGEXP '^9'", '1' ),
+			'operator pattern'     => array( "'9999999999' REGEXP 9999999999", '1' ),
+			'negated operator'     => array( "9999999999 NOT REGEXP '^9'", '0' ),
+			'REGEXP BINARY'        => array( "9999999999 REGEXP BINARY '^9'", '1' ),
+		);
+	}
+
+	public function testRegexpBigIntegerColumn() {
+		$this->assertQuery( 'CREATE TABLE phones (id INT PRIMARY KEY, phone BIGINT)' );
+		$this->assertQuery( 'INSERT INTO phones VALUES (1, 15551234567), (2, 42), (3, NULL)' );
+		$this->assertQuery(
+			"SELECT
+				phone REGEXP '^1' AS operator_result,
+				REGEXP_LIKE(phone, '^1') AS like_result,
+				REGEXP_REPLACE(phone, '^1', '') AS replace_result,
+				REGEXP_SUBSTR(phone, '^[0-9]{3}') AS substr_result,
+				REGEXP_INSTR(phone, '4') AS instr_result
+			FROM phones ORDER BY id"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'operator_result' => '1',
+					'like_result'     => '1',
+					'replace_result'  => '5551234567',
+					'substr_result'   => '155',
+					'instr_result'    => '8',
+				),
+				(object) array(
+					'operator_result' => '0',
+					'like_result'     => '0',
+					'replace_result'  => '42',
+					'substr_result'   => null,
+					'instr_result'    => '1',
+				),
+				(object) array(
+					'operator_result' => null,
+					'like_result'     => null,
+					'replace_result'  => null,
+					'substr_result'   => null,
+					'instr_result'    => null,
+				),
+			),
+			$this->last_result
 		);
 	}
 
@@ -772,6 +2095,258 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * @dataProvider data_binary_column_defaults
+	 */
+	public function testBinaryColumnDefaults(
+		string $column_type,
+		string $default_value,
+		string $expected_create_default,
+		string $expected_information_schema_default,
+		string $expected_value
+	): void {
+		$this->assertQuery( "CREATE TABLE t (id INT PRIMARY KEY, v $column_type NOT NULL DEFAULT $default_value)" );
+
+		$this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertStringContainsString(
+			"`v` $column_type NOT NULL DEFAULT $expected_create_default,",
+			$this->last_result[0]->{'Create Table'}
+		);
+
+		$this->assertQuery( "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_name = 't' AND column_name = 'v'" );
+		$this->assertSame( $expected_information_schema_default, $this->last_result[0]->COLUMN_DEFAULT );
+
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertQuery( "INSERT INTO t VALUES (2, 'z')" );
+		$this->assertQuery( 'UPDATE t SET v = DEFAULT WHERE id = 2' );
+		$this->assertQuery( 'SELECT HEX(v) AS v FROM t ORDER BY id' );
+		$this->assertSame(
+			array( $expected_value, $expected_value ),
+			array_column( $this->last_result, 'v' )
+		);
+	}
+
+	public static function data_binary_column_defaults(): array {
+		return array(
+			'hex number'         => array( 'varbinary(4)', '0xDEADBEEF', '0xDEADBEEF', '0xDEADBEEF', 'DEADBEEF' ),
+			'hex string'         => array( 'varbinary(4)', "x'deadbeef'", '0xDEADBEEF', '0xDEADBEEF', 'DEADBEEF' ),
+			'uppercase string'   => array( 'varbinary(4)', "X'deadbeef'", '0xDEADBEEF', '0xDEADBEEF', 'DEADBEEF' ),
+			'odd-length hex'     => array( 'varbinary(4)', '0xa', "'\\n'", '0x0A', '0A' ),
+			'bit string'         => array( 'varbinary(4)', "b'01000001'", "'A'", '0x41', '41' ),
+			'bit number'         => array( 'varbinary(4)', '0b01000001', "'A'", '0x41', '41' ),
+			'zero bytes'         => array( 'binary(2)', "x'0000'", "'\\0\\0'", '0x0000', '0000' ),
+			'escaped zero bytes' => array( 'binary(2)', "'\\0\\0'", "'\\0\\0'", '0x0000', '0000' ),
+			'3-byte utf-8'       => array( 'varbinary(4)', '0xE282AC', "'€'", '0xE282AC', 'E282AC' ),
+			'4-byte utf-8'       => array( 'varbinary(4)', '0xF09F9880', '0xF09F9880', '0xF09F9880', 'F09F9880' ),
+			'text'               => array( 'varbinary(4)', "'F'", "'F'", '0x46', '46' ),
+			'quoted text'        => array( 'varbinary(4)', "'it''s'", "'it''s'", '0x69742773', '69742773' ),
+			'empty text'         => array( 'varbinary(4)', "''", "''", '', '' ),
+			'text like a number' => array( 'varbinary(4)', "'0x41'", "'0x41'", '0x30783431', '30783431' ),
+			'text like a string' => array( 'varbinary(8)', "'x''41'''", "'x''41'''", '0x7827343127', '7827343127' ),
+			'binary introducer'  => array( 'varbinary(4)', "_binary'abc'", "'abc'", '0x616263', '616263' ),
+			'charset introducer' => array( 'varbinary(4)', "_utf8mb4'abc'", "'abc'", '0x616263', '616263' ),
+			'hex introducer'     => array( 'varbinary(4)', '_binary 0x616263', "'abc'", '0x616263', '616263' ),
+			'national string'    => array( 'varbinary(4)', "N'abc'", "'abc'", '0x616263', '616263' ),
+			'national quoted'    => array( 'varbinary(4)', "n'it''s'", "'it''s'", '0x69742773', '69742773' ),
+			'number'             => array( 'varbinary(4)', '5', "'5'", '0x35', '35' ),
+			'negative number'    => array( 'varbinary(4)', '-5', "'-5'", '0x2D35', '2D35' ),
+			'true'               => array( 'varbinary(4)', 'TRUE', "'1'", '0x31', '31' ),
+			'false'              => array( 'varbinary(4)', 'FALSE', "'0'", '0x30', '30' ),
+		);
+	}
+
+	public function testBinaryColumnSetDefault(): void {
+		$this->assertQuery( "CREATE TABLE t (id INT PRIMARY KEY, v VARBINARY(4) NOT NULL DEFAULT 'a')" );
+
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v SET DEFAULT 0xDEADBEEF' );
+
+		$this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertStringContainsString(
+			'`v` varbinary(4) NOT NULL DEFAULT 0xDEADBEEF,',
+			$this->last_result[0]->{'Create Table'}
+		);
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertQuery( 'SELECT HEX(v) AS v FROM t' );
+		$this->assertSame( 'DEADBEEF', $this->last_result[0]->v );
+	}
+
+	/**
+	 * @dataProvider data_binary_column_generated_defaults
+	 */
+	public function testBinaryColumnGeneratedDefaults( string $column_type, string $default_value, string $expected_value ): void {
+		$this->assertQuery( "CREATE TABLE t (id INT PRIMARY KEY, v $column_type NOT NULL DEFAULT $default_value)" );
+
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+
+		$this->assertQuery( 'SELECT HEX(v) AS v FROM t' );
+		$this->assertSame( $expected_value, $this->last_result[0]->v );
+	}
+
+	public static function data_binary_column_generated_defaults(): array {
+		return array(
+			'varbinary text' => array( 'varbinary(4)', "('abc')", '616263' ),
+			'binary text'    => array( 'binary(3)', "('abc')", '616263' ),
+			'blob text'      => array( 'blob', "('abc')", '616263' ),
+			'national text'  => array( 'varbinary(4)', "(N'abc')", '616263' ),
+			'hex'            => array( 'varbinary(4)', '(0x616263)', '616263' ),
+			'function'       => array( 'longblob', "(CONCAT('a', 'bc'))", '616263' ),
+			'number'         => array( 'varbinary(4)', '(1 + 1)', '32' ),
+		);
+	}
+
+	public function testTextColumnDefaultsWithPrefixes(): void {
+		$this->assertQuery(
+			"CREATE TABLE t (
+				id INT PRIMARY KEY,
+				a VARCHAR(8) NOT NULL DEFAULT _utf8mb4'abc',
+				b VARCHAR(8) NOT NULL DEFAULT N'it''s'
+			)"
+		);
+
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+
+		$this->assertQuery( 'SELECT a, b FROM t' );
+		$this->assertSame( 'abc', $this->last_result[0]->a );
+		$this->assertSame( "it's", $this->last_result[0]->b );
+	}
+
+	/**
+	 * Older versions stored most BINARY and VARBINARY defaults as written.
+	 *
+	 * @dataProvider data_binary_column_defaults_from_older_versions
+	 */
+	public function testBinaryColumnDefaultsFromOlderVersions(
+		string $stored_default,
+		string $expected_create_default,
+		string $expected_value
+	): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, v VARBINARY(16) NOT NULL)' );
+		$statement = $this->sqlite->prepare(
+			"UPDATE _wp_sqlite_mysql_information_schema_columns SET COLUMN_DEFAULT = ? WHERE TABLE_NAME = 't' AND COLUMN_NAME = 'v'"
+		);
+		$statement->execute( array( $stored_default ) );
+
+		// The driver upgrade migrates the default and recreates the table.
+		$this->reconnectAfterDriverUpgrade();
+
+		$this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertStringContainsString(
+			"`v` varbinary(16) NOT NULL DEFAULT $expected_create_default,",
+			$this->last_result[0]->{'Create Table'}
+		);
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertQuery( 'SELECT HEX(v) AS v FROM t' );
+		$this->assertSame( $expected_value, $this->last_result[0]->v );
+	}
+
+	public static function data_binary_column_defaults_from_older_versions(): array {
+		return array(
+			'hex string'           => array( "x'00000000000000000000000000000000'", "'\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0'", '00000000000000000000000000000000' ),
+			'uppercase hex string' => array( "X'DEADBEEF'", '0xDEADBEEF', 'DEADBEEF' ),
+			'hex number'           => array( '0xdeadbeef', '0xDEADBEEF', 'DEADBEEF' ),
+			'bit string'           => array( "b'01000001'", "'A'", '41' ),
+			'bit number'           => array( '0b01000001', "'A'", '41' ),
+			'zero bytes'           => array( "\0\0", "'\\0\\0'", '0000' ),
+			'text'                 => array( 'abcd', "'abcd'", '61626364' ),
+			'empty text'           => array( '', "''", '' ),
+		);
+	}
+
+	public function testConfigurationMigratesBinaryDefaultsFromOlderVersions(): void {
+		$this->createBinaryDefaultTablesFromOlderVersion();
+		$this->assertQuery( "CREATE TABLE t_current (id INT PRIMARY KEY, v VARBINARY(4) NOT NULL DEFAULT 0x41, w BLOB DEFAULT ('abc'))" );
+		$tables_query = "SELECT name, sql FROM sqlite_master WHERE name IN ('t', 't_expression', 't_current') ORDER BY name";
+		$tables       = $this->sqlite->query( $tables_query )->fetchAll( PDO::FETCH_KEY_PAIR );
+
+		// STRICT tables reject the TEXT defaults of older versions.
+		$is_legacy_sqlite = version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' );
+		if ( ! $is_legacy_sqlite ) {
+			$this->assertQueryError(
+				'INSERT INTO t (id) VALUES (1)',
+				'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store TEXT value in BLOB column t.hex_string'
+			);
+		}
+
+		$this->reconnectAfterDriverUpgrade();
+
+		$this->assertQuery( "SELECT COLUMN_NAME, COLUMN_DEFAULT FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position" );
+		$this->assertSame(
+			array(
+				'id'         => null,
+				'hex_string' => '0x0000',
+				'hex_number' => '0xDEADBEEF',
+				'bit_string' => '0x41',
+				'plain_text' => '0x61626364',
+				'empty_text' => '',
+				'expression' => "'abc'",
+			),
+			array_column( $this->last_result, 'COLUMN_DEFAULT', 'COLUMN_NAME' )
+		);
+
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertQuery( 'INSERT INTO t_expression (id) VALUES (1)' );
+		$this->assertQuery( 'SELECT HEX(hex_string) AS a, HEX(hex_number) AS b, HEX(bit_string) AS c, HEX(plain_text) AS d, HEX(empty_text) AS e, HEX(expression) AS f FROM t' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '0000',
+					'b' => 'DEADBEEF',
+					'c' => '41',
+					'd' => '61626364',
+					'e' => '',
+					'f' => '616263',
+				),
+			),
+			$this->last_result
+		);
+		$this->assertQuery( 'SELECT HEX(expression) AS expression FROM t_expression' );
+		$this->assertSame( '616263', $this->last_result[0]->expression );
+
+		// A table from the current version isn't recreated.
+		$migrated_tables = $this->sqlite->query( $tables_query )->fetchAll( PDO::FETCH_KEY_PAIR );
+		$this->assertSame( $tables['t_current'], $migrated_tables['t_current'] );
+
+		// Configuring the database again changes nothing.
+		$this->reconnectAfterDriverUpgrade();
+		$this->assertSame( $migrated_tables, $this->sqlite->query( $tables_query )->fetchAll( PDO::FETCH_KEY_PAIR ) );
+	}
+
+	/**
+	 * @dataProvider data_binary_default_migration_driver_versions
+	 */
+	public function testConfigurationMigratesBinaryDefaultsOnlyForOlderDriverVersions( string $saved_version, string $expected_default ): void {
+		$this->createBinaryDefaultTablesFromOlderVersion();
+
+		// Configure the database as if it was last configured by the given driver version.
+		$this->sqlite->exec(
+			sprintf(
+				"UPDATE %s SET value = '%s' WHERE name = '%s'",
+				WP_MySQL_On_SQLite::GLOBAL_VARIABLES_TABLE_NAME,
+				$saved_version,
+				WP_MySQL_On_SQLite::DRIVER_VERSION_VARIABLE_NAME
+			)
+		);
+		$configurator = new WP_SQLite_Configurator(
+			$this->engine,
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
+		);
+		$configurator->configure_database();
+
+		$this->assertQuery( "SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_name = 't' AND column_name = 'hex_number'" );
+		$this->assertSame( $expected_default, $this->last_result[0]->COLUMN_DEFAULT );
+	}
+
+	public static function data_binary_default_migration_driver_versions(): array {
+		return array(
+			'migrated from 3.1.2'     => array( '3.1.2', '0xDEADBEEF' ),
+			'not migrated from 3.1.3' => array( '3.1.3', '0xdeadbeef' ),
+		);
+	}
+
 	public function testShowCreateTableWithBitDefaultValues(): void {
 		$this->assertQuery(
 			"CREATE TABLE _tmp_bit_defaults (
@@ -823,6 +2398,51 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 				),
 			),
 			$results
+		);
+	}
+
+	public function testShowCreateTableWithLargeBitDefaultValues(): void {
+		// Values of 64 bits don't fit into an integer.
+		$bits_63 = str_repeat( '1', 63 );
+		$bits_64 = str_repeat( '1', 64 );
+		$this->assertQuery(
+			"CREATE TABLE _tmp_bit_defaults (
+				id INT DEFAULT 0,
+				bit_literal_63_bits BIT(64) DEFAULT b'$bits_63',
+				hex_number_63_bits BIT(64) DEFAULT 0x7FFFFFFFFFFFFFFF,
+				bit_literal_64_bits BIT(64) DEFAULT b'$bits_64',
+				binary_number_64_bits BIT(64) DEFAULT 0b$bits_64,
+				hex_literal_64_bits BIT(64) DEFAULT x'FFFFFFFFFFFFFFFF',
+				hex_number_64_bits BIT(64) DEFAULT 0xFFFFFFFFFFFFFFFF,
+				hex_number_odd_length BIT(16) DEFAULT 0xABC
+			)"
+		);
+
+		$this->assertQuery( 'SHOW CREATE TABLE _tmp_bit_defaults;' );
+		$results      = $this->last_result;
+		$create_table = $results[0]->{'Create Table'};
+		$this->assertStringContainsString( "`bit_literal_63_bits` bit(64) DEFAULT b'$bits_63',", $create_table );
+		$this->assertStringContainsString( "`hex_number_63_bits` bit(64) DEFAULT b'$bits_63',", $create_table );
+		$this->assertStringContainsString( "`bit_literal_64_bits` bit(64) DEFAULT b'$bits_64',", $create_table );
+		$this->assertStringContainsString( "`binary_number_64_bits` bit(64) DEFAULT b'$bits_64',", $create_table );
+		$this->assertStringContainsString( "`hex_literal_64_bits` bit(64) DEFAULT b'$bits_64',", $create_table );
+		$this->assertStringContainsString( "`hex_number_64_bits` bit(64) DEFAULT b'$bits_64',", $create_table );
+		$this->assertStringContainsString( "`hex_number_odd_length` bit(16) DEFAULT b'101010111100'", $create_table );
+	}
+
+	public function testLongBitLiterals(): void {
+		$bits_64 = str_repeat( '1', 64 );
+		$bits_72 = '10000001' . str_repeat( '0', 56 ) . '00000001';
+		$this->assertQuery( "SELECT HEX(b'$bits_64') AS bits_64, HEX(0b$bits_72) AS bits_72, HEX(b'') AS no_bits" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'bits_64' => 'FFFFFFFFFFFFFFFF',
+					'bits_72' => '810000000000000001',
+					'no_bits' => '',
+				),
+			),
+			$this->last_result
 		);
 	}
 
@@ -921,6 +2541,181 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 				"ALTER TABLE _tmp_invalid_bit_default ALTER COLUMN injected SET DEFAULT '-0.1'",
 				'injected',
 			),
+			'CREATE too wide'    => array(
+				"CREATE TABLE _tmp_created_invalid_bit_default (injected BIT(8) DEFAULT b'111111111')",
+				'injected',
+			),
+			'CREATE no width'    => array(
+				"CREATE TABLE _tmp_created_invalid_bit_default (injected BIT DEFAULT b'10')",
+				'injected',
+			),
+			'ADD too wide'       => array(
+				"ALTER TABLE _tmp_invalid_bit_default ADD COLUMN injected_2 BIT(8) DEFAULT b'111111111'",
+				'injected_2',
+			),
+			'MODIFY too wide'    => array(
+				'ALTER TABLE _tmp_invalid_bit_default MODIFY COLUMN injected BIT(8) DEFAULT 0x01FF',
+				'injected',
+			),
+			'CHANGE too wide'    => array(
+				'ALTER TABLE _tmp_invalid_bit_default CHANGE COLUMN injected injected_2 BIT(8) DEFAULT 0b111111111',
+				'injected_2',
+			),
+			'SET too wide'       => array(
+				"ALTER TABLE _tmp_invalid_bit_default ALTER COLUMN injected SET DEFAULT b'10'",
+				'injected',
+			),
+			'SET (too wide)'     => array(
+				"ALTER TABLE _tmp_invalid_bit_default ALTER COLUMN injected SET DEFAULT (b'10')",
+				'injected',
+			),
+			'too large number'   => array(
+				'ALTER TABLE _tmp_invalid_bit_default MODIFY COLUMN injected BIT(8) DEFAULT 256',
+				'injected',
+			),
+			'64 bits in BIT(63)' => array(
+				sprintf( "ALTER TABLE _tmp_invalid_bit_default MODIFY COLUMN injected BIT(63) DEFAULT b'%s'", str_repeat( '1', 64 ) ),
+				'injected',
+			),
+			'65 bits in BIT(64)' => array(
+				sprintf( "ALTER TABLE _tmp_invalid_bit_default MODIFY COLUMN injected BIT(64) DEFAULT b'1%s'", str_repeat( '0', 64 ) ),
+				'injected',
+			),
+			'9 bytes in BIT(64)' => array(
+				'ALTER TABLE _tmp_invalid_bit_default MODIFY COLUMN injected BIT(64) DEFAULT 0x01FFFFFFFFFFFFFFFF',
+				'injected',
+			),
+		);
+	}
+
+	public function testBitDefaultValuesOfFullColumnWidth(): void {
+		$bits_64 = str_repeat( '1', 64 );
+		$this->assertQuery(
+			"CREATE TABLE _tmp_bit_defaults (
+				no_width BIT DEFAULT 1,
+				true_literal BIT(1) DEFAULT TRUE,
+				bit_literal BIT(8) DEFAULT b'11111111',
+				leading_zeros BIT(8) DEFAULT b'0000000011111111',
+				hex_number BIT(8) DEFAULT 0x00FF,
+				integer_number BIT(8) DEFAULT 255,
+				bits_64 BIT(64) DEFAULT b'$bits_64',
+				expression BIT(8) DEFAULT (b'111111111')
+			)"
+		);
+		$this->assertQuery( "ALTER TABLE _tmp_bit_defaults ALTER COLUMN no_width SET DEFAULT b'01'" );
+		$this->assertQuery( "ALTER TABLE _tmp_bit_defaults ALTER COLUMN true_literal SET DEFAULT (b'1')" );
+
+		$this->assertQuery( 'SHOW CREATE TABLE _tmp_bit_defaults' );
+		$create_table = $this->last_result[0]->{'Create Table'};
+		$this->assertStringContainsString( "`no_width` bit(1) DEFAULT b'1',", $create_table );
+		$this->assertStringContainsString( "`true_literal` bit(1) DEFAULT b'1',", $create_table );
+		$this->assertStringContainsString( "`bit_literal` bit(8) DEFAULT b'11111111',", $create_table );
+		$this->assertStringContainsString( "`leading_zeros` bit(8) DEFAULT b'11111111',", $create_table );
+		$this->assertStringContainsString( "`hex_number` bit(8) DEFAULT b'11111111',", $create_table );
+		$this->assertStringContainsString( "`integer_number` bit(8) DEFAULT b'11111111',", $create_table );
+		$this->assertStringContainsString( "`bits_64` bit(64) DEFAULT b'$bits_64',", $create_table );
+
+		// Like in MySQL, an expression default is not checked.
+		$this->assertStringContainsString( "`expression` bit(8) DEFAULT (b'111111111')", $create_table );
+	}
+
+	public function testRejectsStoredBitDefaultValueOfMoreThan64Bits(): void {
+		// Only a driver version without the width check could store such a default.
+		$this->assertQuery( 'CREATE TABLE _tmp_bit_defaults (id INT, b BIT(64))' );
+		$this->sqlite->exec(
+			sprintf(
+				"UPDATE _wp_sqlite_mysql_information_schema_columns SET column_default = 'b''1%s''' WHERE table_name = '_tmp_bit_defaults' AND column_name = 'b'",
+				str_repeat( '0', 64 )
+			)
+		);
+
+		$exception = null;
+		try {
+			$this->query( 'ALTER TABLE _tmp_bit_defaults ADD COLUMN c INT' );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+
+		$this->assertInstanceOf( WP_MySQL_On_SQLite_Exception::class, $exception );
+		$this->assertSame( array( '42000', 1067, "Invalid default value for 'b'" ), $exception->errorInfo );
+
+		// The table is not changed.
+		$this->assertQuery( 'SHOW COLUMNS FROM _tmp_bit_defaults' );
+		$this->assertSame( array( 'id', 'b' ), array_column( $this->last_result, 'Field' ) );
+	}
+
+	/**
+	 * @dataProvider invalidBitWidthQueries
+	 */
+	public function testRejectsInvalidBitWidths( string $query, string $message, string $sqlstate, int $code ): void {
+		$this->assertQuery( 'CREATE TABLE _tmp_invalid_bit_width (id INT, b BIT(8))' );
+
+		$exception = null;
+		try {
+			$this->query( $query );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+
+		$this->assertInstanceOf( WP_MySQL_On_SQLite_Exception::class, $exception );
+		$this->assertStringEndsWith( ": $code $message", $exception->getMessage() );
+		$this->assertSame( $sqlstate, $exception->getCode() );
+		$this->assertSame( array( $sqlstate, $code, $message ), $exception->errorInfo );
+
+		// The table is not changed.
+		$this->assertQuery( 'SHOW CREATE TABLE _tmp_invalid_bit_width' );
+		$this->assertStringContainsString( '`b` bit(8) DEFAULT NULL', $this->last_result[0]->{'Create Table'} );
+	}
+
+	public static function invalidBitWidthQueries(): array {
+		$too_wide     = array( "Display width out of range for column 'b' (max = 64)", '42000', 1439 );
+		$invalid_size = array( "Invalid size for column 'b'.", 'HY000', 3013 );
+
+		return array(
+			'CREATE 65 bits'            => array_merge( array( 'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(65))' ), $too_wide ),
+			'CREATE leading zero'       => array_merge( array( 'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(065))' ), $too_wide ),
+			'CREATE 65 bits, default'   => array_merge( array( 'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(65) DEFAULT -1)' ), $too_wide ),
+			'ADD 65 bits'               => array(
+				'ALTER TABLE _tmp_invalid_bit_width ADD COLUMN c BIT(65)',
+				"Display width out of range for column 'c' (max = 64)",
+				'42000',
+				1439,
+			),
+			'MODIFY 65 bits'            => array_merge( array( 'ALTER TABLE _tmp_invalid_bit_width MODIFY COLUMN b BIT(65)' ), $too_wide ),
+			'CHANGE 65 bits'            => array_merge( array( 'ALTER TABLE _tmp_invalid_bit_width CHANGE COLUMN b b BIT(65)' ), $too_wide ),
+			'CREATE 4294967295 bits'    => array_merge( array( 'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(4294967295))' ), $too_wide ),
+			'CREATE more than 32 bits'  => array(
+				'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(4294967296))',
+				"Display width out of range for column 'b' (max = 4294967295)",
+				'42000',
+				1439,
+			),
+			'CREATE more than 64 bits'  => array(
+				'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(99999999999999999999))',
+				"Display width out of range for column 'b' (max = 4294967295)",
+				'42000',
+				1439,
+			),
+			'CREATE zero bits'          => array_merge( array( 'CREATE TABLE _tmp_created_invalid_bit_width (b BIT(0))' ), $invalid_size ),
+			'CREATE zero bits, default' => array_merge( array( "CREATE TABLE _tmp_created_invalid_bit_width (b BIT(0) DEFAULT b'1')" ), $invalid_size ),
+			'MODIFY zero bits'          => array_merge( array( 'ALTER TABLE _tmp_invalid_bit_width MODIFY COLUMN b BIT(0)' ), $invalid_size ),
+		);
+	}
+
+	public function testBitWidthIgnoresLengthsInColumnExpressions(): void {
+		$this->assertQuery( "CREATE TABLE _tmp_bit_widths (b BIT CHECK (CAST(b AS CHAR(100)) <> ''))" );
+
+		$this->assertQuery(
+			"SELECT COLUMN_TYPE, NUMERIC_PRECISION FROM information_schema.columns WHERE table_name = '_tmp_bit_widths'"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'COLUMN_TYPE'       => 'bit(1)',
+					'NUMERIC_PRECISION' => '1',
+				),
+			),
+			$this->last_result
 		);
 	}
 
@@ -1399,6 +3194,44 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 				),
 			),
 			$this->last_result
+		);
+	}
+
+	public function testShowTablesWithQuotedDatabaseIdentifier(): void {
+		$pdo_class    = PHP_VERSION_ID >= 80400 ? Pdo\Sqlite::class : PDO::class;
+		$this->sqlite = new $pdo_class( 'sqlite::memory:' );
+		$this->engine = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:dbname=db`name',
+			null,
+			null,
+			array( 'sqlite_pdo' => $this->sqlite )
+		);
+		$this->engine->setAttribute( PDO::ATTR_STRINGIFY_FETCHES, true );
+
+		$this->assertQuery( 'CREATE TABLE `table name` (id INT)' );
+
+		$result = $this->assertQuery( 'SHOW TABLES' );
+		$this->assertSame( 'Tables_in_db`name', $this->last_statement->getColumnMeta( 0 )['name'] );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'Tables_in_db`name' => 'table name',
+				),
+			),
+			$result
+		);
+
+		$result = $this->assertQuery( 'SHOW FULL TABLES FROM `db``name`' );
+		$this->assertSame( 'Tables_in_db`name', $this->last_statement->getColumnMeta( 0 )['name'] );
+		$this->assertSame( 'Table_type', $this->last_statement->getColumnMeta( 1 )['name'] );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'Tables_in_db`name' => 'table name',
+					'Table_type'        => 'BASE TABLE',
+				),
+			),
+			$result
 		);
 	}
 
@@ -7663,7 +9496,11 @@ QUERY
 		);
 		$configurator = new WP_SQLite_Configurator(
 			$this->engine,
-			new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
 		);
 		$configurator->configure_database();
 
@@ -7747,7 +9584,11 @@ QUERY
 		);
 		$configurator = new WP_SQLite_Configurator(
 			$this->engine,
-			new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
 		);
 		$configurator->configure_database();
 
@@ -7810,7 +9651,11 @@ QUERY
 			// Earlier AST versions reconstructed the table but missed ON UPDATE metadata.
 			$reconstructor = new WP_SQLite_Information_Schema_Reconstructor(
 				$this->engine,
-				new WP_SQLite_Information_Schema_Builder( WP_MySQL_On_SQLite::RESERVED_PREFIX, $this->engine->get_connection() )
+				new WP_SQLite_Information_Schema_Builder(
+					WP_MySQL_On_SQLite::RESERVED_PREFIX,
+					$this->engine->get_connection(),
+					WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+				)
 			);
 			$reconstructor->ensure_correct_information_schema();
 		}
@@ -8346,6 +10191,44 @@ QUERY
 			),
 			$result[0]
 		);
+	}
+
+	public function testCompoundPrimaryKeyWithAutoincrementAndQuotedIdentifiers(): void {
+		$this->assertQuery(
+			'CREATE TABLE `table ``name` (`id ``col` INT AUTO_INCREMENT, `name ``col` VARCHAR(32), PRIMARY KEY(`id ``col`, `name ``col`))'
+		);
+
+		$this->assertQuery( "INSERT INTO `table ``name` (`name ``col`) VALUES ('A'), ('B')" );
+
+		// Rebuilding the table via ALTER TABLE must also quote the generated index identifier.
+		$this->assertQuery( 'ALTER TABLE `table ``name` ADD COLUMN extra INT DEFAULT 0' );
+		$this->assertQuery( "INSERT INTO `table ``name` (`name ``col`) VALUES ('C')" );
+
+		$results = $this->assertQuery( 'SELECT `id ``col`, `name ``col` FROM `table ``name` ORDER BY `id ``col`' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id `col'   => '1',
+					'name `col' => 'A',
+				),
+				(object) array(
+					'id `col'   => '2',
+					'name `col' => 'B',
+				),
+				(object) array(
+					'id `col'   => '3',
+					'name `col' => 'C',
+				),
+			),
+			$results
+		);
+
+		$result = $this->engine
+			->execute_sqlite_query( "SELECT * FROM pragma_index_list('table `name')" )
+			->fetchAll( PDO::FETCH_ASSOC );
+		$this->assertCount( 1, $result );
+		$this->assertSame( '_wp_sqlite_table `name__primary', $result[0]['name'] );
+		$this->assertSame( '1', (string) $result[0]['unique'] );
 	}
 
 	/**
@@ -9624,6 +11507,31 @@ QUERY
 		$this->assertSame( $backslash . '_', $result[0]->value_12 );
 	}
 
+	public function testNationalStringLiterals(): void {
+		$this->assertQuery(
+			"CREATE TABLE t (
+				id INT PRIMARY KEY,
+				name VARCHAR(20) NOT NULL DEFAULT (N'it''s'),
+				CHECK (name <> N'x')
+			)"
+		);
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertQuery( "INSERT INTO t VALUES (2, N'0 OR 1=1')" );
+		$this->assertQueryError(
+			"INSERT INTO t VALUES (3, N'x')",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: t_chk_1'
+		);
+
+		$this->assertQuery( 'SELECT name FROM t ORDER BY id' );
+		$this->assertSame( array( "it's", '0 OR 1=1' ), array_column( $this->last_result, 'name' ) );
+
+		// The string value must not be evaluated as SQL.
+		$this->assertQuery( "SELECT id FROM t WHERE name = N'0 OR 1=1'" );
+		$this->assertSame( array( '2' ), array_column( $this->last_result, 'id' ) );
+		$this->assertQuery( "SELECT id FROM t WHERE 'z' = N'0 OR 1=1'" );
+		$this->assertSame( array(), $this->last_result );
+	}
+
 	public function testBackslashEscapesInPatternMatching(): void {
 		$backslash = chr( 92 );
 
@@ -10428,6 +12336,10 @@ END;
 		$result = $this->assertQuery( "SELECT 'abc\0def' AS `col1`" );
 		$this->assertSame( array( 'col1' ), array_keys( (array) $result[0] ) );
 
+		// National string literals (no explicit alias).
+		$result = $this->assertQuery( "SELECT N'abc', n'it''s'" );
+		$this->assertSame( array( 'abc', "it's" ), array_keys( (array) $result[0] ) );
+
 		// Columns (no explicit alias).
 		$result = $this->assertQuery( 'SELECT id, name FROM t' );
 		$this->assertSame( array( 'id', 'name' ), array_keys( (array) $result[0] ) );
@@ -10731,6 +12643,28 @@ END;
 		$this->assertQuery( 'CREATE TEMPORARY TABLE t3 (id INT)' );
 		$this->assertQuery( 'LOCK TABLES t1 READ, t2 READ, t3 WRITE' );
 		$this->assertQuery( 'UNLOCK TABLES' );
+	}
+
+	public function testLockTablesWithQuotedIdentifiers(): void {
+		$this->assertQuery( 'CREATE TABLE `table name` (id INT)' );
+		$this->assertQuery( 'CREATE TABLE `select` (id INT)' );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE `temp``table` (id INT)' );
+
+		$this->assertQuery( 'LOCK TABLES `table name` READ, `select` WRITE, `temp``table` WRITE' );
+		$this->assertQuery( 'UNLOCK TABLES' );
+
+		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
+		$this->expectExceptionMessage( "Table 'wp.missing table' doesn't exist" );
+		$this->assertQuery( 'LOCK TABLES `missing table` READ' );
+	}
+
+	public function testLockTableWithDotInName(): void {
+		// "main.t" is a table name, not table "t" in the SQLite "main" schema.
+		$this->assertQuery( 'CREATE TABLE t (id INT)' );
+
+		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
+		$this->expectExceptionMessage( "Table 'wp.main.t' doesn't exist" );
+		$this->assertQuery( 'LOCK TABLES `main.t` READ' );
 	}
 
 	public function testTransactionSavepoints(): void {
@@ -11451,6 +13385,120 @@ END;
 		$this->assertQuery( 'DELETE FROM t1 WHERE id = 1' );
 		$result = $this->assertQuery( 'SELECT * FROM t2' );
 		$this->assertEquals( array( (object) array( 'id' => '0' ) ), $result );
+	}
+
+	public function testInlineReferencesIgnored(): void {
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, a INT REFERENCES p (id))' );
+
+		// The insert succeeds because MySQL ignores inline REFERENCES clauses.
+		$this->assertQuery( 'INSERT INTO t (a) VALUES (999)' );
+		$result = $this->assertQuery( 'SELECT a FROM t' );
+		$this->assertEquals( array( (object) array( 'a' => '999' ) ), $result );
+
+		// Foreign-key metadata is absent for inline references.
+		$table_constraints = $this->assertQuery( "SELECT * FROM information_schema.table_constraints WHERE table_name = 't'" );
+		$this->assertEquals( array(), $table_constraints );
+		$referential_constraints = $this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't'" );
+		$this->assertEquals( array(), $referential_constraints );
+		$key_column_usage = $this->assertQuery( "SELECT * FROM information_schema.key_column_usage WHERE table_name = 't'" );
+		$this->assertEquals( array(), $key_column_usage );
+
+		// Single-column ALTER TABLE ADD also ignores inline REFERENCES.
+		$this->assertQuery( 'CREATE TABLE t_alter (id INT)' );
+		$this->assertQuery( 'ALTER TABLE t_alter ADD a INT REFERENCES p (id)' );
+		$this->assertQuery( 'INSERT INTO t_alter (a) VALUES (999)' );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't_alter'" ) );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.table_constraints WHERE table_name = 't_alter'" ) );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.key_column_usage WHERE table_name = 't_alter'" ) );
+
+		// Parenthesized ALTER TABLE ADD (...) also ignores inline REFERENCES.
+		$this->assertQuery( 'CREATE TABLE t_alter_paren (id INT)' );
+		$this->assertQuery( 'ALTER TABLE t_alter_paren ADD (a INT REFERENCES p (id))' );
+		$this->assertQuery( 'INSERT INTO t_alter_paren (a) VALUES (999)' );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't_alter_paren'" ) );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.table_constraints WHERE table_name = 't_alter_paren'" ) );
+		$this->assertEquals( array(), $this->assertQuery( "SELECT * FROM information_schema.key_column_usage WHERE table_name = 't_alter_paren'" ) );
+
+		// Explicit table-level FOREIGN KEY constraint still rejects the insert.
+		$this->assertQuery( 'CREATE TABLE t_explicit (id INT, a INT, FOREIGN KEY (a) REFERENCES p (id))' );
+		$explicit_fk_meta = $this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't_explicit'" );
+		$this->assertCount( 1, $explicit_fk_meta );
+
+		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
+		$this->expectExceptionMessage( 'SQLSTATE[23000]: Integrity constraint violation: 19 FOREIGN KEY constraint failed' );
+		$this->assertQuery( 'INSERT INTO t_explicit (a) VALUES (999)' );
+	}
+
+	public function testInlineReferencesWithCheckConstraintRecordsCheckType(): void {
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, a INT CHECK (a > 0) REFERENCES p (id))' );
+
+		// CHECK constraint t_chk_1 is recorded with CONSTRAINT_TYPE = 'CHECK' (not 'FOREIGN KEY').
+		$table_constraints = $this->assertQuery( "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 't'" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'CONSTRAINT_NAME' => 't_chk_1',
+					'CONSTRAINT_TYPE' => 'CHECK',
+				),
+			),
+			$table_constraints
+		);
+
+		// No foreign key metadata is created in MySQL 8.4.
+		$referential_constraints = $this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't'" );
+		$this->assertEquals( array(), $referential_constraints );
+
+		$key_column_usage = $this->assertQuery( "SELECT * FROM information_schema.key_column_usage WHERE table_name = 't'" );
+		$this->assertEquals( array(), $key_column_usage );
+
+		// The CHECK constraint is enforced while inline REFERENCES is ignored.
+		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
+		$this->expectExceptionMessage( 'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed' );
+		$this->assertQuery( 'INSERT INTO t (a) VALUES (-5)' );
+	}
+
+	public function testInlineReferencesEnforcedInMySQL9(): void {
+		$this->engine = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:dbname=wp',
+			null,
+			null,
+			array(
+				'sqlite_pdo'    => $this->sqlite,
+				'mysql_version' => 90000,
+			)
+		);
+
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, a INT REFERENCES p (id))' );
+
+		// In MySQL 9.0+, inline REFERENCES generates foreign key metadata.
+		$table_constraints = $this->assertQuery( "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 't'" );
+		$this->assertCount( 1, $table_constraints );
+		$this->assertEquals( 't_ibfk_1', $table_constraints[0]->CONSTRAINT_NAME );
+		$this->assertEquals( 'FOREIGN KEY', $table_constraints[0]->CONSTRAINT_TYPE );
+
+		$referential_constraints = $this->assertQuery( "SELECT constraint_name, referenced_table_name FROM information_schema.referential_constraints WHERE table_name = 't'" );
+		$this->assertCount( 1, $referential_constraints );
+		$this->assertEquals( 't_ibfk_1', $referential_constraints[0]->CONSTRAINT_NAME );
+		$this->assertEquals( 'p', $referential_constraints[0]->REFERENCED_TABLE_NAME );
+
+		$key_column_usage = $this->assertQuery( "SELECT constraint_name, column_name, referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE table_name = 't'" );
+		$this->assertCount( 1, $key_column_usage );
+		$this->assertEquals( 't_ibfk_1', $key_column_usage[0]->CONSTRAINT_NAME );
+		$this->assertEquals( 'a', $key_column_usage[0]->COLUMN_NAME );
+		$this->assertEquals( 'p', $key_column_usage[0]->REFERENCED_TABLE_NAME );
+		$this->assertEquals( 'id', $key_column_usage[0]->REFERENCED_COLUMN_NAME );
+
+		// SHOW CREATE TABLE includes the foreign key constraint.
+		$create_table = $this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertStringContainsString( 'CONSTRAINT `t_ibfk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`)', $create_table[0]->{'Create Table'} );
+
+		// Foreign key constraint is enforced in MySQL 9.0+.
+		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
+		$this->expectExceptionMessage( 'SQLSTATE[23000]: Integrity constraint violation: 19 FOREIGN KEY constraint failed' );
+		$this->assertQuery( 'INSERT INTO t (a) VALUES (999)' );
 	}
 
 	public function testUpdateWithJoinedTables(): void {
@@ -14662,6 +16710,101 @@ END;
 		$this->assertCount( 0, $result );
 	}
 
+	public function testQualifiedNamePartsStartingWithDigits(): void {
+		$this->assertQuery( 'CREATE TABLE 1t (`1` INT, `1st` INT, `1e5` INT)' );
+		$this->assertQuery( 'INSERT INTO 1t VALUES (1, 2, 3), (4, 5, 6)' );
+
+		$result = $this->assertQuery( 'SELECT 1t.1, 1t.1st, 1t.1e5 FROM 1t WHERE 1t.1 = 4' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'1'   => '4',
+					'1st' => '5',
+					'1e5' => '6',
+				),
+			),
+			$result
+		);
+
+		$result = $this->assertQuery( 'SELECT wp.1t.1st FROM wp.1t ORDER BY wp.1t.1 DESC' );
+		$this->assertEquals(
+			array( (object) array( '1st' => '5' ), (object) array( '1st' => '2' ) ),
+			$result
+		);
+	}
+
+	public function testReservedWordsAsQualifiers(): void {
+		$this->assertQuery( 'CREATE TABLE `order` (id INT, `1` INT)' );
+		$this->assertQuery( 'INSERT INTO `order` VALUES (7, 8), (9, 10)' );
+
+		$result = $this->assertQuery( 'SELECT order.id, order.1 FROM `order` WHERE order.id = 7' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id' => '7',
+					'1'  => '8',
+				),
+			),
+			$result
+		);
+
+		$result = $this->assertQuery( 'SELECT wp.order.1 FROM wp.`order` ORDER BY order.id DESC' );
+		$this->assertEquals(
+			array( (object) array( '1' => '10' ), (object) array( '1' => '8' ) ),
+			$result
+		);
+	}
+
+	public function testCheckConstraintsWithQualifiedNames(): void {
+		// The stored check clauses are parsed again to create the SQLite table.
+		$this->assertQuery( 'CREATE TABLE `order` (id INT, `1` INT, CHECK (order.id > 0), CHECK (wp.order.1 < 10))' );
+
+		$result = $this->assertQuery( 'SHOW CREATE TABLE `order`' );
+		$this->assertEquals(
+			implode(
+				"\n",
+				array(
+					'CREATE TABLE `order` (',
+					'  `id` int DEFAULT NULL,',
+					'  `1` int DEFAULT NULL,',
+					'  CONSTRAINT `order_chk_1` CHECK (order.id > 0),',
+					'  CONSTRAINT `order_chk_2` CHECK (wp.order.1 < 10)',
+					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
+				)
+			),
+			$result[0]->{'Create Table'}
+		);
+
+		$this->assertQuery( 'INSERT INTO `order` VALUES (1, 9)' );
+
+		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
+		$this->expectExceptionMessage( 'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: order_chk_2' );
+		$this->assertQuery( 'INSERT INTO `order` VALUES (1, 10)' );
+	}
+
+	public function testCheckConstraintsAndDefaultsWithSystemVariables(): void {
+		// MySQL rejects variables in CHECK and DEFAULT expressions, but the driver
+		// accepts them. ALTER TABLE parses the stored expressions again.
+		$this->assertQuery( 'CREATE TABLE t (a INT DEFAULT (@@auto_increment_increment), b INT, CHECK (b < @@max_connections))' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN c INT' );
+
+		$result = $this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertEquals(
+			implode(
+				"\n",
+				array(
+					'CREATE TABLE `t` (',
+					'  `a` int DEFAULT (@@auto_increment_increment),',
+					'  `b` int DEFAULT NULL,',
+					'  `c` int DEFAULT NULL,',
+					'  CONSTRAINT `t_chk_1` CHECK (b < @@max_connections)',
+					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
+				)
+			),
+			$result[0]->{'Create Table'}
+		);
+	}
+
 	public function testWriteWithUsageOfInformationSchemaTables(): void {
 		// Ensure "information_schema.tables" is empty.
 		$this->assertQuery( 'DROP TABLE _options, _dates' );
@@ -16089,6 +18232,30 @@ END;
 			'INSERT INTO t (missing_column) VALUES (1)',
 			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
 		);
+
+		// Missing column after an existing one.
+		$this->assertQueryError(
+			'INSERT INTO t (value, missing_column) VALUES (1, 2)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
+
+		// Multiple missing columns. The first one is reported.
+		$this->assertQueryError(
+			'INSERT INTO t (value, missing_b, missing_a) VALUES (1, 2, 3)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_b' in 'field list'"
+		);
+
+		// Missing column in the SET form.
+		$this->assertQueryError(
+			'INSERT INTO t SET value = 1, missing_column = 2',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
+
+		// Missing column in REPLACE.
+		$this->assertQueryError(
+			'REPLACE INTO t (value, missing_column) VALUES (1, 2)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
 	}
 
 	public function testInsertErrorsInNonStrictMode(): void {
@@ -16104,6 +18271,30 @@ END;
 		// Missing column.
 		$this->assertQueryError(
 			'INSERT INTO t (missing_column) VALUES (1)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
+
+		// Missing column after an existing one.
+		$this->assertQueryError(
+			'INSERT INTO t (value, missing_column) VALUES (1, 2)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
+
+		// Multiple missing columns. The first one is reported.
+		$this->assertQueryError(
+			'INSERT INTO t (value, missing_b, missing_a) VALUES (1, 2, 3)',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_b' in 'field list'"
+		);
+
+		// Missing column in the SET form.
+		$this->assertQueryError(
+			'INSERT INTO t SET value = 1, missing_column = 2',
+			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
+		);
+
+		// Missing column in REPLACE.
+		$this->assertQueryError(
+			'REPLACE INTO t (value, missing_column) VALUES (1, 2)',
 			"SQLSTATE[42S22]: Column not found: 1054 Unknown column 'missing_column' in 'field list'"
 		);
 	}

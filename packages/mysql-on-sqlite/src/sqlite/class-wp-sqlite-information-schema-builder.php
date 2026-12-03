@@ -369,15 +369,28 @@ class WP_SQLite_Information_Schema_Builder {
 	private $connection;
 
 	/**
+	 * Emulated MySQL version as an integer.
+	 *
+	 * @var int
+	 */
+	private $mysql_version;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string               $reserved_prefix An identifier prefix for internal database objects.
 	 * @param WP_SQLite_Connection $connection      An instance of the SQLite connection.
+	 * @param int                  $mysql_version   The emulated MySQL version as an integer.
 	 */
-	public function __construct( string $reserved_prefix, WP_SQLite_Connection $connection ) {
+	public function __construct(
+		string $reserved_prefix,
+		WP_SQLite_Connection $connection,
+		int $mysql_version
+	) {
 		$this->connection             = $connection;
 		$this->table_prefix           = $reserved_prefix . 'mysql_information_schema_';
 		$this->temporary_table_prefix = $reserved_prefix . 'mysql_information_schema_tmp_';
+		$this->mysql_version          = $mysql_version;
 	}
 
 	/**
@@ -907,6 +920,33 @@ class WP_SQLite_Information_Schema_Builder {
 	}
 
 	/**
+	 * Get the bytes of a BINARY or VARBINARY default from a hex or bit literal.
+	 *
+	 * Older driver versions stored these defaults as written, so this also reads
+	 * any other value as the bytes of a text default, for their migration.
+	 *
+	 * @param  string $default_value A hex or bit literal, or a default stored by an older version.
+	 * @return string                The default value bytes.
+	 */
+	public static function get_binary_default_bytes( string $default_value ): string {
+		if ( 1 === preg_match( "/\A(?|0x([0-9a-fA-F]+)|[xX]'([0-9a-fA-F]*)')\z/", $default_value, $matches ) ) {
+			// MySQL pads odd-length 0x literals with a leading zero.
+			return hex2bin( 1 === strlen( $matches[1] ) % 2 ? '0' . $matches[1] : $matches[1] );
+		}
+
+		if ( 1 === preg_match( "/\A(?|0b([01]+)|[bB]'([01]*)')\z/", $default_value, $matches ) ) {
+			$bits  = str_pad( $matches[1], (int) ceil( strlen( $matches[1] ) / 8 ) * 8, '0', STR_PAD_LEFT );
+			$bytes = '';
+			for ( $i = 0; $i < strlen( $bits ); $i += 8 ) {
+				$bytes .= chr( bindec( substr( $bits, $i, 8 ) ) );
+			}
+			return $bytes;
+		}
+
+		return $default_value;
+	}
+
+	/**
 	 * Analyze ADD COLUMN definition and record data in the information schema.
 	 *
 	 * @param bool           $table_is_temporary Whether the table is temporary.
@@ -1070,7 +1110,7 @@ class WP_SQLite_Information_Schema_Builder {
 	): void {
 		$columns_table = $this->get_table_name( $table_is_temporary, 'columns' );
 		$column        = $this->connection->query(
-			'SELECT DATA_TYPE, DATETIME_PRECISION, IS_NULLABLE, EXTRA FROM ' . $this->connection->quote_identifier( $columns_table ) . '
+			'SELECT DATA_TYPE, NUMERIC_PRECISION, DATETIME_PRECISION, IS_NULLABLE, EXTRA FROM ' . $this->connection->quote_identifier( $columns_table ) . '
 			WHERE table_schema = ? AND table_name = ? AND column_name = ?',
 			array( self::SAVED_DATABASE_NAME, $table_name, $column_name )
 		)->fetch( PDO::FETCH_ASSOC );
@@ -1095,9 +1135,10 @@ class WP_SQLite_Information_Schema_Builder {
 			$expression         = $node->get_first_child_node( 'exprWithParentheses' );
 			$literal            = $expression ? $this->get_parenthesized_default_literal( $expression ) : null;
 			$datetime_precision = null === $column['DATETIME_PRECISION'] ? null : (int) $column['DATETIME_PRECISION'];
+			$numeric_precision  = null === $column['NUMERIC_PRECISION'] ? null : (int) $column['NUMERIC_PRECISION'];
 			$default            = $literal
-				? $this->get_literal_default( $literal, $column['DATA_TYPE'], $column_name, $datetime_precision )
-				: $this->get_default_value( $node, $column['DATA_TYPE'], $column_name, $datetime_precision );
+				? $this->get_literal_default( $literal, $column['DATA_TYPE'], $column_name, $datetime_precision, $numeric_precision )
+				: $this->get_default_value( $node, $column['DATA_TYPE'], $column_name, $datetime_precision, $numeric_precision );
 			if ( null === $default && 'NO' === $column['IS_NULLABLE'] ) {
 				throw WP_SQLite_Information_Schema_Exception::invalid_default_value( $column_name );
 			}
@@ -1670,8 +1711,14 @@ class WP_SQLite_Information_Schema_Builder {
 	 */
 	private function extract_column_data( string $table_name, string $column_name, WP_Parser_Node $node, int $position ): array {
 		list ( $data_type, $column_type ) = $this->get_column_data_types( $node );
+		list ( $precision, $scale )       = $this->get_column_numeric_attributes( $node, $data_type );
 
-		$default  = $this->get_column_default( $node, $data_type, $column_name );
+		// Like MySQL, check the width of a BIT column before its default value.
+		if ( 'bit' === $data_type ) {
+			$this->validate_bit_width( $column_name, $precision );
+		}
+
+		$default  = $this->get_column_default( $node, $data_type, $column_name, $precision );
 		$nullable = $this->get_column_nullable( $node );
 		$key      = $this->get_column_key( $node );
 		$extra    = $this->get_column_extra( $node );
@@ -1679,7 +1726,6 @@ class WP_SQLite_Information_Schema_Builder {
 
 		list ( $charset, $collation )        = $this->get_column_charset_and_collation( $node, $data_type );
 		list ( $char_length, $octet_length ) = $this->get_column_lengths( $node, $data_type, $charset );
-		list ( $precision, $scale )          = $this->get_column_numeric_attributes( $node, $data_type );
 		$datetime_precision                  = $this->get_column_datetime_precision( $node, $data_type );
 		$generation_expression               = $this->get_column_generation_expression( $node );
 
@@ -1920,7 +1966,7 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @return array|null                 The referential constraint data as stored in information schema.
 	 */
 	private function extract_referential_constraint_data( WP_Parser_Node $node, string $table_name ): ?array {
-		$references = $node->get_first_descendant_node( 'references' );
+		$references = $this->get_foreign_key_references( $node );
 		if ( null === $references ) {
 			return null;
 		}
@@ -2012,7 +2058,7 @@ class WP_SQLite_Information_Schema_Builder {
 	): array {
 		$is_primary = $node->get_first_descendant_token( WP_MySQL_Lexer::PRIMARY_SYMBOL );
 		$is_unique  = $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL );
-		$references = $node->get_first_descendant_node( 'references' );
+		$references = $this->get_foreign_key_references( $node );
 		if ( null === $references && ! $is_primary && ! $is_unique ) {
 			return array();
 		}
@@ -2213,12 +2259,13 @@ class WP_SQLite_Information_Schema_Builder {
 	/**
 	 * Extract column default value from the "columnDefinition" or "fieldDefinition" AST node.
 	 *
-	 * @param  WP_Parser_Node $node        The "columnDefinition" or "fieldDefinition" AST node.
-	 * @param  string         $data_type   The column data type as stored in information schema.
-	 * @param  string         $column_name The column name.
-	 * @return string|null                 The column default as stored in information schema.
+	 * @param  WP_Parser_Node $node              The "columnDefinition" or "fieldDefinition" AST node.
+	 * @param  string         $data_type         The column data type as stored in information schema.
+	 * @param  string         $column_name       The column name.
+	 * @param  int|null       $numeric_precision The column numeric precision. For BIT, the width in bits.
+	 * @return string|null                       The column default as stored in information schema.
 	 */
-	private function get_column_default( WP_Parser_Node $node, string $data_type, string $column_name ): ?string {
+	private function get_column_default( WP_Parser_Node $node, string $data_type, string $column_name, ?int $numeric_precision ): ?string {
 		$default_attr = null;
 		foreach ( $node->get_descendant_nodes( 'columnAttribute' ) as $attr ) {
 			if ( $attr->has_child_token( WP_MySQL_Lexer::DEFAULT_SYMBOL ) ) {
@@ -2230,7 +2277,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return null;
 		}
 		$datetime_precision = $this->get_column_datetime_precision( $node, $data_type );
-		return $this->get_default_value( $default_attr, $data_type, $column_name, $datetime_precision );
+		return $this->get_default_value( $default_attr, $data_type, $column_name, $datetime_precision, $numeric_precision );
 	}
 
 	/**
@@ -2240,9 +2287,10 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @param  string         $data_type          The column data type as stored in information schema.
 	 * @param  string         $column_name        The column name.
 	 * @param  int|null       $datetime_precision The column fractional seconds precision.
+	 * @param  int|null       $numeric_precision  The column numeric precision. For BIT, the width in bits.
 	 * @return string|null                        The default value as stored in information schema.
 	 */
-	private function get_default_value( WP_Parser_Node $node, string $data_type, string $column_name, ?int $datetime_precision ): ?string {
+	private function get_default_value( WP_Parser_Node $node, string $data_type, string $column_name, ?int $datetime_precision, ?int $numeric_precision ): ?string {
 		/*
 		 * [GRAMMAR]
 		 * columnAttribute:
@@ -2272,10 +2320,10 @@ class WP_SQLite_Information_Schema_Builder {
 				// A signed number, such as "-5", has no "literal" child node.
 				// Like MySQL, drop the unary plus, e.g., "+5" becomes "5".
 				$number  = ltrim( $this->get_value( $signed_literal ), '+' );
-				$default = $this->normalize_literal_default( $number, $data_type, $column_name );
+				$default = $this->normalize_literal_default( $number, $data_type, $column_name, $numeric_precision );
 				return $this->get_temporal_zero_value( $data_type, $default, $datetime_precision ) ?? $default;
 			}
-			return $this->get_literal_default( $literal, $data_type, $column_name, $datetime_precision );
+			return $this->get_literal_default( $literal, $data_type, $column_name, $datetime_precision, $numeric_precision );
 		}
 
 		// DEFAULT (expression) - MySQL 8.0.13+ supports exprWithParentheses
@@ -2294,12 +2342,17 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @param  string         $data_type          The column data type as stored in information schema.
 	 * @param  string         $column_name        The column name.
 	 * @param  int|null       $datetime_precision The column fractional seconds precision.
+	 * @param  int|null       $numeric_precision  The column numeric precision. For BIT, the width in bits.
 	 * @return string|null                        The default value as stored in information schema.
 	 */
-	private function get_literal_default( WP_Parser_Node $literal, string $data_type, string $column_name, ?int $datetime_precision ): ?string {
+	private function get_literal_default( WP_Parser_Node $literal, string $data_type, string $column_name, ?int $datetime_precision, ?int $numeric_precision ): ?string {
 		// DEFAULT NULL
 		if ( $literal->has_child_node( 'nullLiteral' ) ) {
 			return null;
+		}
+
+		if ( 'binary' === $data_type || 'varbinary' === $data_type ) {
+			return $this->get_binary_literal_default( $literal );
 		}
 
 		// DEFAULT TRUE or DEFAULT FALSE
@@ -2308,7 +2361,7 @@ class WP_SQLite_Information_Schema_Builder {
 			$bool_value   = $bool_literal->has_child_token( WP_MySQL_Lexer::TRUE_SYMBOL ) ? '1' : '0';
 			$default      = 'bit' === $data_type ? "b'{$bool_value}'" : $bool_value;
 		} else {
-			$default = $this->normalize_literal_default( $this->get_value( $literal ), $data_type, $column_name );
+			$default = $this->normalize_literal_default( $this->get_value( $literal ), $data_type, $column_name, $numeric_precision );
 		}
 
 		/*
@@ -2328,35 +2381,76 @@ class WP_SQLite_Information_Schema_Builder {
 	/**
 	 * Normalize a literal default value for the column data type.
 	 *
-	 * @param  string $default_value The literal default value.
-	 * @param  string $data_type     The column data type as stored in information schema.
-	 * @param  string $column_name   The column name.
-	 * @return string                The default value as stored in information schema.
+	 * @param  string   $default_value     The literal default value.
+	 * @param  string   $data_type         The column data type as stored in information schema.
+	 * @param  string   $column_name       The column name.
+	 * @param  int|null $numeric_precision The column numeric precision. For BIT, the width in bits.
+	 * @return string                      The default value as stored in information schema.
 	 */
-	private function normalize_literal_default( string $default_value, string $data_type, string $column_name ): string {
+	private function normalize_literal_default( string $default_value, string $data_type, string $column_name, ?int $numeric_precision ): string {
 		if ( 'bit' === $data_type ) {
 			/*
 			 * @TODO: Validate and normalize defaults from their AST and the full
 			 * column definition before storing them in the information schema.
 			 */
 			$bit_default = $this->get_bit_default( $default_value );
-			if ( null === $bit_default ) {
+
+			// The value must fit the column width. The "b''" wrapper takes 3 bytes.
+			if ( null === $bit_default || strlen( $bit_default ) - 3 > $numeric_precision ) {
 				throw WP_SQLite_Information_Schema_Exception::invalid_default_value( $column_name );
 			}
 			return $bit_default;
 		}
 
+		if ( 'binary' === $data_type || 'varbinary' === $data_type ) {
+			return $this->format_binary_default( $default_value );
+		}
+
 		/*
-		 * @TODO: Non-BIT literal defaults, except for temporal zero values, are
+		 * @TODO: Other literal defaults, except for temporal zero values, are
 		 * currently stored verbatim. To match MySQL, they should be normalized.
 		 * For example:
-		 *  - BINARY/VARBINARY defaults stored as 0x hex literals.
 		 *  - Hex and bit literals coerced to raw bytes for text columns and to
 		 *    their decimal value for numeric columns.
-		 *  - The charset introducer dropped from text-literal defaults.
 		 *  - Numeric defaults normalized, e.g. 1.0 to 1 or 1e3 to 1000.
 		 */
 		return $default_value;
+	}
+
+	/**
+	 * Get the default of a BINARY or VARBINARY column from a literal.
+	 *
+	 * Hex and bit literals are byte strings. Other literals give the bytes of
+	 * their text, so the text '0x41' stays distinct from the hex literal 0x41.
+	 *
+	 * @param  WP_Parser_Node $literal The "literal" AST node.
+	 * @return string                  The default value as stored in information schema.
+	 */
+	private function get_binary_literal_default( WP_Parser_Node $literal ): string {
+		$byte_string = $literal->get_first_child_token( WP_MySQL_Lexer::HEX_NUMBER )
+			?? $literal->get_first_child_token( WP_MySQL_Lexer::BIN_NUMBER );
+		if ( null !== $byte_string ) {
+			return $this->format_binary_default( self::get_binary_default_bytes( $byte_string->get_value() ) );
+		}
+
+		$bool_literal = $literal->get_first_child_node( 'boolLiteral' );
+		if ( null !== $bool_literal ) {
+			return $this->format_binary_default( $bool_literal->has_child_token( WP_MySQL_Lexer::TRUE_SYMBOL ) ? '1' : '0' );
+		}
+
+		return $this->format_binary_default( $this->get_value( $literal ) );
+	}
+
+	/**
+	 * Format the bytes of a BINARY or VARBINARY default for the information schema.
+	 *
+	 * Like in MySQL, the bytes are shown in hex, except for an empty default.
+	 *
+	 * @param  string $bytes The default value bytes.
+	 * @return string        The default value as stored in information schema.
+	 */
+	private function format_binary_default( string $bytes ): string {
+		return '' === $bytes ? '' : '0x' . strtoupper( bin2hex( $bytes ) );
 	}
 
 	/**
@@ -2420,6 +2514,19 @@ class WP_SQLite_Information_Schema_Builder {
 			return "b'0'";
 		}
 
+		// Hex literal, e.g. x'05' or 0x05. Convert it to a bit literal digit by
+		// digit, as a value of 64 bits doesn't fit into an integer.
+		if (
+			preg_match( "/\Ax'([0-9a-f]*)'\z/", $value, $matches )
+			|| preg_match( '/\A0x([0-9a-f]+)\z/', $value, $matches )
+		) {
+			$value = "b'";
+			foreach ( str_split( $matches[1] ) as $digit ) {
+				$value .= sprintf( '%04b', hexdec( $digit ) );
+			}
+			$value .= "'";
+		}
+
 		// Bit literal, e.g. b'101' or 0b101.
 		if (
 			preg_match( "/\Ab'([01]*)'\z/", $value, $matches )
@@ -2427,14 +2534,6 @@ class WP_SQLite_Information_Schema_Builder {
 		) {
 			$bits = ltrim( $matches[1], '0' );
 			return "b'" . ( '' === $bits ? '0' : $bits ) . "'";
-		}
-
-		// Hex literal, e.g. x'05' or 0x05.
-		if (
-			preg_match( "/\Ax'([0-9a-f]*)'\z/", $value, $matches )
-			|| preg_match( '/\A0x([0-9a-f]+)\z/', $value, $matches )
-		) {
-			return "b'" . decbin( hexdec( $matches[1] ) ) . "'";
 		}
 
 		// Non-negative decimal, e.g. 5, or a numeric string literal such as '0'.
@@ -2894,7 +2993,9 @@ class WP_SQLite_Information_Schema_Builder {
 
 		// For bit columns, we need to check the precision.
 		if ( 'bit' === $data_type ) {
-			$field_length = $node->get_first_descendant_node( 'fieldLength' );
+			// Search only the data type. An expression in the column definition
+			// can contain a length as well, e.g. "CAST(... AS CHAR(10))".
+			$field_length = $node->get_first_descendant_node( 'dataType' )->get_first_descendant_node( 'fieldLength' );
 			if ( null === $field_length ) {
 				return array( 1, null );
 			}
@@ -2927,6 +3028,28 @@ class WP_SQLite_Information_Schema_Builder {
 		}
 
 		return array( null, null );
+	}
+
+	/**
+	 * Check that the width of a BIT column is 1 to 64 bits.
+	 *
+	 * @param  string $column_name The column name.
+	 * @param  int    $width       The column width in bits.
+	 * @throws WP_SQLite_Information_Schema_Exception When the width is not valid.
+	 */
+	private function validate_bit_width( string $column_name, int $width ): void {
+		if ( 0 === $width ) {
+			throw WP_SQLite_Information_Schema_Exception::invalid_column_size( $column_name );
+		}
+
+		if ( $width > 64 ) {
+			// MySQL reports a different limit when the width doesn't fit in 32 bits.
+			$max_width = 64;
+			if ( $width > 4294967295 ) {
+				$max_width = 4294967295;
+			}
+			throw WP_SQLite_Information_Schema_Exception::display_width_out_of_range( $column_name, $max_width );
+		}
 	}
 
 	/**
@@ -2978,7 +3101,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return $this->get_value( $name_node->get_first_child_node( 'identifier' ) );
 		}
 
-		$foreign_key      = $node->get_first_descendant_node( 'references' );
+		$foreign_key      = $this->get_foreign_key_references( $node );
 		$check_constraint = $node->get_first_descendant_node( 'checkConstraint' );
 
 		// FOREIGN KEY and CHECK constraints without a name get a generated name.
@@ -3036,13 +3159,31 @@ class WP_SQLite_Information_Schema_Builder {
 		if ( $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL ) ) {
 			return 'UNIQUE';
 		}
-		if ( $node->get_first_descendant_node( 'references' ) ) {
+		if ( $this->get_foreign_key_references( $node ) ) {
 			return 'FOREIGN KEY';
 		}
 		if ( $node->get_first_descendant_node( 'checkConstraint' ) ) {
 			return 'CHECK';
 		}
 		return null;
+	}
+
+	/**
+	 * Get the "references" AST node when the given node defines a foreign key.
+	 *
+	 * A table-level FOREIGN KEY constraint always defines one. An inline REFERENCES
+	 * clause in a column definition defines one only from MySQL 9.0. Earlier
+	 * versions parse the clause but ignore it.
+	 *
+	 * @param  WP_Parser_Node $node The "tableConstraintDef" or "columnDefinition" AST node.
+	 * @return WP_Parser_Node|null  The "references" AST node, or null when there is no foreign key.
+	 */
+	private function get_foreign_key_references( WP_Parser_Node $node ): ?WP_Parser_Node {
+		$supports_inline_references = $this->mysql_version >= 90000;
+		if ( 'tableConstraintDef' !== $node->rule_name && ! $supports_inline_references ) {
+			return null;
+		}
+		return $node->get_first_descendant_node( 'references' );
 	}
 
 	/**
@@ -3360,6 +3501,9 @@ class WP_SQLite_Information_Schema_Builder {
 						}
 					}
 				}
+			} elseif ( WP_MySQL_Lexer::UNDERSCORE_CHARSET === $child->id ) {
+				// A charset introducer isn't part of the value.
+				continue;
 			} else {
 				$value = $child->get_value();
 			}
@@ -3374,8 +3518,9 @@ class WP_SQLite_Information_Schema_Builder {
 	 * This is used for storing DEFAULT and CHECK expressions in the database.
 	 *
 	 * The current implementation is using a naive approach based on directly
-	 * joining the original expression token bytes. This is safe, beacuase the
-	 * original tokens must comprise a valid expression. While functionally
+	 * joining the original expression token bytes. This is safe, because the
+	 * original tokens must comprise a valid expression, and they are joined so
+	 * that they are lexed the same way when parsed again. While functionally
 	 * equivalent, it is not strictly identical to what MySQL stores, because
 	 * MySQL normalizes and prints the expression in a specific format.
 	 *
@@ -3397,23 +3542,22 @@ class WP_SQLite_Information_Schema_Builder {
 		}
 
 		$value         = '';
-		$last_token_id = null;
-		foreach ( $node->get_descendant_tokens() as $i => $token ) {
-			// Do not insert whitespace around parentheses. This is primarily to
-			// avoid inserting whitespace before '(', which may break function
-			// calls, depending on the value of the "IGNORE_SPACE" SQL mode.
-			if (
-				0 === $i
-				|| WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $token->id
+		$last_no_space = true;
+		foreach ( $node->get_descendant_tokens() as $token ) {
+			// Do not insert whitespace around parentheses and dots, and after "@@".
+			// Before '(', whitespace may break function calls, depending on the
+			// value of the "IGNORE_SPACE" SQL mode. Around '.', it changes how
+			// qualified names are lexed: "t . 1" has a number, and "order . id"
+			// has a keyword. After "@@", it leaves the variable name empty.
+			$no_space = WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $token->id
 				|| WP_MySQL_Lexer::CLOSE_PAR_SYMBOL === $token->id
-				|| WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $last_token_id
-				|| WP_MySQL_Lexer::CLOSE_PAR_SYMBOL === $last_token_id
-			) {
-				$value .= $token->get_bytes();
-			} else {
-				$value .= ' ' . $token->get_bytes();
+				|| WP_MySQL_Lexer::DOT_SYMBOL === $token->id;
+
+			if ( ! $no_space && ! $last_no_space ) {
+				$value .= ' ';
 			}
-			$last_token_id = $token->id;
+			$value        .= $token->get_bytes();
+			$last_no_space = $no_space || WP_MySQL_Lexer::AT_AT_SIGN_SYMBOL === $token->id;
 		}
 		return $value;
 	}

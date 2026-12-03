@@ -964,7 +964,8 @@ class WP_MySQL_On_SQLite extends PDO {
 		// Initialize information schema builder.
 		$this->information_schema_builder = new WP_SQLite_Information_Schema_Builder(
 			self::RESERVED_PREFIX,
-			$this->connection
+			$this->connection,
+			$this->mysql_version
 		);
 
 		// Ensure that the database is configured.
@@ -2301,7 +2302,10 @@ class WP_MySQL_On_SQLite extends PDO {
 							* can handle persistent and temporary tables in one query.
 							*/
 							$this->execute_sqlite_query(
-								sprintf( 'SELECT 1 FROM %s LIMIT 0', $table_name )
+								sprintf(
+									'SELECT 1 FROM %s LIMIT 0',
+									$this->quote_sqlite_identifier( $table_name )
+								)
 							);
 						} catch ( PDOException $e ) {
 							throw $this->new_table_not_found_exception(
@@ -3722,19 +3726,20 @@ class WP_MySQL_On_SQLite extends PDO {
 		$is_full      = $command_type && $command_type->has_child_token( WP_MySQL_Lexer::FULL_SYMBOL );
 
 		// Fetch table information.
-		$table_tables = $this->information_schema_builder->get_table_name(
+		$table_tables        = $this->information_schema_builder->get_table_name(
 			false, // SHOW TABLES lists only non-temporary tables.
 			'tables'
 		);
-		$query        = sprintf(
+		$tables_column_alias = $this->quote_sqlite_identifier( 'Tables_in_' . $database );
+		$query               = sprintf(
 			'SELECT %s FROM %s WHERE table_schema = ? %s ORDER BY table_name',
 			$is_full
-				? sprintf( 'table_name AS `Tables_in_%s`, table_type AS `Table_type`', $database )
-				: sprintf( 'table_name AS `Tables_in_%s`', $database ),
+				? sprintf( 'table_name AS %s, table_type AS `Table_type`', $tables_column_alias )
+				: sprintf( 'table_name AS %s', $tables_column_alias ),
 			$this->quote_sqlite_identifier( $table_tables ),
 			$condition ?? ''
 		);
-		$params       = array(
+		$params              = array(
 			$this->get_saved_db_name( $database ),
 		);
 
@@ -4379,7 +4384,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 				return $value;
 			case 'textStringLiteral':
-				return $this->translate_string_literal( $node );
+				return $this->translate_string_literal( $node->get_first_child_token() );
 			case 'dataType':
 			case 'nchar':
 				$child = $node->get_first_child();
@@ -4427,12 +4432,17 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_bit_expr( $node );
 			case 'simpleExprBody':
 				return $this->translate_simple_expr_body( $node );
+			case 'predicate':
+				$operations = $node->get_first_child_node( 'predicateOperations' );
+				$token      = null === $operations ? null : $operations->get_first_child_token();
+				if ( null !== $token && WP_MySQL_Lexer::REGEXP_SYMBOL === $token->id ) {
+					return $this->translate_regexp_predicate( $node, $operations );
+				}
+				return $this->translate_sequence( $node->get_children() );
 			case 'predicateOperations':
 				$token = $node->get_first_child_token();
 				if ( WP_MySQL_Lexer::LIKE_SYMBOL === $token->id ) {
 					return $this->translate_like( $node );
-				} elseif ( WP_MySQL_Lexer::REGEXP_SYMBOL === $token->id ) {
-					return $this->translate_regexp_functions( $node );
 				}
 				return $this->translate_sequence( $node->get_children() );
 			case 'runtimeFunctionCall':
@@ -4575,16 +4585,15 @@ class WP_MySQL_On_SQLite extends PDO {
 					$value = substr( $value, 2, -1 );
 				}
 
-				// Convert the binary string to HEX.
-				$hex = base_convert( $value, 2, 16 );
-
 				/*
-				 * The "base_convert()" function doesn't add or preserve padding.
-				 * Let's compute how many bytes we expect and pad the HEX value
-				 * to full bytes (SQLite requires HEX strings of even length).
+				 * Pad the binary string to full bytes, as SQLite requires HEX strings
+				 * of even length. Then convert each byte to two HEX digits.
 				 */
-				$byte_count = (int) ceil( strlen( $value ) / 8 );
-				$hex        = str_pad( $hex, $byte_count * 2, '0', STR_PAD_LEFT );
+				$value = str_pad( $value, (int) ceil( strlen( $value ) / 8 ) * 8, '0', STR_PAD_LEFT );
+				$hex   = '';
+				for ( $i = 0; $i < strlen( $value ); $i += 8 ) {
+					$hex .= sprintf( '%02x', bindec( substr( $value, $i, 8 ) ) );
+				}
 				return sprintf( "x'%s'", $hex );
 			case WP_MySQL_Lexer::HEX_NUMBER:
 				/*
@@ -4603,6 +4612,9 @@ class WP_MySQL_On_SQLite extends PDO {
 					return sprintf( "x'%s'", $hex );
 				}
 				return $value;
+			case WP_MySQL_Lexer::NCHAR_TEXT:
+				// A national string, such as N'abc', is a regular string in SQLite.
+				return $this->translate_string_literal( $token );
 			case WP_MySQL_Lexer::AUTO_INCREMENT_SYMBOL:
 				return 'AUTOINCREMENT';
 			case WP_MySQL_Lexer::BINARY_SYMBOL:
@@ -4653,11 +4665,10 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Translate a MySQL string literal to SQLite.
 	 *
-	 * @param  WP_Parser_Node $node The "textStringLiteral" AST node.
-	 * @return string               The translated value.
+	 * @param  WP_MySQL_Token $token The string literal token.
+	 * @return string                The translated value.
 	 */
-	private function translate_string_literal( WP_Parser_Node $node ): string {
-		$token = $node->get_first_child_token();
+	private function translate_string_literal( WP_MySQL_Token $token ): string {
 		$value = $token->get_value();
 
 		/*
@@ -5148,31 +5159,28 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Translate MySQL REGEXP expression to SQLite.
 	 *
-	 * @param  WP_Parser_Node $node       The "predicateOperations" AST node.
+	 * @param  WP_Parser_Node $node       The "predicate" AST node.
+	 * @param  WP_Parser_Node $operations The "predicateOperations" AST node.
 	 * @return string                     The translated value.
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
-	private function translate_regexp_functions( WP_Parser_Node $node ): string {
-		$tokens    = $node->get_descendant_tokens();
+	private function translate_regexp_predicate( WP_Parser_Node $node, WP_Parser_Node $operations ): string {
+		$tokens    = $operations->get_descendant_tokens();
 		$is_binary = isset( $tokens[1] ) && WP_MySQL_Lexer::BINARY_SYMBOL === $tokens[1]->id;
+		$subject   = $this->translate( $node->get_first_child_node() );
+		$pattern   = $this->translate( $operations->get_first_child_node() );
+		$not       = null === $node->get_first_child_node( 'notRule' ) ? '' : 'NOT ';
 
 		/*
-		 * If the query says REGEXP BINARY, the comparison is byte-by-byte
-		 * and letter casing matters – lowercase and uppercase letters are
-		 * represented using different byte codes.
+		 * Call the REGEXP function directly, so that REGEXP BINARY can pass
+		 * a flag for byte-by-byte, case-sensitive matching.
 		 *
-		 * The REGEXP function can't be easily made to accept two
-		 * parameters, so we'll have to use a hack to get around this.
+		 * The parentheses keep the MySQL precedence. In SQLite, REGEXP binds
+		 * as loosely as "=", so "1 = 'a' REGEXP 'a'" would be "(1 = 'a') REGEXP 'a'".
 		 *
-		 * If the first character of the pattern is a null byte, we'll
-		 * remove it and make the comparison case-sensitive. This should
-		 * be reasonably safe since PHP does not allow null bytes in
-		 * regular expressions anyway.
+		 * PDO narrows integer UDF arguments to 32 bits, so pass the operands as text.
 		 */
-		if ( true === $is_binary ) {
-			return 'REGEXP CHAR(0) || ' . $this->translate( $node->get_first_child_node() );
-		}
-		return 'REGEXP ' . $this->translate( $node->get_first_child_node() );
+		return sprintf( '(%sREGEXP(CAST(%s AS TEXT), CAST(%s AS TEXT)%s))', $not, $pattern, $subject, $is_binary ? ', 1' : '' );
 	}
 
 	/**
@@ -5387,6 +5395,17 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 			case 'VERSION':
 				return $this->quote_sqlite_value( $this->get_mysql_server_version_string() );
+			case 'REGEXP_LIKE':
+			case 'REGEXP_SUBSTR':
+			case 'REGEXP_INSTR':
+			case 'REGEXP_REPLACE':
+				// PDO narrows integer UDF arguments to 32 bits, so pass the subject, the
+				// pattern, and REGEXP_REPLACE's replacement as text.
+				$text_args = min( count( $args ), 'REGEXP_REPLACE' === $name ? 3 : 2 );
+				for ( $i = 0; $i < $text_args; $i++ ) {
+					$args[ $i ] = sprintf( 'CAST(%s AS TEXT)', $args[ $i ] );
+				}
+				return sprintf( '%s(%s)', $name, implode( ', ', $args ) );
 			default:
 				return $this->translate_sequence( $node->get_children() );
 		}
@@ -5587,6 +5606,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		 *
 		 * Descend the AST until we reach a textStringLiteral. If at any level
 		 * we don't have a single child node, bail out; it's not a bare literal.
+		 * A national string, such as N'abc', is a single NCHAR_TEXT token.
 		 */
 		$current = $node;
 		while ( 'textStringLiteral' !== $current->rule_name ) {
@@ -5596,7 +5616,10 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 			$current = $children[0];
 		}
-		if ( 'textStringLiteral' === $current->rule_name ) {
+		if (
+			'textStringLiteral' === $current->rule_name
+			|| ( 1 === count( $current->get_children() ) && $current->has_child_token( WP_MySQL_Lexer::NCHAR_TEXT ) )
+		) {
 			$alias = $current->get_first_child_token()->get_value();
 
 			// When the literal value contains a NULL byte, MySQL truncates the
@@ -6121,7 +6144,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			throw $this->new_driver_exception(
 				sprintf(
 					"SQLSTATE[42S22]: Column not found: 1054 Unknown column '%s' in 'field list'",
-					$unknown_columns[0]
+					reset( $unknown_columns )
 				),
 				'42S22'
 			);
@@ -7436,7 +7459,11 @@ class WP_MySQL_On_SQLite extends PDO {
 					$ast            = $this->create_parser( 'SELECT ' . $column['COLUMN_DEFAULT'] )->parse();
 					$expr           = $ast->get_first_descendant_node( 'selectItem' )->get_first_child_node();
 					$default_clause = $this->translate( $expr );
-					$query         .= sprintf( ' DEFAULT (%s)', $default_clause );
+					if ( 'BLOB' === $type ) {
+						// STRICT tables reject a TEXT default in a BLOB column.
+						$default_clause = sprintf( 'CAST(%s AS BLOB)', $default_clause );
+					}
+					$query .= sprintf( ' DEFAULT (%s)', $default_clause );
 				} else {
 					$query .= ' DEFAULT ' . $this->format_sqlite_column_default( $column );
 				}
@@ -7478,7 +7505,7 @@ class WP_MySQL_On_SQLite extends PDO {
 						$sqlite_index_name      = $this->get_sqlite_index_name( $table_name, 'primary' );
 						$create_index_queries[] = sprintf(
 							'CREATE UNIQUE INDEX %s ON %s (%s)',
-							self::RESERVED_PREFIX . $sqlite_index_name,
+							$this->quote_sqlite_identifier( self::RESERVED_PREFIX . $sqlite_index_name ),
 							$this->quote_sqlite_identifier( $table_name ),
 							implode( ', ', $column_list )
 						);
@@ -7918,8 +7945,21 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	private function format_sqlite_column_default( array $column ): string {
 		if ( 'bit' === $column['DATA_TYPE'] ) {
-			// BIT defaults are stored as b'...' literals; reformat as an integer.
-			return (string) bindec( substr( $column['COLUMN_DEFAULT'], 2, -1 ) );
+			// BIT defaults are stored as b'...' literals of up to 64 bits.
+			$bits = substr( $column['COLUMN_DEFAULT'], 2, -1 );
+			if ( strlen( $bits ) > 64 ) {
+				throw WP_SQLite_Information_Schema_Exception::invalid_default_value( $column['COLUMN_NAME'] );
+			}
+
+			// Reformat as an integer. The "%u" format prints all 64 bits as unsigned.
+			// Requires 64-bit PHP. A 32-bit integer loses the bits shifted by 32.
+			return sprintf( '%u', bindec( substr( $bits, 0, -32 ) ) << 32 | bindec( substr( $bits, -32 ) ) );
+		}
+
+		// A BLOB column in a STRICT table only accepts a BLOB default.
+		$bytes = $this->get_binary_column_default_bytes( $column );
+		if ( null !== $bytes ) {
+			return sprintf( "x'%s'", bin2hex( $bytes ) );
 		}
 
 		return $this->quote_sqlite_value( $column['COLUMN_DEFAULT'] );
@@ -7937,7 +7977,36 @@ class WP_MySQL_On_SQLite extends PDO {
 			return $column['COLUMN_DEFAULT'];
 		}
 
+		// Like MySQL, keep the hex literal for bytes that aren't valid utf8mb3,
+		// i.e., UTF-8 with no characters above U+FFFF.
+		$bytes = $this->get_binary_column_default_bytes( $column );
+		if ( null !== $bytes ) {
+			return 1 === preg_match( '/\A[\x{0}-\x{FFFF}]*\z/u', $bytes )
+				? $this->quote_mysql_utf8_string_literal( $bytes )
+				: $column['COLUMN_DEFAULT'];
+		}
+
 		return $this->quote_mysql_utf8_string_literal( $column['COLUMN_DEFAULT'] );
+	}
+
+	/**
+	 * Get the bytes of a BINARY or VARBINARY column default.
+	 *
+	 * These defaults are stored as "0x..." hex literals, or as an empty string.
+	 * The forms that older driver versions stored are migrated to this format.
+	 *
+	 * @param  array       $column The information schema column data.
+	 * @return string|null         The default value bytes, or null when the column
+	 *                             is not binary or its default is not migrated.
+	 */
+	private function get_binary_column_default_bytes( array $column ): ?string {
+		if (
+			( 'binary' !== $column['DATA_TYPE'] && 'varbinary' !== $column['DATA_TYPE'] )
+			|| 1 !== preg_match( '/\A(?:0x((?:[0-9A-F]{2})+))?\z/', $column['COLUMN_DEFAULT'], $matches )
+		) {
+			return null;
+		}
+		return hex2bin( $matches[1] ?? '' );
 	}
 
 	/**
@@ -8324,6 +8393,26 @@ class WP_MySQL_On_SQLite extends PDO {
 					'42000',
 					null,
 					array( '42000', 1067, $driver_message )
+				);
+			case WP_SQLite_Information_Schema_Exception::TYPE_INVALID_COLUMN_SIZE:
+				$driver_message = sprintf( "Invalid size for column '%s'.", $e->get_data()['column_name'] );
+				return $this->new_driver_exception(
+					'SQLSTATE[HY000]: General error: 3013 ' . $driver_message,
+					'HY000',
+					null,
+					array( 'HY000', 3013, $driver_message )
+				);
+			case WP_SQLite_Information_Schema_Exception::TYPE_DISPLAY_WIDTH_OUT_OF_RANGE:
+				$driver_message = sprintf(
+					"Display width out of range for column '%s' (max = %d)",
+					$e->get_data()['column_name'],
+					$e->get_data()['max_width']
+				);
+				return $this->new_driver_exception(
+					'SQLSTATE[42000]: Syntax error or access violation: 1439 ' . $driver_message,
+					'42000',
+					null,
+					array( '42000', 1439, $driver_message )
 				);
 			case WP_SQLite_Information_Schema_Exception::TYPE_CONSTRAINT_DOES_NOT_EXIST:
 				$driver_message = sprintf( "Constraint '%s' does not exist.", $e->get_data()['name'] );

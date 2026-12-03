@@ -90,6 +90,11 @@ class WP_MySQL_Parser_Tests extends TestCase {
 		$statements = array(
 			'SELECT 1',
 			'SELECT * FROM t1 JOIN t2 ON t1.id = t2.id',
+			'SELECT t.1, t.1st, t.1e5 FROM t',
+			'SELECT d.1.2 FROM d.1',
+			'SELECT order.id, key.1, order.t.id FROM t AS `order`',
+			"SELECT t.x'41' FROM t",
+			'SELECT 1.FROM dual',
 			'SELECT COUNT(*), MAX(a) FROM t GROUP BY b HAVING COUNT(*) > 1 ORDER BY 1 LIMIT 10',
 			'SELECT a FROM t GROUP BY a WITH ROLLUP',
 			'WITH c AS (SELECT 1 AS x) SELECT x FROM c',
@@ -97,24 +102,75 @@ class WP_MySQL_Parser_Tests extends TestCase {
 			'UPDATE t SET a = a + 1 WHERE b IN (SELECT b FROM u)',
 			'DELETE FROM t WHERE a IS NOT NULL',
 			'CREATE TABLE t (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255))',
+			'CREATE TABLE 🐬 (🐬 INT, a🐬b INT)',
+			'SELECT 🐬.a🐬b FROM 🐬 AS 𩸽',
 			'ALTER TABLE t ADD COLUMN c JSON',
 			'DROP TABLE IF EXISTS t',
 			'SET @v = 1',
+			'SET @é = 1',
+			'SELECT @xé + 1 AS plus_one',
+			'SELECT @x🐬 + 1 AS plus_one, a FROM t',
+			'CREATE USER u@é',
 			'SET @@SESSION.sql_mode = \'\'',
+			'SELECT @@`version`',
 			'SHOW TABLES',
 			'EXPLAIN SELECT 1',
+			'SELECT 1 /*!99999 /* */ */',
+			'SELECT ?',
+			'SELECT ?, ? FROM t',
+			'SELECT ?+1',
+			'SELECT * FROM t WHERE?=1',
+			'SELECT ?`a`',
+			"SELECT ?'a'",
 		);
 		foreach ( $statements as $sql ) {
 			$this->assertNotNull( self::parse( $sql ), "Failed to parse: $sql" );
 		}
 	}
 
+	public function test_dollar_quoted_routine_body_is_a_routine_string(): void {
+		$statements = array(
+			'CREATE FUNCTION f() RETURNS INT LANGUAGE JAVASCRIPT AS $$ return 1; $$',
+			'CREATE PROCEDURE p() LANGUAGE JAVASCRIPT AS $tag$ return 1; $tag$',
+		);
+		foreach ( $statements as $sql ) {
+			$ast = self::parse( $sql );
+			$this->assertNotNull( $ast, "Failed to parse: $sql" );
+			$this->assertSame(
+				' return 1; ',
+				$ast->get_first_descendant_node( 'routine_string' )
+					->get_first_descendant_token( WP_MySQL_Lexer::DOLLAR_QUOTED_STRING_SYM )
+					->get_value()
+			);
+		}
+	}
+
 	public function test_rejects_statements_invalid_in_mysql_84(): void {
 		$statements = array(
+			'SELECT $$a$$',                        // Dollar quotes are only for routine bodies.
+			'SET @x = $$a$$',                      // Dollar quotes are only for routine bodies.
+			'SELECT $a$b',                         // Unterminated dollar-quoted text.
+			'CREATE FUNCTION f() RETURNS INT LANGUAGE JAVASCRIPT AS $$ a', // Unterminated.
+			'CREATE FUNCTION f() RETURNS INT LANGUAGE JAVASCRIPT AS $$$$', // Empty body.
 			'RESET MASTER',          // Removed in MySQL 8.4.
 			'SHOW SLAVE STATUS',     // Removed in MySQL 8.4.
 			'SELECT 1; SELECT 2',    // Multi-statement input.
 			'CREATE TABLE current_date (a INT)',   // Reserved word as a table name.
+			'SELECT `t`.1 FROM t',                 // A quoted name followed by ".1".
+			'SELECT.1',                            // "SELECT" before ".1" is a name.
+			'SELECT order.* FROM t AS `order`',    // A reserved word before ".*".
+			'SELECT 0.select',                     // "SELECT" after "0." is a keyword.
+			'SELECT @@ version',                   // An empty name after "@@".
+			"SELECT @@'version'",                  // A single-quoted name after "@@".
+			'SELECT \N',                           // "\N" was removed in MySQL 8.0.1.
+			'SELECT ?a',                           // A marker before an identifier byte.
+			'SELECT ?FROM t',                      // A marker before an identifier byte.
+			'UPDATE t SET a = a + ?WHERE 1',       // A marker before an identifier byte.
+			"SELECT ?\u{00E9}",                    // A marker before an identifier byte.
+			'SELECT 1 /* a',                       // An unterminated comment.
+			'SELECT 1 /*!80000 + 2',               // An unterminated version comment.
+			'SELECT 1 /*!99999 a',                 // An unterminated skipped comment.
+			"DELETE FROM t WHERE a = 7 OR 1=1/*' AND b = 'c'", // A comment hides the rest.
 		);
 		foreach ( $statements as $sql ) {
 			$this->assertNull( self::parse( $sql ), "Should not parse: $sql" );
