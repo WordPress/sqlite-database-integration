@@ -1218,11 +1218,12 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	/**
 	 * A helper to convert a binary string to the value of a BIT column.
 	 *
-	 * The value is the integer that the bytes represent in big-endian order.
-	 * Values that use the 64th bit are returned as unsigned decimal strings.
+	 * The value is the integer that the bytes represent in big-endian order,
+	 * as a decimal string. PDO SQLite in PHP < 8.4 truncates integers returned
+	 * from user-defined functions to 32 bits, and a string avoids that.
 	 *
 	 * @param string|null $value The binary string.
-	 * @return int|string|null   The BIT value.
+	 * @return string|null       The BIT value.
 	 * @throws Exception         When the value has more than 64 bits.
 	 */
 	public function _helper_binary_to_bit_value( $value ) {
@@ -1235,8 +1236,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			throw new Exception( 'Out of range value for a BIT column.' );
 		}
 
-		$bit_value = unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1];
-		return $bit_value < 0 ? sprintf( '%u', $bit_value ) : $bit_value;
+		return sprintf( '%u', unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1] );
 	}
 
 	/**
