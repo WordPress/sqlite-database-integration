@@ -7,7 +7,7 @@
  * subject also gets a case with a null match type, which runs without the argument.
  * MySQL is the judge: the script runs the checks of every case on the server, and it
  * stores the value that MySQL returns, or the code and message of the error that it
- * raises. See "tests/regexp/WP_MySQL_On_SQLite_Regexp_Test_Case.php" for the checks.
+ * raises. See "tests/regexp/WP_MySQL_On_SQLite_Regexp_Tests.php" for the checks.
  *
  * Sources:
  *   mysql-server-suite  Patterns of REGEXP, RLIKE, and REGEXP_*() in the MySQL server
@@ -28,11 +28,11 @@
  *   docker run -d --name mysql-regexp -e MYSQL_ROOT_PASSWORD=root -p 127.0.0.1:3306:3306 mysql:8.4
  *
  * The case IDs change when the cases change, so update the pinned failures of the
- * test classes in "tests/regexp" too.
+ * REGEXP tests in "tests/regexp" too.
  */
 
 require_once __DIR__ . '/../../vendor/autoload.php';
-require_once __DIR__ . '/../regexp/WP_MySQL_On_SQLite_Regexp_Test_Case.php';
+require_once __DIR__ . '/../regexp/WP_MySQL_On_SQLite_Regexp_Tests.php';
 
 // Varied subjects for the patterns of the MySQL server test suite.
 const VARIED_SUBJECTS = array(
@@ -56,7 +56,7 @@ const ICU_REGEXTST_SHA256 = 'e435b6a8601f016347770be8003280ac9d4ba182de48bd6f08a
 
 $sources = array_slice( $argv, 1 );
 if ( ! $sources ) {
-	$sources = WP_MySQL_On_SQLite_Regexp_Test_Case::SOURCES;
+	$sources = WP_MySQL_On_SQLite_Regexp_Tests::SOURCES;
 }
 
 $pdo = connect_to_mysql();
@@ -400,14 +400,14 @@ function judge_cases( PDO $pdo, array $cases ): array {
 		}
 		$case = array_merge( array( 'id' => count( $judged ) + 1 ), $case, array( 'groups' => $groups[ $pattern ] ) );
 
-		foreach ( array_keys( WP_MySQL_On_SQLite_Regexp_Test_Case::QUERIES ) as $check ) {
-			$sql = WP_MySQL_On_SQLite_Regexp_Test_Case::build_query( $check, '?', '?', '?', $case['match_type'] );
+		foreach ( array_keys( WP_MySQL_On_SQLite_Regexp_Tests::QUERIES ) as $check ) {
+			$sql = WP_MySQL_On_SQLite_Regexp_Tests::build_query( $check, '?', '?', '?', $case['match_type'] );
 			if ( ! isset( $statements[ $sql ] ) ) {
 				$statements[ $sql ] = $pdo->prepare( $sql );
 			}
 			$params = array( $case['subject'], $pattern );
 			if ( 'regexp_replace' === $check ) {
-				$params[] = WP_MySQL_On_SQLite_Regexp_Test_Case::get_template( $case['groups'] );
+				$params[] = WP_MySQL_On_SQLite_Regexp_Tests::get_template( $case['groups'] );
 			}
 			$result = run_statement( $statements[ $sql ], $params );
 			if ( 'regexp_replace' === $check && 3686 === ( $result['error'] ?? null ) ) {
@@ -490,7 +490,7 @@ function write_data( string $source, array $data ): void {
 	$json .= "\t\"mysql_version\": " . encode_json( $data['mysql_version'] ) . ",\n";
 	$json .= "\t\"cases\": [\n\t\t" . implode( ",\n\t\t", $cases ) . "\n\t]\n";
 	$json .= "}\n";
-	file_put_contents( WP_MySQL_On_SQLite_Regexp_Test_Case::DATA_DIR . "/$source.json", $json );
+	file_put_contents( WP_MySQL_On_SQLite_Regexp_Tests::DATA_DIR . "/$source.json", $json );
 }
 
 /**
