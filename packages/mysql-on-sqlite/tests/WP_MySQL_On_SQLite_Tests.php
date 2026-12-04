@@ -9227,8 +9227,8 @@ QUERY
 					"  `col_string_zero` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',",
 					"  `col_time_string_zero` time NOT NULL DEFAULT '00:00:00',",
 					"  `col_year_false` year NOT NULL DEFAULT '0000',",
-					"  `col_year_string_zero` year NOT NULL DEFAULT '0',",
-					"  `col_year_string_double_zero` year NOT NULL DEFAULT '00',",
+					"  `col_year_string_zero` year NOT NULL DEFAULT '2000',",
+					"  `col_year_string_double_zero` year NOT NULL DEFAULT '2000',",
 					'  `col_expression` datetime NOT NULL DEFAULT (0),',
 					"  `col_int` int NOT NULL DEFAULT '0',",
 					"  `col_varchar` varchar(10) NOT NULL DEFAULT '0',",
@@ -9298,6 +9298,294 @@ QUERY
 		);
 	}
 
+	/**
+	 * @dataProvider yearZeroValues
+	 */
+	public function testSavesYearZeroValues( string $value, string $expected_year ): void {
+		$this->assertQuery( 'CREATE TABLE _tmp_table (id INT NOT NULL, y YEAR, source VARCHAR(10))' );
+
+		// A number stored in the VARCHAR column becomes a string, so only strings are read from it.
+		$is_string = "'" === $value[0] || 0 === strpos( $value, 'CONCAT(' );
+
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET sql_mode = '$sql_mode'" );
+			$this->assertQuery( 'DELETE FROM _tmp_table' );
+
+			// INSERT and UPDATE with the value.
+			$this->assertQuery( "INSERT INTO _tmp_table (id, y) VALUES (1, $value)" );
+			$this->assertQuery( 'INSERT INTO _tmp_table (id, y) VALUES (2, 1999)' );
+			$this->assertQuery( "UPDATE _tmp_table SET y = $value WHERE id = 2" );
+
+			// INSERT ... SELECT and UPDATE with the value read from a column.
+			if ( $is_string ) {
+				$this->assertQuery( "INSERT INTO _tmp_table (id, y, source) VALUES (3, 1999, $value)" );
+				$this->assertQuery( 'UPDATE _tmp_table SET y = source WHERE id = 3' );
+				$this->assertQuery( 'INSERT INTO _tmp_table (id, y) SELECT 4, source FROM _tmp_table WHERE id = 3' );
+			}
+
+			$this->assertQuery( 'SELECT y FROM _tmp_table ORDER BY id' );
+			$this->assertSame(
+				array_fill( 0, $is_string ? 4 : 2, $expected_year ),
+				array_column( $this->last_result, 'y' ),
+				"SQL mode: '$sql_mode'"
+			);
+		}
+	}
+
+	public static function yearZeroValues(): array {
+		/*
+		 * MySQL stores a string whose number rounds to 0 as the year 2000, unless
+		 * the string is 4 bytes long. The number 0 is the year 0000.
+		 * The expected values are from MySQL 8.0.46.
+		 */
+		return array(
+			'number 0'        => array( '0', '0000' ),
+			'number 0.4'      => array( '0.4', '0000' ),
+			'number 0e0'      => array( '0e0', '0000' ),
+			'FALSE'           => array( 'FALSE', '0000' ),
+			"'0'"             => array( "'0'", '2000' ),
+			"'00'"            => array( "'00'", '2000' ),
+			"'000'"           => array( "'000'", '2000' ),
+			"'00000'"         => array( "'00000'", '2000' ),
+			"'0.0'"           => array( "'0.0'", '2000' ),
+			"'.0'"            => array( "'.0'", '2000' ),
+			"'0.4'"           => array( "'0.4'", '2000' ),
+			"'0e0'"           => array( "'0e0'", '2000' ),
+			"'-0'"            => array( "'-0'", '2000' ),
+			"'+0'"            => array( "'+0'", '2000' ),
+			"' 0'"            => array( "' 0'", '2000' ),
+			"'0 '"            => array( "'0 '", '2000' ),
+			'tab and 0'       => array( "CONCAT(CHAR(9), '0')", '2000' ),
+			"CONCAT('0', '')" => array( "CONCAT('0', '')", '2000' ),
+			"'0000'"          => array( "'0000'", '0000' ),
+			"'0.00'"          => array( "'0.00'", '0000' ),
+			"'5'"             => array( "'5'", '2005' ),
+			"'70'"            => array( "'70'", '1970' ),
+		);
+	}
+
+	public function testSavesYearStringsWithoutNumberAsZero(): void {
+		$this->assertQuery( 'CREATE TABLE _tmp_table (id INT NOT NULL, y YEAR)' );
+
+		// MySQL reads these as 0000 in non-strict mode, as no number starts the string.
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery(
+			"INSERT INTO _tmp_table (id, y) VALUES
+				(1, 'abc'),
+				(2, ''),
+				(3, '-'),
+				(4, CONCAT(CHAR(10), '0')),
+				(5, '0abc'),
+				(6, '00abc')"
+		);
+
+		$this->assertQuery( 'SELECT y FROM _tmp_table ORDER BY id' );
+		$this->assertSame(
+			array( '0000', '0000', '0000', '0000', '0000', '2000' ),
+			array_column( $this->last_result, 'y' )
+		);
+	}
+
+	public function testSavesYearZeroFromNonStringColumns(): void {
+		/*
+		 * JSON and temporal values are stored as text in SQLite, but MySQL reads
+		 * them as numbers, so their zeros are the year 0000. Only a string column,
+		 * or an expression such as CONCAT(), gives 2000. The expected values are
+		 * from MySQL 8.0.46.
+		 */
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery( 'CREATE TABLE _tmp_table (id INT PRIMARY KEY, y YEAR, j JSON, j_dec JSON, d DATE, dt DATETIME, t TIME, v VARCHAR(10), tx TEXT)' );
+		$this->assertQuery( 'CREATE TABLE _tmp_other (id INT PRIMARY KEY, y YEAR)' );
+		$this->assertQuery( "INSERT INTO _tmp_table VALUES (1, NULL, '0', '0.0', '0000-00-00', '0000-00-00 00:00:00', '00:00:00', '0', '0')" );
+
+		$statements = array(
+			'UPDATE'                          => array( '_tmp_table', 'UPDATE _tmp_table SET y = %s' ),
+			'UPDATE with qualified column'    => array( '_tmp_table', 'UPDATE _tmp_table SET y = (_tmp_table.%s)' ),
+			'UPDATE with table alias'         => array( '_tmp_table', 'UPDATE _tmp_table AS a SET a.y = a.%s' ),
+			'ON DUPLICATE KEY UPDATE'         => array( '_tmp_table', 'INSERT INTO _tmp_table (id) VALUES (1) ON DUPLICATE KEY UPDATE y = _tmp_table.%s' ),
+			'UPDATE with database name'       => array( '_tmp_table', 'UPDATE _tmp_table SET y = wp._tmp_table.%s' ),
+			'UPDATE with JOIN'                => array( '_tmp_other', 'UPDATE _tmp_other JOIN _tmp_table AS s ON s.id = _tmp_other.id SET _tmp_other.y = s.%s' ),
+			'UPDATE with other table column'  => array( '_tmp_other', 'UPDATE _tmp_other, _tmp_table SET _tmp_other.y = %s WHERE _tmp_table.id = _tmp_other.id' ),
+			'INSERT ... SELECT'               => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s FROM _tmp_table' ),
+			'INSERT ... SELECT with an alias' => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS y FROM _tmp_table' ),
+			'INSERT ... SELECT, quoted alias' => array( '_tmp_other', "INSERT INTO _tmp_other (id, y) SELECT 2, %s AS 'x' FROM _tmp_table" ),
+			'INSERT ... SELECT, subquery'     => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, q.x FROM (SELECT %s AS x FROM _tmp_table) q' ),
+			'INSERT ... SELECT, same alias'   => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS %s FROM _tmp_table' ),
+			'INSERT ... SELECT with EXISTS'   => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s FROM _tmp_table WHERE EXISTS (SELECT v AS j, j AS v FROM _tmp_table)' ),
+			'INSERT ... SELECT from a CTE'    => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) WITH c AS (SELECT %s AS x FROM _tmp_table) SELECT 2, x AS z FROM c' ),
+			'INSERT ... SELECT, (column)'     => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, (%s) FROM _tmp_table' ),
+			'Derived table, same alias'       => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, q.%s AS %s FROM (SELECT %s FROM _tmp_table) q' ),
+		);
+
+		// SQLite versions before 3.33.0 do not support UPDATE with FROM.
+		if ( version_compare( $this->engine->get_sqlite_version(), '3.33.0', '<' ) ) {
+			unset( $statements['UPDATE with JOIN'], $statements['UPDATE with other table column'] );
+		}
+
+		$expected_years = array(
+			'j'     => '0000',
+			'j_dec' => '0000',
+			'd'     => '0000',
+			'dt'    => '0000',
+			't'     => '0000',
+			'v'     => '2000',
+			'tx'    => '2000',
+		);
+
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET sql_mode = '$sql_mode'" );
+			foreach ( $expected_years as $column => $expected_year ) {
+				foreach ( $statements as $name => list( $table, $statement ) ) {
+					$this->assertQuery( 'UPDATE _tmp_table SET y = NULL' );
+					$this->assertQuery( 'DELETE FROM _tmp_other' );
+					$this->assertQuery( 'INSERT INTO _tmp_other (id, y) VALUES (1, NULL)' );
+
+					$this->assertQuery( str_replace( '%s', $column, $statement ) );
+					$this->assertQuery( "SELECT y FROM $table ORDER BY id DESC LIMIT 1" );
+					$this->assertSame( $expected_year, $this->last_result[0]->y, "$name, column $column, SQL mode: '$sql_mode'" );
+				}
+			}
+
+			// An expression is a string, even when it reads a JSON column.
+			// The aliases of the derived table lead to the VARCHAR column "v".
+			$this->assertQuery( 'DELETE FROM _tmp_other' );
+			$this->assertQuery( 'UPDATE _tmp_table SET y = CONCAT(j)' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, CONCAT(j) FROM _tmp_table' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 3, q.j FROM (SELECT v AS j, j AS v FROM _tmp_table) q' );
+
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 4, CONCAT(j) AS j FROM _tmp_table' );
+
+			// An alias in a subquery of the SELECT list doesn't change the derived table column.
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT (SELECT MAX(s.id) + 4 FROM (SELECT id, j AS x FROM _tmp_table) s), q.x FROM (SELECT v AS x FROM _tmp_table) q' );
+
+			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id IN (2, 3, 4, 5)' );
+			$this->assertSame( array( '2000', '2000', '2000', '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+
+			// Aliases that can't be followed to one data type are cast as on trunk.
+			$this->assertQuery( 'DELETE FROM _tmp_other' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, q.v FROM (SELECT r.v AS j, r.j AS v FROM (SELECT j, v FROM _tmp_table) r) q' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 3, b.x FROM (SELECT v AS x FROM _tmp_table) a JOIN (SELECT j AS x FROM _tmp_table) b ON 1 = 1' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 4, a.x FROM (SELECT j AS x FROM _tmp_table) a JOIN (SELECT v AS x FROM _tmp_table) b ON 1 = 1' );
+
+			// Each alias is followed one derived table at a time.
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 5, q.j FROM (SELECT r.v AS j FROM (SELECT j AS v FROM _tmp_table) r) q' );
+
+			$this->assertQuery( 'SELECT y FROM _tmp_other ORDER BY id' );
+			$this->assertSame( array( '0000', '0000', '0000', '0000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+
+			// A derived table column in a multi-table UPDATE has an unknown data type,
+			// so it is cast to an integer, as on trunk. MySQL also gives 0000 here.
+			if ( version_compare( $this->engine->get_sqlite_version(), '3.33.0', '>=' ) ) {
+				foreach ( array( 'j', 'j_dec', 'd', 'dt', 't' ) as $column ) {
+					$this->assertQuery( 'DELETE FROM _tmp_other' );
+					$this->assertQuery( 'INSERT INTO _tmp_other (id, y) VALUES (1, NULL)' );
+					$this->assertQuery( "UPDATE _tmp_other JOIN (SELECT $column FROM _tmp_table) q ON 1 = 1 SET _tmp_other.y = q.$column" );
+					$this->assertQuery( 'SELECT y FROM _tmp_other' );
+					$this->assertSame( '0000', $this->last_result[0]->y, "UPDATE with a derived table, column $column, SQL mode: '$sql_mode'" );
+				}
+			}
+		}
+	}
+
+	public function testYearStringZeroDefaults(): void {
+		$this->assertQuery(
+			"CREATE TABLE _tmp_table (
+				id INT NOT NULL,
+				year_zero YEAR NOT NULL DEFAULT '0',
+				year_double_zero YEAR NOT NULL DEFAULT '00',
+				year_decimal_zero YEAR NOT NULL DEFAULT '0.0',
+				year_padded_zero YEAR NOT NULL DEFAULT ' 0',
+				year_four_zeros YEAR NOT NULL DEFAULT '0000',
+				year_four_char_zero YEAR NOT NULL DEFAULT '0.00',
+				year_number_zero YEAR NOT NULL DEFAULT 0,
+				year_altered YEAR NOT NULL DEFAULT '1999'
+			)"
+		);
+		$this->assertQuery( "ALTER TABLE _tmp_table ALTER COLUMN year_altered SET DEFAULT '0'" );
+
+		$this->assertQuery( 'SHOW CREATE TABLE _tmp_table' );
+		$this->assertSame(
+			implode(
+				"\n",
+				array(
+					'CREATE TABLE `_tmp_table` (',
+					'  `id` int NOT NULL,',
+					"  `year_zero` year NOT NULL DEFAULT '2000',",
+					"  `year_double_zero` year NOT NULL DEFAULT '2000',",
+					"  `year_decimal_zero` year NOT NULL DEFAULT '2000',",
+					"  `year_padded_zero` year NOT NULL DEFAULT '2000',",
+					"  `year_four_zeros` year NOT NULL DEFAULT '0000',",
+					"  `year_four_char_zero` year NOT NULL DEFAULT '0000',",
+					"  `year_number_zero` year NOT NULL DEFAULT '0000',",
+					"  `year_altered` year NOT NULL DEFAULT '2000'",
+					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
+				)
+			),
+			$this->last_result[0]->{'Create Table'}
+		);
+
+		$this->assertQuery(
+			"SELECT column_name, column_default FROM information_schema.columns
+			WHERE table_name = '_tmp_table' AND column_name IN ('year_zero', 'year_four_zeros')
+			ORDER BY ordinal_position"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'COLUMN_NAME'    => 'year_zero',
+					'COLUMN_DEFAULT' => '2000',
+				),
+				(object) array(
+					'COLUMN_NAME'    => 'year_four_zeros',
+					'COLUMN_DEFAULT' => '0000',
+				),
+			),
+			$this->last_result
+		);
+
+		// New rows get the defaults, and so does "column = DEFAULT".
+		$this->assertQuery( 'INSERT INTO _tmp_table (id) VALUES (1)' );
+		$this->assertQuery( "INSERT INTO _tmp_table (id, year_zero) VALUES (2, '1999')" );
+		$this->assertQuery( 'UPDATE _tmp_table SET year_zero = DEFAULT WHERE id = 2' );
+		$this->assertQuery( 'SELECT * FROM _tmp_table ORDER BY id' );
+		$expected_row = array(
+			'year_zero'           => '2000',
+			'year_double_zero'    => '2000',
+			'year_decimal_zero'   => '2000',
+			'year_padded_zero'    => '2000',
+			'year_four_zeros'     => '0000',
+			'year_four_char_zero' => '0000',
+			'year_number_zero'    => '0000',
+			'year_altered'        => '2000',
+		);
+		$this->assertEquals(
+			array(
+				(object) array_merge( array( 'id' => '1' ), $expected_row ),
+				(object) array_merge( array( 'id' => '2' ), $expected_row ),
+			),
+			$this->last_result
+		);
+	}
+
+	public function testUpdateToStoredYearZeroDefault(): void {
+		// Driver 3.1.x and older stored both DEFAULT 0 and DEFAULT '0' of a YEAR column as '0'.
+		$this->assertQuery( 'CREATE TABLE _tmp_table (id INT PRIMARY KEY, y YEAR NOT NULL DEFAULT 0)' );
+		$this->sqlite->exec(
+			"UPDATE _wp_sqlite_mysql_information_schema_columns
+			SET column_default = '0'
+			WHERE table_name = '_tmp_table' AND column_name = 'y'"
+		);
+		$this->assertQuery( 'OPTIMIZE TABLE _tmp_table' );
+
+		// Setting the column to its default still stores 0000, not 2000.
+		$this->assertQuery( 'INSERT INTO _tmp_table (id, y) VALUES (1, 1999), (2, 1999)' );
+		$this->assertQuery( 'UPDATE _tmp_table SET y = DEFAULT WHERE id = 1' );
+		$this->assertQuery( 'INSERT INTO _tmp_table (id, y) VALUES (2, 1999) ON DUPLICATE KEY UPDATE y = DEFAULT' );
+
+		$this->assertQuery( 'SELECT y FROM _tmp_table ORDER BY id' );
+		$this->assertSame( array( '0000', '0000' ), array_column( $this->last_result, 'y' ) );
+	}
+
 	public function testAlterTableWithTemporalZeroDefaults(): void {
 		$this->assertQuery(
 			'CREATE TABLE _tmp_table (
@@ -9339,7 +9627,7 @@ QUERY
 					"  `updated_on` date NOT NULL DEFAULT '0000-00-00',",
 					"  `duration` time(2) NOT NULL DEFAULT '00:00:00.00',",
 					"  `year_number` year NOT NULL DEFAULT '0000',",
-					"  `year_string` year NOT NULL DEFAULT '0',",
+					"  `year_string` year NOT NULL DEFAULT '2000',",
 					"  `parenthesized_zero` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',",
 					"  `false_value` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',",
 					"  `string_zero` time NOT NULL DEFAULT '00:00:00',",
