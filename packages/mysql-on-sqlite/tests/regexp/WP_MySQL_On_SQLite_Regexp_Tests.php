@@ -125,106 +125,194 @@ class WP_MySQL_On_SQLite_Regexp_Tests extends TestCase {
 		$uses_end   = in_array( $check, array( 'regexp_instr_end', 'regexp_substr', 'regexp_replace' ), true );
 
 		// Case IDs that fail for every check on every version of PCRE.
-		$mysql = array_merge(
-			// Hyphens next to POSIX classes.
+		$mysql_ranges = array(
+
+			// ICU allows a hyphen next to a POSIX class, including subtraction in [[:digit:]-[:alpha:]].
 			range( 9591, 9616 ),
 			range( 9649, 9662 ),
 			range( 9665, 9668 ),
-			// Named characters and long Unicode property names.
+
+			// PCRE rejects named characters such as \N{latin small letter a}.
 			range( 12325, 12376 ),
+
+			// PCRE rejects ICU's long property names Lowercase_letter and Uppercase_letter.
 			range( 12455, 12510 ),
-			// Empty patterns raise a different error number.
-			range( 12589, 12612 )
+
+			// The driver reports 1105 for an empty pattern. MySQL reports 3685.
+			range( 12589, 12612 ),
 		);
-		$icu = array_merge(
+
+		$icu_ranges = array(
+
+			// PCRE rejects ICU's inline d, w and u flags.
 			range( 133, 136 ),
 			range( 146, 149 ),
-			array( 165, 166 ),
-			array( 209, 210 ),
 			range( 219, 224 ),
 			range( 227, 234 ),
-			array( 329, 330 ),
-			range( 365, 368 ),
-			range( 373, 378 ),
-			range( 383, 400 ),
-			range( 520, 525 ),
-			range( 538, 547 ),
 			range( 564, 567 ),
-			range( 580, 585 ),
+			array( 1506, 1507 ),
+
+			// With the x flag, ICU ignores spaces inside [x y z]. PCRE includes them in the set.
 			array( 590, 591 ),
-			range( 626, 633 ),
-			array( 705, 706 ),
-			range( 709, 720 ),
-			range( 725, 728 ),
-			array( 843, 844 ),
-			range( 931, 936 ),
-			array( 941, 942 ),
-			range( 949, 952 ),
-			range( 963, 970 ),
-			range( 975, 982 ),
-			array( 985, 986 ),
-			range( 993, 998 ),
-			range( 1001, 1012 ),
-			range( 1015, 1024 ),
-			array( 1027, 1028 ),
-			array( 1031, 1032 ),
-			array( 1035, 1036 ),
-			array( 1039, 1040 ),
-			array( 1043, 1044 ),
-			range( 1047, 1052 ),
-			range( 1055, 1058 ),
-			array( 1065, 1066 ),
-			range( 1081, 1142 ),
-			range( 1179, 1182 ),
-			array( 1185, 1186 ),
-			array( 1199, 1200 ),
-			array( 1221, 1222 ),
-			range( 1225, 1228 ),
-			array( 1231, 1232 ),
-			range( 1239, 1242 ),
-			range( 1247, 1256 ),
-			array( 1259, 1260 ),
-			array( 1263, 1264 ),
-			array( 1301, 1302 ),
-			array( 1318, 1319 ),
-			range( 1330, 1339 ),
+
+			// PCRE rejects ICU's \u and \U code point escapes, including UTF-16 surrogate pairs.
+			array( 329, 330, 935, 936, 1247, 1248, 1318, 1319, 1490, 1491 ),
+			range( 373, 378 ),
+			range( 580, 583 ),
+			range( 715, 720 ),
 			range( 1364, 1367 ),
-			range( 1370, 1451 ),
-			range( 1454, 1459 ),
 			range( 1466, 1485 ),
-			array( 1490, 1491 ),
-			array( 1494, 1495 ),
-			range( 1506, 1509 ),
 			range( 2768, 2779 ),
 			range( 3338, 3345 ),
 			range( 3396, 3403 ),
 			range( 3518, 3525 ),
 			range( 3538, 3545 ),
 			range( 3606, 3611 ),
-			range( 3836, 3839 )
+			range( 3836, 3839 ),
+
+			// PCRE rejects this combination of ICU code point escapes, nested sets and the inline d flag.
+			array( 843, 844 ),
+
+			// ICU resolves Unicode character names in \N{...}.
+			range( 383, 386 ),
+			range( 626, 633 ),
+			array( 1057, 1058, 1065, 1066 ),
+
+			// ICU reads up to three octal digits after \0. PCRE counts the leading zero.
+			array( 705, 706, 709, 710 ),
+
+			// ICU requires an octal digit after \0. PCRE accepts a bare \0 as NUL.
+			range( 711, 714 ),
+
+			// ICU reads \z inside a set and the unrecognized escapes \j and \Y as literal letters.
+			range( 365, 368 ),
+			range( 725, 728 ),
+			range( 1137, 1140 ),
+
+			// Inside a set, ICU reads \b as the letter b. PCRE reads it as backspace.
+			array( 209, 210 ),
+
+			// ICU accepts standalone [:name:] classes such as [:digit:] and [:Lu:].
+			array( 165, 166, 941, 942, 1133, 1134 ),
+			range( 931, 934 ),
+
+			// ICU supports nested sets, intersection and subtraction, as in [a-z&&[cde]].
+			range( 387, 400 ),
+			array( 584, 585, 965, 966, 981, 982, 985, 986, 997, 998, 1199, 1200 ),
+			range( 975, 978 ),
+			range( 1001, 1012 ),
+			range( 1015, 1024 ),
+			array( 1027, 1028, 1031, 1032, 1035, 1036, 1039, 1040, 1043, 1044 ),
+			range( 1047, 1052 ),
+
+			// PCRE accepts malformed ICU sets, including [--] and an intersection with no right operand.
+			array( 951, 952, 967, 968, 979, 980, 995, 996 ),
+
+			// Both reject these invalid sets and ranges. The driver reports 1105 instead of 3688 or 3696.
+			array( 963, 964, 969, 970, 993, 994, 1055, 1056, 1141, 1142 ),
+
+			// PCRE rejects these ICU property names, including InBasicLatin, javaDigit, IsLetter and all.
+			range( 1081, 1132 ),
+			array( 1135, 1136 ),
+			range( 1370, 1435 ),
+			range( 1438, 1441 ),
+			range( 1454, 1459 ),
+
+			// For invalid class and property names, MySQL reports 3685 and the driver reports 1105.
+			array( 949, 950, 1436, 1437 ),
+			range( 1442, 1451 ),
+
+			// ICU can match one character against several when ignoring case, as in ß and ss.
+			range( 538, 547 ),
+			array( 1221, 1222, 1231, 1232, 1259, 1260, 1263, 1264 ),
+			range( 1225, 1228 ),
+			range( 1239, 1242 ),
+			range( 1249, 1256 ),
+
+			// PCRE accepts an underscore in a capture name. MySQL reports 3887.
+			array( 520, 521 ),
+
+			// A capture name starting with a digit raises 1105 instead of 3688.
+			array( 522, 523 ),
+
+			// Duplicate capture names raise 1105 instead of 3887.
+			array( 524, 525 ),
+
+			// Empty patterns raise 1105 instead of 3685.
+			range( 1179, 1182 ),
+
+			// ICU accepts the quantified end anchor $*. PCRE rejects it.
+			array( 1185, 1186 ),
+
+			// Lookbehinds with unbounded or excessive lengths raise 1105 instead of 3695.
+			array( 1301, 1302, 1330, 1331, 1332, 1333, 1338, 1339 ),
+
+			// Repeat counts above the ICU limit raise 1105 instead of 4007.
+			range( 1334, 1337 ),
+
+			// Unbalanced parentheses raise 1105 instead of 3691.
+			array( 1494, 1495, 1508, 1509 ),
 		);
 
-		// A pattern can match in both engines but produce a different match or position.
+		$mysql = array_merge( ...$mysql_ranges );
+		$icu   = array_merge( ...$icu_ranges );
+
 		if ( 'regexp_like' !== $check ) {
+
+			// Nested sets and set operations match in both engines, but select different text.
 			array_push( $icu, 953, 954, 999, 1000, 1013, 1014, 1025, 1026, 1041, 1042 );
 		}
+
 		if ( $uses_start ) {
+
+			// ICU's caseless backreference can match ß against ss, so the match starts earlier.
 			array_push( $icu, 1261, 1262 );
 		}
+
 		if ( $uses_end ) {
-			array_push( $icu, 1243, 1244, 1267, 1268, 1269, 1270, 1271, 1272, 3508, 3509 );
+
+			// ICU matches ß against ss in a(ß?)+, extending the match.
+			array_push( $icu, 1243, 1244 );
+
+			// ICU's \w includes the zero-width joiner and non-joiner inside the word.
+			array_push( $icu, ...range( 1267, 1272 ) );
+
+			// The driver expands the subject 2002-4-30 to 2002-04-30 before matching.
+			array_push( $icu, 3508, 3509 );
 		}
+
 		if ( 'regexp_replace' === $check ) {
-			array_push( $mysql, 1529, 1530, 1697, 1698, 8349, 8350, 12579, 12580 );
-			array_push( $icu, 217, 218, 879, 880, 881, 882, 895, 896, 919, 1170, 1171, 1872, 1873 );
+
+			// ICU's \w includes vowel signs that PCRE excludes.
+			array_push( $mysql, 1529, 1530, 1697, 1698 );
+
+			// PCRE also replaces an end anchor between CR and LF.
+			array_push( $mysql, 8349, 8350 );
+			array_push( $icu, 879, 880, 881, 882, 895, 896 );
+
+			// In dotall mode, ICU replaces CRLF as one match and PCRE replaces each character.
+			$icu[] = 919;
+
+			// ICU's \X keeps the Devanagari cluster स्ते together.
+			array_push( $mysql, 12579, 12580 );
+
+			// Combining marks and a zero-width joiner change where \b finds word boundaries.
+			array_push( $icu, 217, 218, 1170, 1171 );
+
+			// The driver converts an invalid datetime subject to 0000-00-00 00:00:00.
+			array_push( $icu, 1872, 1873 );
 		}
 
 		if ( version_compare( $pcre_version, '10', '>=' ) ) {
-			// PCRE2 rejects a hyphen after a POSIX class and a set difference after a class.
+
+			// PCRE2 rejects the hyphen after a POSIX class in [[:digit:]-z] and [[:digit:]-[:alpha:]].
 			array_push( $mysql, ...range( 9617, 9648 ) );
 			array_push( $mysql, 9663, 9664 );
+
+			// PCRE2 also rejects ICU's set subtraction in [\w--b-c].
 			array_push( $icu, 1033, 1034 );
 		} else {
+
 			// PCRE 8 treats these hyphens literally. Only some checks differ from MySQL.
 			if ( $uses_end ) {
 				array_push( $mysql, 9643, 9644 );
@@ -251,13 +339,17 @@ class WP_MySQL_On_SQLite_Regexp_Tests extends TestCase {
 			array_push( $mysql, 6471, 6472 );
 		}
 
-		// Binary Unicode properties such as \p{Alphabetic} arrived in PCRE2 10.40.
 		if ( version_compare( $pcre_version, '10.40', '<' ) ) {
+
+			// Earlier versions reject these binary Unicode properties, including Alphabetic.
 			array_push( $mysql, ...range( 12377, 12454 ) );
+
+			// Earlier versions reject the Javanese script alias in \p{java}.
 			array_push( $icu, 1452, 1453 );
 		}
 
 		if ( version_compare( $pcre_version, '10.43', '<' ) ) {
+
 			// Variable-length lookbehind arrived in PCRE2 10.43.
 			array_push( $icu, ...range( 612, 625 ) );
 			array_push( $icu, ...range( 1289, 1296 ) );
@@ -275,6 +367,8 @@ class WP_MySQL_On_SQLite_Regexp_Tests extends TestCase {
 				array_push( $mysql, 1525, 1526, 1561, 1562, 1693, 1694, 1729, 1730 );
 			}
 		} else {
+
+			// PCRE2 now includes nonspacing marks in \w, but still excludes Tamil spacing vowel signs.
 			if ( $uses_start ) {
 				array_push( $mysql, 7923, 7924 );
 			}
