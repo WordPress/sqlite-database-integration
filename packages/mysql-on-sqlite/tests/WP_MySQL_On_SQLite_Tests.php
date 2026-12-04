@@ -9170,6 +9170,11 @@ QUERY
 			'INSERT ... SELECT with an alias' => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS y FROM _tmp_table' ),
 			'INSERT ... SELECT, quoted alias' => array( '_tmp_other', "INSERT INTO _tmp_other (id, y) SELECT 2, %s AS 'x' FROM _tmp_table" ),
 			'INSERT ... SELECT, subquery'     => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, q.x FROM (SELECT %s AS x FROM _tmp_table) q' ),
+			'INSERT ... SELECT, same alias'   => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS %s FROM _tmp_table' ),
+			'INSERT ... SELECT with EXISTS'   => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s FROM _tmp_table WHERE EXISTS (SELECT v AS j, j AS v FROM _tmp_table)' ),
+			'INSERT ... SELECT from a CTE'    => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) WITH c AS (SELECT %s AS x FROM _tmp_table) SELECT 2, x AS z FROM c' ),
+			'INSERT ... SELECT, (column)'     => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, (%s) FROM _tmp_table' ),
+			'Derived table, same alias'       => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, q.%s AS %s FROM (SELECT %s FROM _tmp_table) q' ),
 		);
 
 		// SQLite versions before 3.33.0 do not support UPDATE with FROM.
@@ -9195,7 +9200,7 @@ QUERY
 					$this->assertQuery( 'DELETE FROM _tmp_other' );
 					$this->assertQuery( 'INSERT INTO _tmp_other (id, y) VALUES (1, NULL)' );
 
-					$this->assertQuery( sprintf( $statement, $column ) );
+					$this->assertQuery( str_replace( '%s', $column, $statement ) );
 					$this->assertQuery( "SELECT y FROM $table ORDER BY id DESC LIMIT 1" );
 					$this->assertSame( $expected_year, $this->last_result[0]->y, "$name, column $column, SQL mode: '$sql_mode'" );
 				}
@@ -9208,11 +9213,37 @@ QUERY
 			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, CONCAT(j) FROM _tmp_table' );
 			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 3, q.j FROM (SELECT v AS j, j AS v FROM _tmp_table) q' );
 
-			// The alias "x" is used for both "j" and "v", so it isn't read as JSON.
-			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT (SELECT MAX(s.id) + 3 FROM (SELECT id, j AS x FROM _tmp_table) s), q.x FROM (SELECT v AS x FROM _tmp_table) q' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 4, CONCAT(j) AS j FROM _tmp_table' );
 
-			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id IN (2, 3, 4)' );
-			$this->assertSame( array( '2000', '2000', '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+			// An alias in a subquery of the SELECT list doesn't change the derived table column.
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT (SELECT MAX(s.id) + 4 FROM (SELECT id, j AS x FROM _tmp_table) s), q.x FROM (SELECT v AS x FROM _tmp_table) q' );
+
+			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id IN (2, 3, 4, 5)' );
+			$this->assertSame( array( '2000', '2000', '2000', '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+
+			// Aliases that can't be followed to one data type are cast as on trunk.
+			$this->assertQuery( 'DELETE FROM _tmp_other' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, q.v FROM (SELECT r.v AS j, r.j AS v FROM (SELECT j, v FROM _tmp_table) r) q' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 3, b.x FROM (SELECT v AS x FROM _tmp_table) a JOIN (SELECT j AS x FROM _tmp_table) b ON 1 = 1' );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 4, a.x FROM (SELECT j AS x FROM _tmp_table) a JOIN (SELECT v AS x FROM _tmp_table) b ON 1 = 1' );
+
+			// Each alias is followed one derived table at a time.
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 5, q.j FROM (SELECT r.v AS j FROM (SELECT j AS v FROM _tmp_table) r) q' );
+
+			$this->assertQuery( 'SELECT y FROM _tmp_other ORDER BY id' );
+			$this->assertSame( array( '0000', '0000', '0000', '0000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+
+			// A derived table column in a multi-table UPDATE has an unknown data type,
+			// so it is cast to an integer, as on trunk. MySQL also gives 0000 here.
+			if ( version_compare( $this->engine->get_sqlite_version(), '3.33.0', '>=' ) ) {
+				foreach ( array( 'j', 'j_dec', 'd', 'dt', 't' ) as $column ) {
+					$this->assertQuery( 'DELETE FROM _tmp_other' );
+					$this->assertQuery( 'INSERT INTO _tmp_other (id, y) VALUES (1, NULL)' );
+					$this->assertQuery( "UPDATE _tmp_other JOIN (SELECT $column FROM _tmp_table) q ON 1 = 1 SET _tmp_other.y = q.$column" );
+					$this->assertQuery( 'SELECT y FROM _tmp_other' );
+					$this->assertSame( '0000', $this->last_result[0]->y, "UPDATE with a derived table, column $column, SQL mode: '$sql_mode'" );
+				}
+			}
 		}
 	}
 
