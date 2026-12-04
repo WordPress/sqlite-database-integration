@@ -7073,31 +7073,16 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Create a map of SELECT item aliases to column names for plain column references.
 	 *
-	 * For example, "SELECT t.a AS x, (b) AS y" gives array( 'x' => 'a', 'y' => 'b' ).
-	 * Only a single SELECT is considered. For other queries, such as UNIONs,
-	 * the map is empty.
+	 * All SELECT items of the query are included, also those of derived tables.
+	 * For example, "SELECT q.x AS z FROM (SELECT t.a AS x FROM t) q" gives
+	 * array( 'z' => array( 'x' ), 'x' => array( 'a' ) ).
 	 *
 	 * @param  WP_Parser_Node $node The "queryExpressionOrParens" AST node.
-	 * @return array                The map of SELECT item aliases to column names.
+	 * @return array                The map of SELECT item aliases to lists of column names.
 	 */
 	private function create_select_alias_column_map( WP_Parser_Node $node ): array {
-		$body = $node->get_first_descendant_node( 'queryExpressionBody' );
-		if ( null === $body || 1 !== count( $body->get_children() ) ) {
-			return array();
-		}
-		$term = $body->get_first_child_node( 'queryTerm' );
-		if ( null === $term || 1 !== count( $term->get_children() ) ) {
-			return array();
-		}
-		$select_item_list = $term->get_first_child_node( 'queryPrimary' );
-		$select_item_list = $select_item_list ? $select_item_list->get_first_child_node( 'querySpecification' ) : null;
-		$select_item_list = $select_item_list ? $select_item_list->get_first_child_node( 'selectItemList' ) : null;
-		if ( null === $select_item_list ) {
-			return array();
-		}
-
 		$map = array();
-		foreach ( $select_item_list->get_child_nodes( 'selectItem' ) as $select_item ) {
+		foreach ( $node->get_descendant_nodes( 'selectItem' ) as $select_item ) {
 			$expr  = $select_item->get_first_child_node( 'expr' );
 			$alias = $select_item->get_first_child_node( 'selectAlias' );
 			if ( null === $expr || null === $alias ) {
@@ -7113,11 +7098,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				continue;
 			}
 
+			// The alias is an identifier or a string literal, such as 'x'.
 			$parts       = $column_ref->get_descendant_nodes( 'identifier' );
-			$alias_name  = $this->unquote_sqlite_identifier( $this->translate( $alias->get_first_child_node() ) );
+			$alias_name  = $alias->get_first_child_node()->get_first_descendant_token()->get_value();
 			$column_name = $this->unquote_sqlite_identifier( $this->translate( end( $parts ) ) );
 
-			$map[ $alias_name ] = $column_name;
+			$map[ $alias_name ]   = $map[ $alias_name ] ?? array();
+			$map[ $alias_name ][] = $column_name;
 		}
 		return $map;
 	}
@@ -7126,11 +7113,13 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Get the MySQL data type of a result column that comes from a table column.
 	 *
 	 * SQLite reports the source table of a result column that is a plain column
-	 * reference. For other result columns, such as expressions, the data type is
-	 * unknown.
+	 * reference, also through derived tables. The result column name can be an
+	 * alias, so the aliases are followed to the column names. When they lead to
+	 * columns of different data types, or to no column, the data type is unknown.
+	 * For other result columns, such as expressions, the data type is unknown.
 	 *
 	 * @param  array $column_meta      The result column metadata from PDOStatement::getColumnMeta().
-	 * @param  array $select_alias_map The map of SELECT item aliases to column names.
+	 * @param  array $select_alias_map The map of SELECT item aliases to lists of column names.
 	 * @return string|null             The MySQL data type, or null when it is unknown.
 	 */
 	private function get_result_column_data_type( array $column_meta, array $select_alias_map ): ?string {
@@ -7138,8 +7127,33 @@ class WP_MySQL_On_SQLite extends PDO {
 		if ( null === $table || '' === $table ) {
 			return null;
 		}
-		$column_name = $select_alias_map[ $column_meta['name'] ] ?? $column_meta['name'];
-		return $this->get_table_column_data_type( $table, $column_name );
+
+		// Follow the aliases from the result column name to the column names.
+		$names   = array( $column_meta['name'] );
+		$columns = array();
+		$i       = 0;
+		while ( $i < count( $names ) ) {
+			$name = $names[ $i ];
+			++$i;
+			if ( ! isset( $select_alias_map[ $name ] ) ) {
+				$columns[] = $name;
+				continue;
+			}
+			foreach ( $select_alias_map[ $name ] as $alias_target ) {
+				if ( ! in_array( $alias_target, $names, true ) ) {
+					$names[] = $alias_target;
+				}
+			}
+		}
+
+		$data_types = array();
+		foreach ( $columns as $column ) {
+			$data_type = $this->get_table_column_data_type( $table, $column );
+			if ( null !== $data_type ) {
+				$data_types[ $data_type ] = true;
+			}
+		}
+		return 1 === count( $data_types ) ? key( $data_types ) : null;
 	}
 
 	/**
@@ -7188,7 +7202,15 @@ class WP_MySQL_On_SQLite extends PDO {
 			return null;
 		}
 
+		// Skip the database name of a "db.table.column" reference to the main database.
 		$parts = $column_ref->get_descendant_nodes( 'identifier' );
+		if ( 3 === count( $parts ) ) {
+			$database = $this->unquote_sqlite_identifier( $this->translate( $parts[0] ) );
+			if ( 0 !== strcasecmp( $database, $this->main_db_name ) ) {
+				return null;
+			}
+			array_shift( $parts );
+		}
 		if ( count( $parts ) > 2 ) {
 			return null;
 		}

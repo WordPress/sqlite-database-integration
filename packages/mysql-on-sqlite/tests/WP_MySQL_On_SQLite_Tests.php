@@ -9163,10 +9163,13 @@ QUERY
 			'UPDATE with qualified column'    => array( '_tmp_table', 'UPDATE _tmp_table SET y = (_tmp_table.%s)' ),
 			'UPDATE with table alias'         => array( '_tmp_table', 'UPDATE _tmp_table AS a SET a.y = a.%s' ),
 			'ON DUPLICATE KEY UPDATE'         => array( '_tmp_table', 'INSERT INTO _tmp_table (id) VALUES (1) ON DUPLICATE KEY UPDATE y = _tmp_table.%s' ),
+			'UPDATE with database name'       => array( '_tmp_table', 'UPDATE _tmp_table SET y = wp._tmp_table.%s' ),
 			'UPDATE with JOIN'                => array( '_tmp_other', 'UPDATE _tmp_other JOIN _tmp_table AS s ON s.id = _tmp_other.id SET _tmp_other.y = s.%s' ),
 			'UPDATE with other table column'  => array( '_tmp_other', 'UPDATE _tmp_other, _tmp_table SET _tmp_other.y = %s WHERE _tmp_table.id = _tmp_other.id' ),
 			'INSERT ... SELECT'               => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s FROM _tmp_table' ),
 			'INSERT ... SELECT with an alias' => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, %s AS y FROM _tmp_table' ),
+			'INSERT ... SELECT, quoted alias' => array( '_tmp_other', "INSERT INTO _tmp_other (id, y) SELECT 2, %s AS 'x' FROM _tmp_table" ),
+			'INSERT ... SELECT, subquery'     => array( '_tmp_other', 'INSERT INTO _tmp_other (id, y) SELECT 2, q.x FROM (SELECT %s AS x FROM _tmp_table) q' ),
 		);
 
 		// SQLite versions before 3.33.0 do not support UPDATE with FROM.
@@ -9199,11 +9202,17 @@ QUERY
 			}
 
 			// An expression is a string, even when it reads a JSON column.
+			// The aliases of the derived table lead to the VARCHAR column "v".
 			$this->assertQuery( 'DELETE FROM _tmp_other' );
 			$this->assertQuery( 'UPDATE _tmp_table SET y = CONCAT(j)' );
 			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 2, CONCAT(j) FROM _tmp_table' );
-			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id = 2' );
-			$this->assertSame( array( '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT 3, q.j FROM (SELECT v AS j, j AS v FROM _tmp_table) q' );
+
+			// The alias "x" is used for both "j" and "v", so it isn't read as JSON.
+			$this->assertQuery( 'INSERT INTO _tmp_other (id, y) SELECT (SELECT MAX(s.id) + 3 FROM (SELECT id, j AS x FROM _tmp_table) s), q.x FROM (SELECT v AS x FROM _tmp_table) q' );
+
+			$this->assertQuery( 'SELECT y FROM _tmp_table UNION ALL SELECT y FROM _tmp_other WHERE id IN (2, 3, 4)' );
+			$this->assertSame( array( '2000', '2000', '2000', '2000' ), array_column( $this->last_result, 'y' ), "SQL mode: '$sql_mode'" );
 		}
 	}
 
