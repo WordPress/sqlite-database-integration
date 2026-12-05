@@ -2923,6 +2923,45 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	public function testRejectBitValuesThatUseThe64thBit(): void {
+		$this->assertQuery( 'CREATE TABLE t (b BIT(64))' );
+		$this->assertQuery( 'INSERT INTO t VALUES (0x7FFFFFFFFFFFFFFF)' );
+		$this->assertSame( '9223372036854775807', $this->assertQuery( 'SELECT b + 0 AS b FROM t' )[0]->b );
+
+		foreach ( array( '0x8000000000000000', '0x8000000000000001', '0xFFFFFFFFFFFFFFFF' ) as $value ) {
+			$this->assertQueryError(
+				"INSERT INTO t VALUES ($value)",
+				'BIT values that use the 64th bit are not supported.'
+			);
+		}
+	}
+
+	public function testEvaluateBitValuesForEachUpdatedRow(): void {
+		$calls    = 0;
+		$callback = static function () use ( &$calls ) {
+			return ++$calls;
+		};
+		if ( $this->sqlite instanceof Pdo\Sqlite ) {
+			$this->sqlite->createFunction( 'bit_test_counter', $callback, 0 );
+		} else {
+			$this->sqlite->sqliteCreateFunction( 'bit_test_counter', $callback, 0 );
+		}
+
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, b BIT(8))' );
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)' );
+
+		$this->assertQuery( 'UPDATE t SET b = bit_test_counter()' );
+		$this->assertSame( 3, $calls );
+		$result = $this->assertQuery( 'SELECT b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame( array( '1', '2', '3' ), array_column( $result, 'b' ) );
+
+		$calls = 0;
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 0), (2, 0), (3, 0) ON DUPLICATE KEY UPDATE b = bit_test_counter()' );
+		$this->assertSame( 3, $calls );
+		$result = $this->assertQuery( 'SELECT b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame( array( '1', '2', '3' ), array_column( $result, 'b' ) );
+	}
+
 	public function testSelectIndexHintForce() {
 		$this->assertQuery( "INSERT INTO _options (option_name) VALUES ('first');" );
 		$result = $this->assertQuery(
