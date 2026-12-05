@@ -4687,11 +4687,47 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * the literal is a binary string, and it stays a blob. With any other
 		 * character set, the literal is a string with the same bytes.
 		 */
-		$value = $this->translate( $node->get_child_tokens()[1] );
-		if ( '_binary' === strtolower( $introducer->get_value() ) ) {
+		$value   = $this->translate( $node->get_child_tokens()[1] );
+		$charset = strtolower( substr( $introducer->get_value(), 1 ) );
+		if ( 'binary' === $charset ) {
 			return $value;
 		}
+
+		// Like MySQL, reject bytes that aren't valid in a UTF-8 character set.
+		if ( 'utf8mb4' === $charset || 'utf8mb3' === $charset || 'utf8' === $charset ) {
+			$this->validate_utf8_literal( hex2bin( substr( $value, 2, -1 ) ), 'utf8mb4' === $charset );
+		}
 		return sprintf( 'CAST(%s AS TEXT)', $value );
+	}
+
+	/**
+	 * Validate the bytes of a literal in a UTF-8 character set.
+	 *
+	 * @param  string $bytes          The literal bytes.
+	 * @param  bool   $allow_4_bytes  Whether 4-byte characters are valid (utf8mb4).
+	 * @throws WP_MySQL_On_SQLite_Exception When the bytes are not valid.
+	 */
+	private function validate_utf8_literal( string $bytes, bool $allow_4_bytes ): void {
+		$characters = '[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]'
+			. '|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]';
+		if ( $allow_4_bytes ) {
+			$characters .= '|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}';
+		}
+		preg_match( '/\A(?:' . $characters . ')*+/', $bytes, $matches );
+		$valid_length = strlen( $matches[0] );
+		if ( strlen( $bytes ) === $valid_length ) {
+			return;
+		}
+
+		// MySQL shows up to 3 bytes, starting at the first invalid byte.
+		throw $this->new_driver_exception(
+			sprintf(
+				"SQLSTATE[HY000]: General error: 1300 Invalid %s character string: '%s'",
+				$allow_4_bytes ? 'utf8mb4' : 'utf8mb3',
+				strtoupper( bin2hex( substr( $bytes, $valid_length, 3 ) ) )
+			),
+			'HY000'
+		);
 	}
 
 	/**
@@ -5689,6 +5725,14 @@ class WP_MySQL_On_SQLite extends PDO {
 			$first_token = $current->get_first_child_token( WP_MySQL_Lexer::NCHAR_TEXT )
 				?? $current->get_first_child_node( 'textStringLiteral' )->get_first_child_token();
 			$alias       = $first_token->get_value();
+
+			/*
+			 * MySQL skips leading bytes that aren't printable characters: spaces
+			 * and control bytes, and in a binary string, all non-ASCII bytes.
+			 */
+			$introducer = $current->get_first_child_token( WP_MySQL_Lexer::UNDERSCORE_CHARSET );
+			$is_binary  = null !== $introducer && '_binary' === strtolower( $introducer->get_value() );
+			$alias      = ltrim( $alias, $is_binary ? "\x00..\x20\x7F..\xFF" : "\x00..\x20\x7F" );
 
 			// When the literal value contains a NULL byte, MySQL truncates the
 			// resulting identifier at the position of the first one of them.

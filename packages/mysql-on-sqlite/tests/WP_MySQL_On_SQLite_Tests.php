@@ -1767,6 +1767,41 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	public function testRejectInvalidBytesInUtf8HexLiterals(): void {
+		$result = $this->assertQuery( 'SELECT _utf8mb4 0xC3A9 AS utf8mb4, HEX(_binary 0xE9) AS bin, HEX(_latin1 0xE9) AS latin1' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'utf8mb4' => 'é',
+					'bin'     => 'E9',
+					'latin1'  => 'E9',
+				),
+			),
+			$result
+		);
+
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0xE9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
+		$this->assertQueryError(
+			"SELECT _utf8mb4 b'0100000111101001010000100100001101000100'",
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E94243'"
+		);
+		$this->assertQueryError(
+			'SELECT _utf8 0xF09F9982',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb3 character string: 'F09F99'"
+		);
+	}
+
+	public function testTextLiteralColumnNamesSkipLeadingNonPrintableBytes(): void {
+		$this->assertQuery( "SELECT ' a', '\\t\\nb c', '\\0 \\0d\\0e', ' ', _binary ' \x80f'" );
+		$this->assertSame( array( 'a', 'b c', 'd', '', 'f' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+
+		$result = $this->assertQuery( "SELECT HEX(d.a) AS a FROM (SELECT _binary '\\0a' 'b') d" );
+		$this->assertSame( '006162', $result[0]->a );
+	}
+
 	public function testAdjacentStringLiterals(): void {
 		$result = $this->assertQuery( "SELECT 'a' 'b' 'c' AS plain, N'a' 'b' AS national, HEX(_binary 'a' '\\0') AS binary_string" );
 		$this->assertEquals(
