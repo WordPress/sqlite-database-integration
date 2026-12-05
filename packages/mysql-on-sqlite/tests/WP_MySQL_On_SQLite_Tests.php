@@ -1957,6 +1957,127 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertSame( 'b', $rows[0]->option_name );
 	}
 
+	public function testCharsetIntroducers(): void {
+		$result = $this->assertQuery(
+			"SELECT
+				_binary 'abc' AS binary_string,
+				HEX(_binary 'a\\0b') AS binary_nul,
+				_utf8mb4 'abc' AS utf8mb4_string,
+				_utf8mb4 'abc' = 'abc' AS utf8mb4_comparison,
+				_utf8mb4 0x616263 AS utf8mb4_hex,
+				HEX(_binary 0x00ff) AS binary_hex,
+				_latin1 b'01100001' AS latin1_bits"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'binary_string'      => 'abc',
+					'binary_nul'         => '610062',
+					'utf8mb4_string'     => 'abc',
+					'utf8mb4_comparison' => '1',
+					'utf8mb4_hex'        => 'abc',
+					'binary_hex'         => '00FF',
+					'latin1_bits'        => 'a',
+				),
+			),
+			$result
+		);
+
+		// A "_binary" string keeps all its bytes when saved to a binary column.
+		$this->assertQuery( 'CREATE TABLE t (id INT, b BLOB, vb VARBINARY(10), s VARCHAR(10))' );
+		$this->assertQuery( "INSERT INTO t VALUES (1, _binary '\\0', _binary 'a\\0b', _utf8mb4 'abc')" );
+		$this->assertQuery( "INSERT INTO t VALUES (2, _binary '\x01', _binary '', _utf8mb4 '')" );
+		$result = $this->assertQuery( 'SELECT id, HEX(b) AS b, HEX(vb) AS vb, s FROM t ORDER BY id' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id' => '1',
+					'b'  => '00',
+					'vb' => '610062',
+					's'  => 'abc',
+				),
+				(object) array(
+					'id' => '2',
+					'b'  => '01',
+					'vb' => '',
+					's'  => '',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testRejectInvalidBytesInUtf8HexLiterals(): void {
+		$result = $this->assertQuery( 'SELECT _utf8mb4 0xC3A9 AS utf8mb4, HEX(_binary 0xE9) AS bin, HEX(_latin1 0xE9) AS latin1' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'utf8mb4' => 'é',
+					'bin'     => 'E9',
+					'latin1'  => 'E9',
+				),
+			),
+			$result
+		);
+
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0xE9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
+		$this->assertQueryError(
+			"SELECT _utf8mb4 b'0100000111101001010000100100001101000100'",
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E94243'"
+		);
+		$this->assertQueryError(
+			'SELECT _utf8 0xF09F9982',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb3 character string: 'F09F99'"
+		);
+
+		$exception = null;
+		try {
+			$this->query( 'SELECT _utf8mb4 0xE9' );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+		$this->assertSame( array( 'HY000', 1300, "Invalid utf8mb4 character string: 'E9'" ), $exception->errorInfo );
+
+		// Large literals are checked within the PCRE limits.
+		$valid = str_repeat( "\xF0\x9F\x99\x82", 1000000 );
+		$this->assertSame( $valid, $this->assertQuery( 'SELECT _utf8mb4 0x' . bin2hex( $valid ) . ' AS v' )[0]->v );
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0x' . bin2hex( $valid ) . 'E9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
+	}
+
+	public function testTextLiteralColumnNamesSkipLeadingNonPrintableBytes(): void {
+		$this->assertQuery( "SELECT ' a', '\\t\\nb c', '\\0 \\0d\\0e', ' ', _binary ' \x80f'" );
+		$this->assertSame( array( 'a', 'b c', 'd', '', 'f' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+
+		$result = $this->assertQuery( "SELECT HEX(d.a) AS a FROM (SELECT _binary '\\0a' 'b') d" );
+		$this->assertSame( '006162', $result[0]->a );
+	}
+
+	public function testAdjacentStringLiterals(): void {
+		$result = $this->assertQuery( "SELECT 'a' 'b' 'c' AS plain, N'a' 'b' AS national, HEX(_binary 'a' '\\0') AS binary_string" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'plain'         => 'abc',
+					'national'      => 'ab',
+					'binary_string' => '6100',
+				),
+			),
+			$result
+		);
+
+		// MySQL names the column after the first string, without its introducer.
+		$this->assertQuery( "SELECT 'a' 'b', _utf8mb4 'c' 'd'" );
+		$this->assertSame( array( 'a', 'c' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+		$result = $this->assertQuery( "SELECT a FROM (SELECT 'a' 'b') AS t" );
+		$this->assertSame( 'ab', $result[0]->a );
+	}
+
 	public function testCastAsBinary() {
 		// Use a confusing alias to make sure it replaces only the correct token
 		$this->assertQuery( "SELECT CAST('ABC' AS BINARY) as `binary`" );
