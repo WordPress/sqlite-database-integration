@@ -4708,25 +4708,33 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the bytes are not valid.
 	 */
 	private function validate_utf8_literal( string $bytes, bool $allow_4_bytes ): void {
+		// PCRE validates UTF-8 without backtracking, so this works for any length.
+		if ( 1 === preg_match( $allow_4_bytes ? '//u' : '/\A[\x{0}-\x{FFFF}]*\z/u', $bytes ) ) {
+			return;
+		}
+
+		// Find the first invalid byte, in chunks that keep PCRE within its limits.
 		$characters = '[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]'
 			. '|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]';
 		if ( $allow_4_bytes ) {
 			$characters .= '|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}';
 		}
-		preg_match( '/\A(?:' . $characters . ')*+/', $bytes, $matches );
-		$valid_length = strlen( $matches[0] );
-		if ( strlen( $bytes ) === $valid_length ) {
-			return;
+		$valid_length = 0;
+		while ( 1 === preg_match( '/\G(?:' . $characters . '){1,64}+/', $bytes, $matches, 0, $valid_length ) ) {
+			$valid_length += strlen( $matches[0] );
 		}
 
 		// MySQL shows up to 3 bytes, starting at the first invalid byte.
+		$message = sprintf(
+			"Invalid %s character string: '%s'",
+			$allow_4_bytes ? 'utf8mb4' : 'utf8mb3',
+			strtoupper( bin2hex( substr( $bytes, $valid_length, 3 ) ) )
+		);
 		throw $this->new_driver_exception(
-			sprintf(
-				"SQLSTATE[HY000]: General error: 1300 Invalid %s character string: '%s'",
-				$allow_4_bytes ? 'utf8mb4' : 'utf8mb3',
-				strtoupper( bin2hex( substr( $bytes, $valid_length, 3 ) ) )
-			),
-			'HY000'
+			'SQLSTATE[HY000]: General error: 1300 ' . $message,
+			'HY000',
+			null,
+			array( 'HY000', 1300, $message )
 		);
 	}
 
