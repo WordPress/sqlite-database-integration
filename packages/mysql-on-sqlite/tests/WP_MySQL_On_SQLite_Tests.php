@@ -1792,6 +1792,22 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 			'SELECT _utf8 0xF09F9982',
 			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb3 character string: 'F09F99'"
 		);
+
+		$exception = null;
+		try {
+			$this->query( 'SELECT _utf8mb4 0xE9' );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+		$this->assertSame( array( 'HY000', 1300, "Invalid utf8mb4 character string: 'E9'" ), $exception->errorInfo );
+
+		// Large literals are checked within the PCRE limits.
+		$valid = str_repeat( "\xF0\x9F\x99\x82", 1000000 );
+		$this->assertSame( $valid, $this->assertQuery( 'SELECT _utf8mb4 0x' . bin2hex( $valid ) . ' AS v' )[0]->v );
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0x' . bin2hex( $valid ) . 'E9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
 	}
 
 	public function testTextLiteralColumnNamesSkipLeadingNonPrintableBytes(): void {
