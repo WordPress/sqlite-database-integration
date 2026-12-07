@@ -4,7 +4,7 @@ Contributors:      wordpressdotorg, aristath, janjakes, zieladam, berislav.grgic
 Requires at least: 6.4
 Tested up to:      7.1
 Requires PHP:      7.2
-Stable tag:        3.1.3
+Stable tag:        3.2.0
 License:           GPLv2 or later
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 Tags:              sqlite, database
@@ -90,6 +90,54 @@ Contributions are welcome through the [SQLite Database Integration repository on
 Yes. The plugin replaces the default MySQL-based database layer with an SQLite-backed implementation. WordPress continues to use the `wpdb` API, while queries are internally adapted to SQLite syntax and behavior.
 
 == Changelog ==
+
+= 3.2.0 =
+
+**SQLite Database Integration 3.2 is here! 🎉**
+
+This release adds support for MySQL **regular expression functions** and improves **pattern matching**. The SQLite driver now requires **64-bit PHP**.
+
+**What's new**
+
+Version 3.2 expands regular expression support, fixes MySQL dump imports, and adds support for PHP 8.6.
+
+* **Regular expression functions.** Use `REGEXP_SUBSTR()` to extract a match, `REGEXP_INSTR()` to find its position, and `REGEXP_REPLACE()` to replace one occurrence or all matches. The `REGEXP` and `RLIKE` operators and `REGEXP_LIKE()` also handle Unicode text more like MySQL. ([#625](https://github.com/WordPress/sqlite-database-integration/pull/625), [#624](https://github.com/WordPress/sqlite-database-integration/pull/624), [#643](https://github.com/WordPress/sqlite-database-integration/pull/643))
+* **More reliable MySQL dump imports.** The driver now accepts the `_binary` strings that `mysqldump` writes for binary and `BIT` columns. For example, a `BIT(1)` value of `1` now stays `1` after import. ([#649](https://github.com/WordPress/sqlite-database-integration/pull/649), [#650](https://github.com/WordPress/sqlite-database-integration/pull/650))
+* **PHP 8.6 support.** The plugin and driver now support PHP 8.6. ([#635](https://github.com/WordPress/sqlite-database-integration/pull/635))
+* **64-bit PHP is required.** Some SQL operations, including seeded `RAND()` calls, already relied on 64-bit integers. The driver now enforces this requirement before opening the database. ([#639](https://github.com/WordPress/sqlite-database-integration/pull/639))
+
+This release also includes the following fixes and improvements:
+
+* **WordPress plugin**
+    * Fix activation with Query Monitor 4.1.2. ([#642](https://github.com/WordPress/sqlite-database-integration/pull/642))
+* **MySQL on SQLite**
+    * Fix long bit literals and validate `BIT` column widths and defaults. ([#636](https://github.com/WordPress/sqlite-database-integration/pull/636))
+    * Ignore inline `REFERENCES` clauses in `CREATE TABLE`, as MySQL does. ([#595](https://github.com/WordPress/sqlite-database-integration/pull/595))
+    * Identify the unknown column in `INSERT` and `REPLACE` errors. ([#634](https://github.com/WordPress/sqlite-database-integration/pull/634))
+    * Test regular expression results against MySQL. ([#622](https://github.com/WordPress/sqlite-database-integration/pull/622))
+    * Share the list of expected failures across regular expression tests. ([#651](https://github.com/WordPress/sqlite-database-integration/pull/651))
+* **MySQL proxy**
+    * Return the correct values when two result columns have the same name. ([#628](https://github.com/WordPress/sqlite-database-integration/pull/628))
+* **MySQL parser and lexer**
+    * Recognize more MySQL 8.4 syntax. ([#613](https://github.com/WordPress/sqlite-database-integration/pull/613))
+    * Fix character set handling in the lexer and its query corpus. ([#609](https://github.com/WordPress/sqlite-database-integration/pull/609))
+    * Add queries that MySQL rejects to the test corpus. ([#618](https://github.com/WordPress/sqlite-database-integration/pull/618))
+    * Run lexer benchmarks on the MySQL parser package. ([#616](https://github.com/WordPress/sqlite-database-integration/pull/616))
+* **CI and release workflows**
+    * Speed up the WordPress PHPUnit suite. ([#619](https://github.com/WordPress/sqlite-database-integration/pull/619))
+    * Reduce setup time for WordPress CI jobs. ([#620](https://github.com/WordPress/sqlite-database-integration/pull/620))
+    * Remove template expansions from the publishing workflow. ([#641](https://github.com/WordPress/sqlite-database-integration/pull/641))
+    * Pass values to scripts through environment variables. ([#604](https://github.com/WordPress/sqlite-database-integration/pull/604))
+
+**Breaking changes**
+
+If your site runs on **32-bit PHP**, switch to a 64-bit build before updating. You can check the PHP build serving your site with `PHP_INT_SIZE`. A value of `4` means 32-bit PHP, and the SQLite driver will stop before opening the database. ([#639](https://github.com/WordPress/sqlite-database-integration/pull/639))
+
+**Thank you**
+
+Thank you to everyone who reported issues, tested changes, or contributed fixes.
+
+**Changes since 3.1.3** · [`v3.1.3...v3.2.0`](https://github.com/WordPress/sqlite-database-integration/compare/v3.1.3...v3.2.0)
 
 = 3.1.3 =
 
@@ -287,6 +335,10 @@ Thank you to everyone who helped build, test, review, and improve the new driver
 * Fix incorrect PHP polyfill implementations ([#338](https://github.com/WordPress/sqlite-database-integration/pull/338))
 
 == Upgrade Notice ==
+
+= 3.2.0 =
+
+The SQLite driver now requires 64-bit PHP. If your site runs on 32-bit PHP, switch it to 64-bit PHP before updating.
 
 = 3.0.0 =
 
