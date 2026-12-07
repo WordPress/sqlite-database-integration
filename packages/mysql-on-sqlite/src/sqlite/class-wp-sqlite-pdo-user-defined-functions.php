@@ -91,6 +91,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
+		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
 	);
 
 	/**
@@ -1212,6 +1213,38 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		$pattern = preg_replace( '/\\\\(.)/s', '$1', $pattern );
 
 		return $pattern;
+	}
+
+	/**
+	 * A helper to convert a binary string to the value of a BIT column.
+	 *
+	 * The value is the integer that the bytes represent in big-endian order,
+	 * as a decimal string. PDO SQLite in PHP < 8.4 truncates integers returned
+	 * from user-defined functions to 32 bits, and a string avoids that.
+	 *
+	 * @param string|null $value The binary string.
+	 * @return string|null       The BIT value.
+	 * @throws Exception         When the value has more than 63 bits.
+	 */
+	public function _helper_binary_to_bit_value( $value ) {
+		if ( null === $value ) {
+			return null;
+		}
+
+		$bytes = ltrim( $value, "\0" );
+		if ( strlen( $bytes ) > 8 ) {
+			throw new Exception( 'Data too long for a BIT column.' );
+		}
+
+		/*
+		 * SQLite integers are signed, so a value that uses the 64th bit can't be
+		 * stored. A table without STRICT would silently save it as a REAL.
+		 */
+		$bit_value = unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1];
+		if ( $bit_value < 0 ) {
+			throw new Exception( 'BIT values that use the 64th bit are not supported.' );
+		}
+		return (string) $bit_value;
 	}
 
 	/**

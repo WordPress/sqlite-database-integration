@@ -6585,7 +6585,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 
 			// Apply type casting.
-			$value = $this->cast_value_for_saving( $data_type, $value );
+			$target_column = $this->quote_sqlite_identifier( $table_alias ?? $table_name ) . '.' . $this->translate( end( $column_ref_parts ) );
+			$value         = $this->cast_value_for_saving( $data_type, $value, $target_column );
 
 			/*
 			 * In MySQL non-STRICT mode, when a column is declared as NOT NULL,
@@ -7166,13 +7167,15 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Emulate MySQL type casting for values to be saved to the database
 	 * using INSERT, REPLACE, or UPDATE statements.
 	 *
-	 * @param  string $mysql_data_type  The MySQL data type.
-	 * @param  string $translated_value The original translated value.
-	 * @return string                   The translated value.
+	 * @param  string      $mysql_data_type  The MySQL data type.
+	 * @param  string      $translated_value The original translated value.
+	 * @param  string|null $target_column    The qualified target column of an UPDATE.
+	 * @return string                        The translated value.
 	 */
 	private function cast_value_for_saving(
 		string $mysql_data_type,
-		string $translated_value
+		string $translated_value,
+		?string $target_column = null
 	): string {
 		// TODO: This is also a good place to implement checks for maximum column
 		//       lengths with truncating or bailing out depending on the SQL mode.
@@ -7298,6 +7301,30 @@ class WP_MySQL_On_SQLite extends PDO {
 						'{function_call}'       => $function_call,
 						'{fallback}'            => $fallback,
 					)
+				);
+			case 'bit':
+				/*
+				 * MySQL saves a binary string to a BIT column as the integer value
+				 * of its bytes in big-endian order. For example, b'101', 0x05, and
+				 * _binary '\x05' are all saved as 5. These literals are blobs in
+				 * SQLite, which casts a blob to an integer as if it was text, so
+				 * they need to be converted using a helper function.
+				 *
+				 * SQLite evaluates a subquery that references no column only once.
+				 * In an UPDATE, the target column is referenced, so that the value
+				 * is evaluated for each row.
+				 */
+				return sprintf(
+					"(
+						SELECT CASE
+							WHEN typeof(value) = 'blob' THEN _helper_binary_to_bit_value(value)
+							ELSE %s
+						END
+						FROM (SELECT %s AS value%s)
+					)",
+					$is_strict_mode ? 'value' : 'CAST(value AS INTEGER)',
+					$translated_value,
+					null === $target_column ? '' : ', ' . $target_column
 				);
 			default:
 				/*
