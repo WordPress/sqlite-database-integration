@@ -6200,22 +6200,35 @@ QUERY
 		);
 	}
 
-	public function testMultiTableDeleteWithLeftJoinSkipsUnmatchedRows(): void {
+	/**
+	 * @dataProvider multiTableDeletesWithUnmatchedRows
+	 */
+	public function testMultiTableDeleteSkipsUnmatchedRows( string $delete ): void {
+		if ( false !== strpos( $delete, 'RIGHT JOIN' ) && version_compare( $this->engine->get_sqlite_version(), '3.39.0', '<' ) ) {
+			$this->markTestSkipped( 'SQLite versions before 3.39.0 do not support RIGHT JOIN.' );
+		}
+
 		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY, type TEXT)' );
 		$this->assertQuery( 'CREATE TABLE pm (id INT PRIMARY KEY, post_id INT)' );
 		$this->assertQuery( "INSERT INTO p VALUES (1, 'revision'), (2, 'revision'), (3, 'post')" );
 		$this->assertQuery( 'INSERT INTO pm VALUES (1, 1), (2, 1), (3, 3)' );
 
-		// Post 2 has no metadata, so its "pm" ROWID is NULL.
-		$result = $this->assertQuery(
-			"DELETE p, pm FROM p LEFT JOIN pm ON pm.post_id = p.id WHERE p.type = 'revision'"
-		);
-		$this->assertSame( 4, $result );
+		// Post 1 matches metadata with ROWID 0. Post 2 has no matching metadata.
+		$this->sqlite->exec( 'UPDATE pm SET rowid = 0 WHERE id = 1' );
+		$this->assertSame( 4, $this->assertQuery( $delete ) );
 
 		$result = $this->assertQuery( 'SELECT id FROM p ORDER BY id' );
 		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
 		$result = $this->assertQuery( 'SELECT id FROM pm ORDER BY id' );
 		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
+	}
+
+	public static function multiTableDeletesWithUnmatchedRows(): array {
+		return array(
+			'LEFT JOIN'  => array( "DELETE p, pm FROM p LEFT JOIN pm ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+			'USING'      => array( "DELETE FROM p, pm USING p LEFT JOIN pm ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+			'RIGHT JOIN' => array( "DELETE pm, p FROM pm RIGHT JOIN p ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+		);
 	}
 
 	public function testMultiTableDeleteWithLeftJoinAndNoMatchesInJoinedTable(): void {
@@ -6236,6 +6249,25 @@ QUERY
 		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
 		$result = $this->assertQuery( 'SELECT id FROM pm ORDER BY id' );
 		$this->assertSame( array( '1' ), array_column( $result, 'id' ) );
+	}
+
+	public function testMultiTableDeleteWithNoMatchesInMiddleTable(): void {
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE c (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1), (2), (3)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (3)' );
+		$this->assertQuery( 'INSERT INTO c VALUES (1), (2), (3)' );
+
+		$result = $this->assertQuery(
+			'DELETE a, b, c FROM a LEFT JOIN b ON b.id = a.id LEFT JOIN c ON c.id = a.id WHERE a.id < 3'
+		);
+		$this->assertSame( 4, $result );
+
+		foreach ( array( 'a', 'b', 'c' ) as $table ) {
+			$result = $this->assertQuery( "SELECT id FROM $table ORDER BY id" );
+			$this->assertSame( array( '3' ), array_column( $result, 'id' ), $table );
+		}
 	}
 
 	public function testDeleteReturnsZeroAffectedRowsWhenNoMatchingRows() {
