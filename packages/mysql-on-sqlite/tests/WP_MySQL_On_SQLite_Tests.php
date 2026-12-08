@@ -6435,7 +6435,7 @@ QUERY
 			'wildcards with bytes' => array( "\xff%_\xfe", "\xff*?\xfe" ),
 			'escaped wildcards'    => array( "\xff\\%\\_", "\xff%_" ),
 			'escaped backslash'    => array( "\xff\\\\", "\xff\\" ),
-			'GLOB metacharacters'  => array( "\xff*?]", "\xff[*][?][]]" ),
+			'GLOB metacharacters'  => array( "\xff*?[]", "\xff[*][?][[][]]" ),
 		);
 	}
 
@@ -6463,6 +6463,13 @@ QUERY
 			'escaped newline'   => array( "\n", "\\\n", '1' ),
 			'escaped Unicode'   => array( '©🙂', '\\©\\🙂', '1' ),
 			'literal brackets'  => array( 'a[b]', 'a[b]', '1' ),
+			'bracket class ab]' => array( 'ab]', 'a[b]', '0' ),
+			'bracket class a[]' => array( 'a[]', 'a[b]', '0' ),
+			'unmatched bracket' => array( 'a[bc', 'a[bc', '1' ),
+			'escaped bracket'   => array( 'a[b]', 'a\\[b]', '1' ),
+			'bracket and %'     => array( 'a[xyz]', 'a[%]', '1' ),
+			'bracket and _'     => array( 'a[x]', 'a[_]', '1' ),
+			'bracket _ miss'    => array( 'ax', 'a[_]', '0' ),
 			'null pattern'      => array( 'x', null, null ),
 			'null value'        => array( null, 'x', null ),
 		);
