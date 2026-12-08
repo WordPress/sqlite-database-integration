@@ -942,48 +942,31 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			return null;
 		}
 
-		/*
-		 * 1. Escape characters that have special meaning in GLOB patterns.
-		 *
-		 * We need to escape "[" as "[[]", "]" as "[]]", "*" as "[*]", and "?" as "[?]".
-		 * This is done in a single pass, so the brackets that are added by the
-		 * escaping are not escaped again.
-		 */
-		$pattern = strtr(
-			$pattern,
-			array(
-				'[' => '[[]',
-				']' => '[]]',
-				'*' => '[*]',
-				'?' => '[?]',
-			)
-		);
+		$pattern = (string) $pattern;
+		$length  = strlen( $pattern );
+		$glob    = '';
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $pattern[ $i ];
 
-		/*
-		 * 2. Convert LIKE wildcards to GLOB wildcards ("%" -> "*", "_" -> "?").
-		 *
-		 * We need to convert them only when they don't follow any backslashes,
-		 * or when they follow an even number of backslashes (as "\\" is "\").
-		 */
-		$pattern = preg_replace( '/(^|[^\\\\](?:\\\\{2})*)%/', '$1*', $pattern );
-		$pattern = preg_replace( '/(^|[^\\\\](?:\\\\{2})*)_/', '$1?', $pattern );
+			// Translate LIKE wildcards to their GLOB equivalents.
+			if ( '%' === $char ) {
+				$glob .= '*';
+				continue;
+			} elseif ( '_' === $char ) {
+				$glob .= '?';
+				continue;
+			}
 
-		/*
-		 * 3. Unescape LIKE escape sequences.
-		 *
-		 * While in MySQL LIKE patterns, a backslash is usually used to escape
-		 * special characters ("%", "_", and "\"), it works with all characters.
-		 *
-		 * That is:
-		 *   SELECT '\\x' prints '\x', but LIKE '\\x' is equivalent to LIKE 'x'.
-		 *
-		 * This is true also for multi-byte characters:
-		 *   SELECT '\\©' prints '\©', but LIKE '\\©' is equivalent to LIKE '©'.
-		 *
-		 * Use "s" to include escaped newlines and omit "u" to preserve raw bytes.
-		 */
-		$pattern = preg_replace( '/\\\\(.)/s', '$1', $pattern );
+			// A backslash escapes any byte, including bytes in multi-byte characters.
+			// For example, "\%" matches "%", "\x" matches "x", and "\©" matches "©".
+			// A backslash at the end of the pattern matches itself.
+			if ( '\\' === $char && $i + 1 < $length ) {
+				$char = $pattern[ ++$i ];
+			}
 
-		return $pattern;
+			// Wrap GLOB metacharacters in brackets so they match literally.
+			$glob .= str_contains( '[]*?', $char ) ? '[' . $char . ']' : $char;
+		}
+		return $glob;
 	}
 }

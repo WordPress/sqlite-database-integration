@@ -6436,7 +6436,31 @@ QUERY
 			'escaped wildcards'    => array( "\xff\\%\\_", "\xff%_" ),
 			'escaped backslash'    => array( "\xff\\\\", "\xff\\" ),
 			'GLOB metacharacters'  => array( "\xff*?[]", "\xff[*][?][[][]]" ),
+			'leading escaped \\'   => array( '\\\\%\\\\_', '\\*\\?' ),
+			'escaped \\ and %'     => array( '\\\\\\%', '\\%' ),
+			'adjacent wildcards'   => array( '%%__', '**??' ),
+			'escaped GLOB chars'   => array( '\\*\\?\\[\\]', '[*][?][[][]]' ),
+			'trailing backslash'   => array( 'a\\', 'a\\' ),
 		);
+	}
+
+	public function testLikePatternConvertsLongPatterns(): void {
+		$functions = new WP_SQLite_PDO_User_Defined_Functions();
+		$pattern   = str_repeat( '\\\\', 1000 ) . str_repeat( 'a', 1000 ) . '%';
+		$expected  = str_repeat( '\\', 1000 ) . str_repeat( 'a', 1000 ) . '*';
+
+		// A low backtracking limit makes a backtracking regex conversion fail.
+		$backtrack_limit = ini_set( 'pcre.backtrack_limit', '1000' );
+		try {
+			$this->assertSame( $expected, $functions->_helper_like_to_glob_pattern( $pattern ) );
+		} finally {
+			ini_set( 'pcre.backtrack_limit', $backtrack_limit );
+		}
+	}
+
+	public function testLikeBinaryWithNumericPatterns(): void {
+		$this->assertSame( '1', $this->engine->query( "SELECT '123' LIKE BINARY 123" )->fetchColumn() );
+		$this->assertSame( '1', $this->engine->query( "SELECT '12.5' LIKE BINARY 12.5" )->fetchColumn() );
 	}
 
 	/**
@@ -6470,6 +6494,30 @@ QUERY
 			'bracket and %'     => array( 'a[xyz]', 'a[%]', '1' ),
 			'bracket and _'     => array( 'a[x]', 'a[_]', '1' ),
 			'bracket _ miss'    => array( 'ax', 'a[_]', '0' ),
+			'2 \ and %'         => array( '\\tail', '\\\\%', '1' ),
+			'2 \ and % miss'    => array( '%', '\\\\%', '0' ),
+			'1 \ and %'         => array( '%', '\\%', '1' ),
+			'1 \ and % miss'    => array( 'x', '\\%', '0' ),
+			'3 \ and %'         => array( '\\%', '\\\\\\%', '1' ),
+			'3 \ and % miss'    => array( '\\x', '\\\\\\%', '0' ),
+			'4 \ and %'         => array( '\\\\x', '\\\\\\\\%', '1' ),
+			'a, 2 \ and %'      => array( 'a\\tail', 'a\\\\%', '1' ),
+			'a, 1 \ and % miss' => array( 'ax', 'a\\%', '0' ),
+			'2 \ and _'         => array( '\\x', '\\\\_', '1' ),
+			'1 \ and _ miss'    => array( 'x', '\\_', '0' ),
+			'3 \ and _'         => array( '\\_', '\\\\\\_', '1' ),
+			'3 \ and _ miss'    => array( '\\x', '\\\\\\_', '0' ),
+			'a, 2 \ and _'      => array( 'a\\x', 'a\\\\_', '1' ),
+			'a, 1 \ and _ miss' => array( 'ax', 'a\\_', '0' ),
+			'adjacent %'        => array( 'ab', '%%', '1' ),
+			'adjacent _'        => array( 'ab', '__', '1' ),
+			'adjacent _ miss'   => array( 'abc', '__', '0' ),
+			'2 \ and adjacent'  => array( '\\ab', '\\\\__', '1' ),
+			'long escaped run'  => array(
+				'a' . str_repeat( '\\', 1000 ) . 'tail',
+				'a' . str_repeat( '\\\\', 1000 ) . '%%',
+				'1',
+			),
 			'null pattern'      => array( 'x', null, null ),
 			'null value'        => array( null, 'x', null ),
 		);
