@@ -280,6 +280,226 @@ class WP_SQLite_Storage_Test extends WP_UnitTestCase {
 		);
 	}
 
+	public function test_dropin_loads_without_storage_during_setup_config() {
+		$directory = $this->create_temporary_directory();
+		$settings  = array(
+			'WP_SETUP_CONFIG' => true,
+			'WP_CONTENT_DIR'  => $directory . '/content',
+		);
+		$script    = 'echo json_encode(array("path" => DB_PATH, "legacy_path" => FQDB, "database" => get_class($wpdb), "connected" => $wpdb->ready));';
+
+		$result = $this->close_process( ...$this->open_dropin_process( $settings, $script ) );
+
+		$this->assertSame( 0, $result['exit_code'], $result['error'] );
+		$this->assertSame( '', $result['error'] );
+		$this->assertSame(
+			array(
+				'path'        => ':memory:',
+				'legacy_path' => ':memory:',
+				'database'    => 'WP_SQLite_DB',
+				'connected'   => false,
+			),
+			json_decode( $result['output'], true )
+		);
+		$this->assertSame( array( '.', '..' ), scandir( $directory ) );
+	}
+
+	/**
+	 * @dataProvider setup_config_database_loaders
+	 */
+	public function test_setup_config_preserves_database_with_normal_and_lazy_loaders( $lazy_loader ) {
+		$directory           = $this->create_temporary_directory();
+		$wordpress_directory = $directory . '/wordpress/';
+		$content_directory   = $wordpress_directory . 'wp-content';
+		$database_directory  = $content_directory . '/database';
+		$database_path       = $database_directory . '/.ht.sqlite';
+		$plugin_directory    = WP_CONTENT_DIR . '/plugins/sqlite-database-integration';
+		$dropin_path         = $lazy_loader ? $directory . '/db.php' : $content_directory . '/db.php';
+		$this->assertTrue( mkdir( $database_directory, 0700, true ) );
+		$this->create_sqlite_database( $database_path );
+
+		// Isolate setup-config.php from the test installation's wp-config.php.
+		foreach ( array( 'wp-admin', 'wp-includes', 'wp-settings.php' ) as $entry ) {
+			$this->assertTrue( symlink( ABSPATH . $entry, $wordpress_directory . $entry ) );
+		}
+		$sample_config = file_exists( ABSPATH . 'wp-config-sample.php' ) ? ABSPATH . 'wp-config-sample.php' : dirname( ABSPATH ) . '/wp-config-sample.php';
+		$this->assertTrue( copy( $sample_config, $wordpress_directory . 'wp-config-sample.php' ) );
+		$this->assertNotFalse(
+			file_put_contents(
+				$dropin_path,
+				str_replace( "'{SQLITE_IMPLEMENTATION_FOLDER_PATH}'", var_export( $plugin_directory, true ), file_get_contents( $plugin_directory . '/db.copy' ) )
+			)
+		);
+		$script = sprintf(
+			'define("ABSPATH", %s); define("WP_CONTENT_DIR", %s);
+			define("WP_HTTP_BLOCK_EXTERNAL", true); define("DISALLOW_FILE_MODS", true);
+			$_GET["step"] = 1;
+			$_SERVER["SERVER_PROTOCOL"] = "HTTP/1.1";
+			$_SERVER["REQUEST_METHOD"] = "GET";
+			$_SERVER["HTTP_HOST"] = "localhost";
+			$_SERVER["REQUEST_URI"] = "/wp-admin/setup-config.php?step=1";
+			$_SERVER["PHP_SELF"] = "/wp-admin/setup-config.php";
+			if (%s) {
+				require %s;
+				$GLOBALS["wpdb"] = new WP_SQLite_Test_Lazy_Loader(%s);
+			}
+			ob_start();
+			require ABSPATH . "wp-admin/setup-config.php";
+			$html = ob_get_clean();
+			echo json_encode(array(
+				"form" => false !== strpos($html, \'name="dbname"\'),
+				"path" => DB_PATH,
+				"legacy_path" => FQDB,
+				"database" => get_class($wpdb),
+				"connected" => $wpdb->ready
+			));',
+			var_export( $wordpress_directory, true ),
+			var_export( $content_directory, true ),
+			var_export( $lazy_loader, true ),
+			var_export( __DIR__ . '/fixtures/class-wp-sqlite-test-lazy-loader.php', true ),
+			var_export( $dropin_path, true )
+		);
+
+		$result = $this->close_process( ...$this->open_process( $script ) );
+
+		$this->assertSame( 0, $result['exit_code'], $result['error'] );
+		$this->assertSame( '', $result['error'] );
+		$this->assertSame(
+			array(
+				'form'        => true,
+				'path'        => ':memory:',
+				'legacy_path' => ':memory:',
+				'database'    => 'WP_SQLite_DB',
+				'connected'   => false,
+			),
+			json_decode( $result['output'], true )
+		);
+		$this->assertSame( array( '.', '..', '.ht.sqlite' ), scandir( $database_directory ) );
+		$this->assertSame( 'preserved', $this->read_sqlite_value( $database_path ) );
+	}
+
+	public function setup_config_database_loaders() {
+		return array(
+			'db.php drop-in' => array( false ),
+			'lazy loader'    => array( true ),
+		);
+	}
+
+	public function test_removes_directory_symlinks_without_touching_the_target() {
+		$directory = $this->create_temporary_directory();
+		$target    = $this->create_temporary_directory();
+		$file      = $target . '/preserved.txt';
+		$this->assertNotFalse( file_put_contents( $file, 'preserved' ) );
+		$this->assertTrue( symlink( $target, $directory . '/linked-directory' ) );
+
+		$this->remove_directory( $directory );
+
+		$this->assertDirectoryDoesNotExist( $directory );
+		$this->assertSame( 'preserved', file_get_contents( $file ) );
+	}
+
+	/**
+	 * @dataProvider legacy_database_settings
+	 */
+	public function test_dropin_does_not_migrate_legacy_database_during_setup_config( $legacy_file, $settings ) {
+		$directory   = $this->create_temporary_directory();
+		$legacy_path = $directory . '/' . $legacy_file;
+		$this->assertTrue( mkdir( dirname( $legacy_path ), 0700, true ) );
+		$this->create_sqlite_database( $legacy_path );
+		foreach ( $settings as $name => $value ) {
+			$settings[ $name ] = $directory . '/' . $value;
+		}
+		$settings += array(
+			'WP_SETUP_CONFIG' => true,
+			'WP_CONTENT_DIR'  => $directory . '/content',
+		);
+		$script    = 'echo json_encode(array("path" => DB_PATH, "legacy_path" => FQDB));';
+
+		$result = $this->close_process( ...$this->open_dropin_process( $settings, $script ) );
+
+		$this->assertSame( 0, $result['exit_code'], $result['error'] );
+		$this->assertSame( '', $result['error'] );
+		$this->assertSame(
+			array(
+				'path'        => ':memory:',
+				'legacy_path' => ':memory:',
+			),
+			json_decode( $result['output'], true )
+		);
+		$this->assertSame( array( '.', '..', basename( $legacy_path ) ), scandir( dirname( $legacy_path ) ) );
+		$this->assertSame( 'preserved', $this->read_sqlite_value( $legacy_path ) );
+	}
+
+	public function legacy_database_settings() {
+		return array(
+			'current legacy database' => array( 'content/database/.ht.sqlite', array() ),
+			'older legacy database'   => array( 'content/database/.ht.sqlite.php', array() ),
+			'legacy directory'        => array( 'legacy-directory/.ht.sqlite', array( 'DB_DIR' => 'legacy-directory' ) ),
+			'legacy storage root'     => array( 'legacy-root/.ht.sqlite', array( 'FQDBDIR' => 'legacy-root/' ) ),
+		);
+	}
+
+	/**
+	 * @dataProvider setup_config_database_path_settings
+	 */
+	public function test_dropin_uses_configured_database_path_during_setup_config( $settings, $expected_path ) {
+		$directory = $this->create_temporary_directory();
+		foreach ( $settings as $name => $value ) {
+			if ( 'DB_FILE' !== $name ) {
+				$settings[ $name ] = $directory . '/' . $value;
+			}
+		}
+		$settings += array(
+			'WP_SETUP_CONFIG' => true,
+			'WP_CONTENT_DIR'  => $directory . '/content',
+		);
+		$script    = 'echo json_encode(array("path" => DB_PATH, "legacy_path" => FQDB));';
+
+		$result = $this->close_process( ...$this->open_dropin_process( $settings, $script ) );
+
+		$this->assertSame( 0, $result['exit_code'], $result['error'] );
+		$this->assertSame( '', $result['error'] );
+		$database_path = $directory . '/' . $expected_path;
+		$this->assertSame(
+			array(
+				'path'        => $database_path,
+				'legacy_path' => $database_path,
+			),
+			json_decode( $result['output'], true )
+		);
+		$this->assertSame( array( '.', '..' ), scandir( $directory ) );
+	}
+
+	public function setup_config_database_path_settings() {
+		return array(
+			'DB_PATH'                    => array( array( 'DB_PATH' => 'content/database/.ht.sqlite' ), 'content/database/.ht.sqlite' ),
+			'FQDB'                       => array( array( 'FQDB' => 'content/database/.ht.sqlite' ), 'content/database/.ht.sqlite' ),
+			'DB_FILE'                    => array( array( 'DB_FILE' => '.ht.sqlite' ), 'content/database/.ht.sqlite' ),
+			'DB_DIR and DB_FILE'         => array(
+				array(
+					'DB_DIR'  => 'content/database',
+					'DB_FILE' => '.ht.sqlite',
+				),
+				'content/database/.ht.sqlite',
+			),
+			'custom DB_FILE'             => array( array( 'DB_FILE' => 'custom.sqlite' ), 'content/database/custom.sqlite' ),
+			'custom DB_DIR and DB_FILE'  => array(
+				array(
+					'DB_DIR'  => 'custom-directory',
+					'DB_FILE' => 'custom.sqlite',
+				),
+				'custom-directory/custom.sqlite',
+			),
+			'custom FQDBDIR and DB_FILE' => array(
+				array(
+					'FQDBDIR' => 'custom-root/',
+					'DB_FILE' => 'custom.sqlite',
+				),
+				'custom-root/custom.sqlite',
+			),
+		);
+	}
+
 	/**
 	 * @dataProvider conflicting_database_file_settings
 	 */
@@ -1543,7 +1763,10 @@ class WP_SQLite_Storage_Test extends WP_UnitTestCase {
 			}
 
 			$path = $directory . DIRECTORY_SEPARATOR . $entry;
-			if ( is_dir( $path ) && ! is_link( $path ) ) {
+			// Windows requires rmdir() for directory symlinks.
+			if ( '\\' === DIRECTORY_SEPARATOR && is_link( $path ) && is_dir( $path ) ) {
+				rmdir( $path );
+			} elseif ( is_dir( $path ) && ! is_link( $path ) ) {
 				$this->remove_directory( $path );
 			} else {
 				unlink( $path );
