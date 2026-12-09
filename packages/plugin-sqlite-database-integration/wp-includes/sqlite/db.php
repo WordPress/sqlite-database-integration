@@ -49,16 +49,27 @@ try {
 		);
 	}
 
-	require_once __DIR__ . '/class-wp-sqlite-storage.php';
-
-	if ( defined( 'DB_PATH' ) ) {
-		$database_storage = WP_SQLite_Storage::with_explicit_path( DB_PATH );
-	} elseif ( defined( 'FQDB' ) ) {
-		$database_storage = WP_SQLite_Storage::with_explicit_path( FQDB );
+	if ( defined( 'WP_SETUP_CONFIG' ) ) {
+		/*
+		 * The setup-config.php screen loads WordPress without wp-config.php (before
+		 * WordPress 7.2, even when the file exists), so a configured database path
+		 * may be unknown. Initializing the default storage could move that database.
+		 * The screen never connects to the SQLite database, so skip the storage.
+		 * FQDB is defined whenever a database path is known (see constants.php).
+		 */
+		$database_path = defined( 'FQDB' ) ? FQDB : ':memory:';
 	} else {
-		$database_storage = WP_SQLite_Storage::with_secret_path( FQDBDIR );
+		require_once __DIR__ . '/class-wp-sqlite-storage.php';
+
+		if ( defined( 'DB_PATH' ) ) {
+			$database_storage = WP_SQLite_Storage::with_explicit_path( DB_PATH );
+		} elseif ( defined( 'FQDB' ) ) {
+			$database_storage = WP_SQLite_Storage::with_explicit_path( FQDB );
+		} else {
+			$database_storage = WP_SQLite_Storage::with_secret_path( FQDBDIR );
+		}
+		$database_path = $database_storage->initialize();
 	}
-	$database_path = $database_storage->initialize();
 } catch ( Throwable $exception ) {
 	error_log( 'SQLite database error: ' . (string) $exception );
 
