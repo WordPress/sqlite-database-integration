@@ -4,7 +4,7 @@ Contributors:      wordpressdotorg, aristath, janjakes, zieladam, berislav.grgic
 Requires at least: 6.4
 Tested up to:      7.1
 Requires PHP:      7.2
-Stable tag:        3.2.0
+Stable tag:        3.2.1
 License:           GPLv2 or later
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 Tags:              sqlite, database
@@ -90,6 +90,12 @@ Contributions are welcome through the [SQLite Database Integration repository on
 Yes. The plugin replaces the default MySQL-based database layer with an SQLite-backed implementation. WordPress continues to use the `wpdb` API, while queries are internally adapted to SQLite syntax and behavior.
 
 == Changelog ==
+
+= 3.2.1 =
+
+* Skip the database storage during `setup-config.php` ([#661](https://github.com/WordPress/sqlite-database-integration/pull/661))
+* Fix `LIKE BINARY` patterns with a literal `[` ([#570](https://github.com/WordPress/sqlite-database-integration/pull/570))
+* Skip unmatched rows in multi-table `DELETE` with outer `JOIN`s ([#621](https://github.com/WordPress/sqlite-database-integration/pull/621))
 
 = 3.2.0 =
 
