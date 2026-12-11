@@ -1594,7 +1594,10 @@ class WP_SQLite_Storage_Test extends WP_UnitTestCase {
 	private function assert_protected_directory( $directory ) {
 		clearstatcache( true, $directory );
 		$this->assertSame( 0700, fileperms( $directory ) & 0777 );
-		$this->assertSame( 'DENY FROM ALL', file_get_contents( $directory . '/.htaccess' ) );
+		$this->assertSame(
+			"<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule mod_access_compat.c>\nDeny from all\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n",
+			file_get_contents( $directory . '/.htaccess' )
+		);
 		$this->assertSame( 0600, fileperms( $directory . '/.htaccess' ) & 0777 );
 		$this->assertSame( '<?php // Silence is golden.', file_get_contents( $directory . '/index.php' ) );
 		$this->assertSame( 0600, fileperms( $directory . '/index.php' ) & 0777 );
