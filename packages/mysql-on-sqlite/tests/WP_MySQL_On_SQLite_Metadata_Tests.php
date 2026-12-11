@@ -2889,6 +2889,54 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 		$this->assertCount( 0, $result );
 	}
 
+	public function testInformationSchemaDropTableRemovesCheckConstraints(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT CHECK (id > 0), CONSTRAINT c CHECK (id < 10))' );
+		$this->assertQuery( 'CREATE TABLE t2 (id INT, CONSTRAINT c2 CHECK (id > 0))' );
+
+		$result = $this->assertQuery( 'SELECT * FROM information_schema.check_constraints' );
+		$this->assertCount( 3, $result );
+
+		$this->assertQuery( 'DROP TABLE t' );
+
+		$result = $this->assertQuery( 'SELECT CONSTRAINT_NAME FROM information_schema.check_constraints' );
+		$this->assertEquals( array( (object) array( 'CONSTRAINT_NAME' => 'c2' ) ), $result );
+
+		// Recreating the table reuses the same constraint names.
+		$this->assertQuery( 'CREATE TABLE t (id INT CHECK (id > 0), CONSTRAINT c CHECK (id < 10))' );
+
+		$result = $this->assertQuery( 'SELECT CONSTRAINT_NAME FROM information_schema.check_constraints ORDER BY CONSTRAINT_NAME' );
+		$this->assertEquals(
+			array(
+				(object) array( 'CONSTRAINT_NAME' => 'c' ),
+				(object) array( 'CONSTRAINT_NAME' => 'c2' ),
+				(object) array( 'CONSTRAINT_NAME' => 't_chk_1' ),
+			),
+			$result
+		);
+	}
+
+	public function testInformationSchemaDropTableRemovesForeignKeys(): void {
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE c (id INT, p_id INT, CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p (id))' );
+
+		$result = $this->assertQuery( 'SELECT * FROM information_schema.referential_constraints' );
+		$this->assertCount( 1, $result );
+
+		$this->assertQuery( 'DROP TABLE c' );
+
+		$result = $this->assertQuery( 'SELECT * FROM information_schema.referential_constraints' );
+		$this->assertCount( 0, $result );
+
+		$result = $this->assertQuery( "SELECT * FROM information_schema.key_column_usage WHERE table_name = 'c'" );
+		$this->assertCount( 0, $result );
+
+		// Recreating the table reuses the same constraint name.
+		$this->assertQuery( 'CREATE TABLE c (id INT, p_id INT, CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p (id))' );
+
+		$result = $this->assertQuery( 'SELECT CONSTRAINT_NAME FROM information_schema.referential_constraints' );
+		$this->assertEquals( array( (object) array( 'CONSTRAINT_NAME' => 'fk' ) ), $result );
+	}
+
 	private function getSqliteSchema(): array {
 		return $this->sqlite->query(
 			"SELECT 'main' AS db, type, name, tbl_name, sql FROM sqlite_master

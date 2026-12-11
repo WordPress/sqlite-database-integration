@@ -850,6 +850,43 @@ class WP_SQLite_Information_Schema_Builder {
 					'table_name'   => $table_name,
 				)
 			);
+
+			// CHECK_CONSTRAINTS has no table name, so it must be cleaned up
+			// before the TABLE_CONSTRAINTS rows that link it to the table.
+			$this->connection->query(
+				sprintf(
+					"DELETE FROM %s
+					WHERE constraint_schema = ?
+					AND constraint_name IN (
+						SELECT constraint_name
+						FROM %s
+						WHERE table_schema = ?
+						AND table_name = ?
+						AND constraint_type = 'CHECK'
+					)",
+					$this->connection->quote_identifier(
+						$this->get_table_name( $table_is_temporary, 'check_constraints' )
+					),
+					$this->connection->quote_identifier(
+						$this->get_table_name( $table_is_temporary, 'table_constraints' )
+					)
+				),
+				array( self::SAVED_DATABASE_NAME, self::SAVED_DATABASE_NAME, $table_name )
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'referential_constraints' ),
+				array(
+					'constraint_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'        => $table_name,
+				)
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'key_column_usage' ),
+				array(
+					'table_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'   => $table_name,
+				)
+			);
 			$this->delete_values(
 				$this->get_table_name( $table_is_temporary, 'table_constraints' ),
 				array(
@@ -3046,13 +3083,23 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @return string|null                The table constraint name.
 	 */
 	public function get_table_constraint_name( WP_Parser_Node $node, string $table_name ): ?string {
+		$check_constraint = $node->get_first_descendant_node( 'checkConstraint' );
+
 		$name_node = $node->get_first_child_node( 'constraintName' );
 		if ( null !== $name_node ) {
-			return $this->get_value( $name_node->get_first_child_node( 'identifier' ) );
+			$name = $this->get_value( $name_node->get_first_child_node( 'identifier' ) );
+
+			/*
+			 * MySQL requires CHECK constraint names to be unique per schema, but
+			 * MariaDB only per table, so a MariaDB dump can use one name in many
+			 * tables. When another table holds the name, generate a new one.
+			 */
+			if ( null === $check_constraint || ! $this->check_constraint_name_is_taken( $name, $table_name ) ) {
+				return $name;
+			}
 		}
 
-		$foreign_key      = $this->get_foreign_key_references( $node );
-		$check_constraint = $node->get_first_descendant_node( 'checkConstraint' );
+		$foreign_key = $this->get_foreign_key_references( $node );
 
 		// FOREIGN KEY and CHECK constraints without a name get a generated name.
 		if ( $foreign_key || $check_constraint ) {
@@ -3090,10 +3137,51 @@ class WP_SQLite_Information_Schema_Builder {
 					$last_name_index = (int) max( $last_name_index, (int) $last_part );
 				}
 			}
-			return $table_name . "_{$type}_" . ( $last_name_index + 1 );
+
+			do {
+				$last_name_index += 1;
+				$name             = $table_name . "_{$type}_" . $last_name_index;
+			} while ( $check_constraint && $this->check_constraint_name_is_taken( $name, $table_name ) );
+			return $name;
 		}
 
 		return null;
+	}
+
+	/**
+	 * Check whether a CHECK constraint name is held by a table other than the given one.
+	 *
+	 * A name without a table, left behind by an older version, counts as held.
+	 *
+	 * @param  string $name       The CHECK constraint name.
+	 * @param  string $table_name The table that wants to use the name.
+	 * @return bool               Whether the name is held by another table.
+	 */
+	private function check_constraint_name_is_taken( string $name, string $table_name ): bool {
+		$table_is_temporary = $this->temporary_table_exists( $table_name );
+		return (bool) $this->connection->query(
+			sprintf(
+				"SELECT 1
+				FROM %s cc
+				WHERE cc.constraint_schema = ?
+				AND cc.constraint_name = ?
+				AND NOT EXISTS (
+					SELECT 1
+					FROM %s tc
+					WHERE tc.constraint_schema = cc.constraint_schema
+					AND tc.constraint_name = cc.constraint_name
+					AND tc.table_name = ?
+					AND tc.constraint_type = 'CHECK'
+				)",
+				$this->connection->quote_identifier(
+					$this->get_table_name( $table_is_temporary, 'check_constraints' )
+				),
+				$this->connection->quote_identifier(
+					$this->get_table_name( $table_is_temporary, 'table_constraints' )
+				)
+			),
+			array( self::SAVED_DATABASE_NAME, $name, $table_name )
+		)->fetchColumn();
 	}
 
 	/**
