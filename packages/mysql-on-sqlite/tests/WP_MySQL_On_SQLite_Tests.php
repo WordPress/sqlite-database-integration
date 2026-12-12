@@ -526,6 +526,62 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * @dataProvider regexpNegatedSetDepthLimitCases
+	 */
+	public function testRegexpNegatedSetUsesNativeDepthLimit( $separator, $pattern, $match_type ) {
+		$this->iniSet( 'pcre.recursion_limit', '100' );
+		$subject   = implode( $separator, array_fill( 0, 100, 'item' ) );
+		$sql       = sprintf( "SELECT REGEXP_LIKE('%s', %s, '%s') AS r", $subject, $this->engine->quote( $pattern ), $match_type );
+		$modifiers = 'c' === $match_type ? 'uX' : 'iuX';
+
+		// Native matching can hit the depth limit when PHP runs without JIT.
+		if ( false === preg_match( "/(*ANY)$pattern/$modifiers", $subject ) ) {
+			$this->assertSame( PREG_RECURSION_LIMIT_ERROR, preg_last_error() );
+			$this->assertQueryError( $sql, 'Regular expression evaluation exceeded internal limits.' );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
+	public static function regexpNegatedSetDepthLimitCases() {
+		return array(
+			'case-sensitive letter' => array( 'x', '^[^x]+(x[^x]+)*$', 'c' ),
+			'comma, default case'   => array( ',', '^[^,]+(,[^,]+)*$', '' ),
+			'space, default case'   => array( ' ', '^[^ ]+( [^ ]+)*$', '' ),
+			'digit, default case'   => array( '0', '^[^0]+(0[^0]+)*$', '' ),
+			'escaped punctuation'   => array( '.', '^[^\.]+(\.[^\.]+)*$', '' ),
+			'escaped bracket'       => array( ']', '^[^\]x]+(\][^\]x]+)*$', '' ),
+			'letter range'          => array( 'a', '^[^a-d]+(a[^a-d]+)*$', '' ),
+			'letter pair'           => array( 'x', '^[^xy]+(x[^xy]+)*$', '' ),
+			'digit shorthand'       => array( '1', '^[^\d]+(1[^\d]+)*$', '' ),
+			'POSIX class'           => array( '1', '^[^[:digit:]]+(1[^[:digit:]]+)*$', '' ),
+			'letter then comma'     => array( ',', '^[^x,]+(,[^x,]+)*$', '' ),
+			'comma then letter'     => array( ',', '^[^,x]+(,[^,x]+)*$', '' ),
+			'punctuation pair'      => array( ',', '^[^,.]+(,[^,.]+)*$', '' ),
+			'punctuation and class' => array( '@', '^[^@\s]+(@[^@\s]+)*$', '' ),
+		);
+	}
+
+	public function testRegexpNegatedLetterUsesInterpreterDepthLimitOnOldPcre2() {
+		$this->iniSet( 'pcre.recursion_limit', '100' );
+		$subject = str_repeat( 'itemx', 100 );
+		$pattern = '^([^x]+x)+$';
+		$sql     = sprintf( "SELECT REGEXP_LIKE('%s', %s) AS r", $subject, $this->engine->quote( $pattern ) );
+
+		$prefix = PHP_VERSION_ID >= 70300 && version_compare( explode( ' ', PCRE_VERSION )[0], '10.40', '<' ) ? '(*NO_JIT)' : '';
+		if ( false === preg_match( "/$prefix(*ANY)$pattern/iuX", $subject ) ) {
+			$this->assertSame( PREG_RECURSION_LIMIT_ERROR, preg_last_error() );
+			$this->assertQueryError( $sql, 'Regular expression evaluation exceeded internal limits.' );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( '1', $this->last_result[0]->r );
+	}
+
 	public function testRegexpLimitWithoutJit() {
 		// Matching without JIT has a limit, too.
 		if ( PHP_VERSION_ID < 70300 ) {
@@ -1471,6 +1527,190 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 	}
 
 	/**
+	 * @dataProvider regexpHyphenAfterShorthandCases
+	 */
+	public function testRegexpHyphenAfterShorthand( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpHyphenAfterShorthandCases() {
+		return array(
+			'full email pattern'        => array( "REGEXP_LIKE('first.last-x@my-site.example.com', '^[\\\\w-\\\\.]+@([\\\\w-]+\\\\.)+[\\\\w-]{2,4}\$')", '1' ),
+			'email pattern, operator'   => array( "'a@b.co' REGEXP '^[\\\\w-\\\\.]+@'", '1' ),
+			'email pattern'             => array( "REGEXP_LIKE('foo-bar@example.com', '^[\\\\w-.]+@[\\\\w-]+\\\\.\\\\w+\$')", '1' ),
+			'email, trailing hyphen'    => array( "REGEXP_LIKE('a.b@my-site.org', '^[\\\\w-.]+@[a-z0-9-]+\\\\.[a-z]+\$')", '1' ),
+			'negated trailing hyphen'   => array( "REGEXP_LIKE('a-', '^[\\\\w-.][^a-z-]\$')", '0' ),
+			'literal backslash and N'   => array( "REGEXP_LIKE('a\\\\N', '^[\\\\w-.]\\\\\\\\N\$')", '1' ),
+			'noncapturing group'        => array( "REGEXP_LIKE('abc', '^(?:[\\\\w-.]+)\$')", '1' ),
+			'escaped parentheses'       => array( "REGEXP_LIKE('(a)', '^\\\\([\\\\w-.]\\\\)\$')", '1' ),
+			'anchors and tab escape'    => array( "REGEXP_LIKE('a\t', '\\\\A[\\\\w-.]\\\\t\\\\z')", '1' ),
+			'exact count'               => array( "REGEXP_LIKE('a-', '^[\\\\w-.]{2}\$')", '1' ),
+			'open count'                => array( "REGEXP_LIKE('a-.', '^[\\\\w-.]{2,}\$')", '1' ),
+			'escaped braces'            => array( "REGEXP_LIKE('a{user}', '^[\\\\w-.]\\\\{user\\\\}\$')", '1' ),
+			// PCRE matches ² with \w and excludes U+200C. ICU gives the opposite results.
+			'superscript in slug'       => array( "REGEXP_LIKE('²', '^[\\\\w-.]+\$')", '1' ),
+			'join control in slug'      => array( "REGEXP_LIKE('a\u{200C}b', '^[\\\\w-.]+\$')", '0' ),
+			'slug pattern'              => array( "REGEXP_LIKE('a1', '^[a-z\\\\d-_]+\$')", '1' ),
+
+			// A hyphen after a shorthand class matches itself.
+			'\\d, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\d-x]\$')", '1' ),
+			'\\d, shorthand'            => array( "REGEXP_LIKE('5', '^[\\\\d-x]\$')", '1' ),
+			'\\d, last character'       => array( "REGEXP_LIKE('x', '^[\\\\d-x]\$')", '1' ),
+			'\\d, past last character'  => array( "REGEXP_LIKE('y', '^[\\\\d-x]\$')", '0' ),
+			'\\D, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\D-1]\$')", '1' ),
+			'\\D, last character'       => array( "REGEXP_LIKE('1', '^[\\\\D-1]\$')", '1' ),
+			'\\D, other digit'          => array( "REGEXP_LIKE('2', '^[\\\\D-1]\$')", '0' ),
+			'\\s, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\s-x]\$')", '1' ),
+			'\\s, other letter'         => array( "REGEXP_LIKE('a', '^[\\\\s-x]\$')", '0' ),
+			'\\S, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\S-x]\$')", '1' ),
+			'\\S, space'                => array( "REGEXP_LIKE(' ', '^[\\\\S-x]\$')", '0' ),
+			'\\w, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\w-.]\$')", '1' ),
+			'\\w, dot'                  => array( "REGEXP_LIKE('.', '^[\\\\w-.]\$')", '1' ),
+			'\\W, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\W-x]\$')", '1' ),
+			'\\W, other letter'         => array( "REGEXP_LIKE('y', '^[\\\\W-x]\$')", '0' ),
+			'\\h, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\h-x]\$')", '1' ),
+			'\\H, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\H-x]\$')", '1' ),
+			'\\v, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\v-x]\$')", '1' ),
+			'\\V, hyphen'               => array( "REGEXP_LIKE('-', '^[\\\\V-x]\$')", '1' ),
+			'last in the set'           => array( "REGEXP_LIKE('-', '^[\\\\w-]\$')", '1' ),
+			'before a shorthand'        => array( "REGEXP_LIKE('-', '^[\\\\w-\\\\d]\$')", '1' ),
+			'before an escape, hyphen'  => array( "REGEXP_LIKE('-', '^[\\\\w-\\\\]]\$')", '1' ),
+			'before an escape, bracket' => array( "REGEXP_LIKE(']', '^[\\\\w-\\\\]]\$')", '1' ),
+			'before a range, hyphen'    => array( "REGEXP_LIKE('-', '^[\\\\d-a-c]\$')", '1' ),
+			'before a range, in range'  => array( "REGEXP_LIKE('b', '^[\\\\d-a-c]\$')", '1' ),
+			'before a range, past it'   => array( "REGEXP_LIKE('e', '^[\\\\d-a-c]\$')", '0' ),
+
+			'outside of a set'          => array( "REGEXP_LIKE('1-2', '^\\\\d-\\\\d\$')", '1' ),
+			'with a quantifier'         => array( "REGEXP_LIKE('1--', '^\\\\d-{2}\$')", '1' ),
+
+			// An escaped character can start a range.
+			'escaped backslash, range'  => array( "REGEXP_LIKE('a', '^[\\\\\\\\-a]\$')", '1' ),
+			'escaped backslash, past'   => array( "REGEXP_LIKE('Z', '^[\\\\\\\\-a]\$')", '0' ),
+			'control escape, range'     => array( "REGEXP_LIKE('a', '^[\\\\t-x]\$')", '1' ),
+			'control backslash, range'  => array( "REGEXP_LIKE('m', '^[\\\\c\\\\d-z]\$')", '1' ),
+			'control backslash, hyphen' => array( "REGEXP_LIKE('-', '^[\\\\c\\\\d-z]\$')", '0' ),
+			'literal letter after it'   => array( "REGEXP_LIKE('\\\\d-x', '^\\\\\\\\d-x\$')", '1' ),
+			'quoted shorthand'          => array( "REGEXP_LIKE('\\\\w-', '^\\\\Q\\\\w-\\\\E\$')", '1' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpSetSyntaxAfterShorthandCases
+	 */
+	public function testRegexpSetSyntaxAfterShorthand( $subject, $pattern ) {
+		// These patterns fall outside the hyphen rewrite.
+		$sql = sprintf( 'SELECT REGEXP_LIKE(%s, %s) AS r', $this->engine->quote( $subject ), $this->engine->quote( $pattern ) );
+		if ( PHP_VERSION_ID < 70300 ) {
+			// PCRE 8 matches these subjects even when MySQL rejects the pattern or finds no match.
+			$this->assertQuery( $sql );
+			$this->assertSame( '1', $this->last_result[0]->r );
+			return;
+		}
+		$this->assertQueryError( $sql, "Invalid regular expression: $pattern." );
+	}
+
+	public static function regexpSetSyntaxAfterShorthandCases() {
+		return array(
+			'trailing double hyphen'        => array( '-', '^[\w--]$' ),
+			'set difference'                => array( '.', '^[\w--x]$' ),
+			'nested set'                    => array( '5]', '^[\d-[5]]$' ),
+			'hyphen before intersection'    => array( 'a', '^[\w-x&&\d]$' ),
+			'hyphen after intersection'     => array( 'a', '^[\d&&\w-x]$' ),
+			'hyphen in nested set'          => array( '-]', '^[a&&[\w-x]]$' ),
+			'POSIX class intersection'      => array( 'a', '^[\d-x[:alpha:]&[:digit:]]$' ),
+			'malformed count'               => array( 'a{user}', '^[\w-.]{user}$' ),
+			'unclosed count'                => array( 'a{2', '^[\w-.]{2$' ),
+			'counted lookahead'             => array( 'ax', '^[\w-.](?=x){2}x$' ),
+			'Python-style named group'      => array( 'abc', '^(?P<slug>[\w-.]+)$' ),
+			'PCRE ungreedy option'          => array( 'abc', '^(?U)[\w-.]+$' ),
+			'count without minimum'         => array( 'a{,2}', '^[\w-.]{,2}$' ),
+			// MySQL matches the literal # here. A raw # disables the rewrite.
+			'raw hash'                      => array( '#a', '^#[\w-.]$' ),
+			'hash inside extended comment'  => array( 'a-', '(?x)^[\w-.]{2}(?#a#)$' ),
+			'bare named character escape'   => array( 'ab', '^[\w-.]\N$' ),
+			'property after set'            => array( '-x', '^[\w-.]\p{Xan}$' ),
+			'negated property before set'   => array( '!-', '^\P{Xan}[\w-.]$' ),
+			'Unicode property intersection' => array( '5', '^[\w-.\p{L}&[:alpha:]]$' ),
+			'extended mode, spaced hyphens' => array( '-', '(?x)^[\w- -a]$' ),
+			'stray end quote'               => array( 'x-', '^\Ex[\w-.]$' ),
+		);
+	}
+
+	/**
+	 * @dataProvider regexpNegatedSetOfOneLetterCases
+	 */
+	public function testRegexpNegatedSetOfOneLetter( $sql, $expected ) {
+		$this->assertQuery( "SELECT $sql AS r" );
+		$this->assertSame( $expected, $this->last_result[0]->r );
+	}
+
+	public static function regexpNegatedSetOfOneLetterCases() {
+		return array(
+			// Check the bytes so a partial UTF-8 character is visible on failure.
+			'one match'          => array( "HEX(REGEXP_REPLACE('日本s', '[^s]', '-', 1, 1))", '2DE69CAC73' ),
+			'all matches'        => array( "REGEXP_REPLACE('日本s', '[^s]', '-')", '--s' ),
+			'REGEXP_SUBSTR'      => array( "REGEXP_SUBSTR('日本', '[^s]')", '日' ),
+			'REGEXP_INSTR'       => array( "REGEXP_INSTR('s日', '[^s]', 1, 1, 1)", '3' ),
+			'anchored'           => array( "REGEXP_LIKE('日', '^[^s]\$')", '1' ),
+			'operator'           => array( "'日' REGEXP '^[^s]\$'", '1' ),
+			// MySQL 8.4 rejects a binary pattern with a text subject.
+			'binary, inline UTF' => array( "'日' REGEXP BINARY '(*UTF)(?i)^[^s]\$'", '1' ),
+			'binary, byte mode'  => array( "'日' REGEXP BINARY '(?i)^[^s]\$'", '0' ),
+			'punctuation'        => array( "REGEXP_REPLACE('日本,', '[^,]', '-')", '--,' ),
+			'between characters' => array( "REGEXP_LIKE('a日b', 'a[^s]b')", '1' ),
+			'with a count'       => array( "REGEXP_REPLACE('日本', '[^s]{2}', '-')", '-' ),
+			'uppercase'          => array( "REGEXP_REPLACE('日S', '[^S]', '-')", '-S' ),
+			'Greek letter'       => array( "REGEXP_REPLACE('日σ', '[^σ]', '-')", '-σ' ),
+			'three-byte letter'  => array( "REGEXP_REPLACE('日ṡ', '[^ṡ]', '-')", '-ṡ' ),
+			'other cases'        => array( "REGEXP_REPLACE('sSſx', '[^s]', '-')", 'sSſ-' ),
+			'other cases, Greek' => array( "REGEXP_REPLACE('σςΣx', '[^σ]', '-')", 'σςΣ-' ),
+			'case-sensitive'     => array( "REGEXP_REPLACE('sSx', '[^s]', '-', 1, 0, 'c')", 's--' ),
+			'quoted'             => array( "REGEXP_LIKE('[^s]', '^\\\\Q[^s]\\\\E\$')", '1' ),
+			'control then quote' => array( "REGEXP_LIKE('\x1C[^s]', '^\\\\c\\\\\\\\Q[^s]\\\\E\$')", '1' ),
+			'extra quoted s'     => array( "REGEXP_LIKE('\x1C[^ss]', '^\\\\c\\\\\\\\Q[^s]\\\\E\$')", '0' ),
+		);
+	}
+
+	/**
+	 * @requires PHP >= 7.3
+	 * @dataProvider regexpNegatedSetOnPcre2Cases
+	 */
+	public function testRegexpNegatedSetOnPcre2( $pattern, $match_type, $min_pcre_version = null ) {
+		$quoted_pattern = $this->engine->quote( $pattern );
+		$match_type     = $this->engine->quote( $match_type );
+		$sql            = "SELECT HEX(REGEXP_SUBSTR('日', $quoted_pattern, 1, 1, $match_type)) AS r,
+		                          REGEXP_REPLACE('日', $quoted_pattern, '-', 1, 1, $match_type) AS replaced";
+
+		if ( null !== $min_pcre_version && version_compare( explode( ' ', PCRE_VERSION )[0], $min_pcre_version, '<' ) ) {
+			$this->assertQueryError( $sql, "Invalid regular expression: $pattern." );
+			return;
+		}
+
+		$this->assertQuery( $sql );
+		$this->assertSame( 'E697A5', $this->last_result[0]->r );
+		$this->assertSame( '-', $this->last_result[0]->replaced );
+	}
+
+	public static function regexpNegatedSetOnPcre2Cases() {
+		return array(
+			'empty quote before caret' => array( '[\Q\E^s]', '' ),
+			'space before caret'       => array( '(?xx)[ ^s]', '' ),
+			// PCRE ignores a stray "\E". MySQL 8.4 finds no match for these two patterns.
+			'end quote before caret'   => array( '[\E^s]', '' ),
+			'mixed before caret'       => array( "(?xx)[\\E \t\\Q\\E^s]", '' ),
+			'quote inside a comment'   => array( "(?x)#\\Q\n[^s]", '' ),
+			'hex escape'               => array( '[^\x73]', '' ),
+			'range at a word boundary' => array( '[^s-s]\b', '' ),
+			'combined inline options'  => array( '(?mi:[^s-s])', 'ic' ),
+			'inline case folding'      => array( '(?i:[^s-s])', 'c' ),
+			'case-sensitive multibyte' => array( '[^s]', 'c' ),
+			// PCRE2 added this inline option reset in 10.32. MySQL 8.4 rejects it.
+			'reset and enable folding' => array( '(?^i:[^s-s])', 'c', '10.32' ),
+		);
+	}
+
+	/**
 	 * @dataProvider regexpBigIntegerCases
 	 */
 	public function testRegexpBigIntegerOperands( $sql, $expected ) {
@@ -1715,6 +1955,127 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$rows = $this->query( 'SELECT option_name FROM _dates' );
 		$this->assertCount( 1, $rows );
 		$this->assertSame( 'b', $rows[0]->option_name );
+	}
+
+	public function testCharsetIntroducers(): void {
+		$result = $this->assertQuery(
+			"SELECT
+				_binary 'abc' AS binary_string,
+				HEX(_binary 'a\\0b') AS binary_nul,
+				_utf8mb4 'abc' AS utf8mb4_string,
+				_utf8mb4 'abc' = 'abc' AS utf8mb4_comparison,
+				_utf8mb4 0x616263 AS utf8mb4_hex,
+				HEX(_binary 0x00ff) AS binary_hex,
+				_latin1 b'01100001' AS latin1_bits"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'binary_string'      => 'abc',
+					'binary_nul'         => '610062',
+					'utf8mb4_string'     => 'abc',
+					'utf8mb4_comparison' => '1',
+					'utf8mb4_hex'        => 'abc',
+					'binary_hex'         => '00FF',
+					'latin1_bits'        => 'a',
+				),
+			),
+			$result
+		);
+
+		// A "_binary" string keeps all its bytes when saved to a binary column.
+		$this->assertQuery( 'CREATE TABLE t (id INT, b BLOB, vb VARBINARY(10), s VARCHAR(10))' );
+		$this->assertQuery( "INSERT INTO t VALUES (1, _binary '\\0', _binary 'a\\0b', _utf8mb4 'abc')" );
+		$this->assertQuery( "INSERT INTO t VALUES (2, _binary '\x01', _binary '', _utf8mb4 '')" );
+		$result = $this->assertQuery( 'SELECT id, HEX(b) AS b, HEX(vb) AS vb, s FROM t ORDER BY id' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id' => '1',
+					'b'  => '00',
+					'vb' => '610062',
+					's'  => 'abc',
+				),
+				(object) array(
+					'id' => '2',
+					'b'  => '01',
+					'vb' => '',
+					's'  => '',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testRejectInvalidBytesInUtf8HexLiterals(): void {
+		$result = $this->assertQuery( 'SELECT _utf8mb4 0xC3A9 AS utf8mb4, HEX(_binary 0xE9) AS bin, HEX(_latin1 0xE9) AS latin1' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'utf8mb4' => 'é',
+					'bin'     => 'E9',
+					'latin1'  => 'E9',
+				),
+			),
+			$result
+		);
+
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0xE9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
+		$this->assertQueryError(
+			"SELECT _utf8mb4 b'0100000111101001010000100100001101000100'",
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E94243'"
+		);
+		$this->assertQueryError(
+			'SELECT _utf8 0xF09F9982',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb3 character string: 'F09F99'"
+		);
+
+		$exception = null;
+		try {
+			$this->query( 'SELECT _utf8mb4 0xE9' );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+		$this->assertSame( array( 'HY000', 1300, "Invalid utf8mb4 character string: 'E9'" ), $exception->errorInfo );
+
+		// Large literals are checked within the PCRE limits.
+		$valid = str_repeat( "\xF0\x9F\x99\x82", 1000000 );
+		$this->assertSame( $valid, $this->assertQuery( 'SELECT _utf8mb4 0x' . bin2hex( $valid ) . ' AS v' )[0]->v );
+		$this->assertQueryError(
+			'SELECT _utf8mb4 0x' . bin2hex( $valid ) . 'E9',
+			"SQLSTATE[HY000]: General error: 1300 Invalid utf8mb4 character string: 'E9'"
+		);
+	}
+
+	public function testTextLiteralColumnNamesSkipLeadingNonPrintableBytes(): void {
+		$this->assertQuery( "SELECT ' a', '\\t\\nb c', '\\0 \\0d\\0e', ' ', _binary ' \x80f'" );
+		$this->assertSame( array( 'a', 'b c', 'd', '', 'f' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+
+		$result = $this->assertQuery( "SELECT HEX(d.a) AS a FROM (SELECT _binary '\\0a' 'b') d" );
+		$this->assertSame( '006162', $result[0]->a );
+	}
+
+	public function testAdjacentStringLiterals(): void {
+		$result = $this->assertQuery( "SELECT 'a' 'b' 'c' AS plain, N'a' 'b' AS national, HEX(_binary 'a' '\\0') AS binary_string" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'plain'         => 'abc',
+					'national'      => 'ab',
+					'binary_string' => '6100',
+				),
+			),
+			$result
+		);
+
+		// MySQL names the column after the first string, without its introducer.
+		$this->assertQuery( "SELECT 'a' 'b', _utf8mb4 'c' 'd'" );
+		$this->assertSame( array( 'a', 'c' ), array_column( $this->getLastColumnMeta(), 'name' ) );
+		$result = $this->assertQuery( "SELECT a FROM (SELECT 'a' 'b') AS t" );
+		$this->assertSame( 'ab', $result[0]->a );
 	}
 
 	public function testCastAsBinary() {
@@ -2732,6 +3093,129 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( 'SELECT maintenance FROM _tmp_bit_defaults' );
 		$results = $this->last_result;
 		$this->assertEquals( array( (object) array( 'maintenance' => '5' ) ), $results );
+	}
+
+	/**
+	 * @dataProvider sqlModesForBitValues
+	 */
+	public function testSaveBinaryStringsToBitColumns( string $sql_mode ): void {
+		$this->assertQuery( "SET sql_mode = '$sql_mode'" );
+		$this->assertQuery( 'CREATE TABLE t (id INT, b BIT(16))' );
+		$this->assertQuery(
+			"INSERT INTO t (id, b) VALUES
+				(1, b'101'),
+				(2, 0x0102),
+				(3, _binary '\x01'),
+				(4, _binary '\\0'),
+				(5, x''),
+				(6, 7),
+				(7, NULL)"
+		);
+		$this->assertQuery( "UPDATE t SET b = b'11' WHERE id = 6" );
+		$this->assertQuery( 'INSERT INTO t (id, b) SELECT 8, 0x00ff00 FROM t WHERE id = 1' );
+
+		$result = $this->assertQuery( 'SELECT id, b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame(
+			array( '5', '258', '1', '0', '0', '3', null, '65280' ),
+			array_column( $result, 'b' )
+		);
+	}
+
+	public static function sqlModesForBitValues(): array {
+		return array(
+			'non-strict mode' => array( 'NO_AUTO_VALUE_ON_ZERO' ),
+			'strict mode'     => array( 'STRICT_TRANS_TABLES' ),
+		);
+	}
+
+	public function testSaveMysqldumpRowWithBitColumns(): void {
+		// A row of the Ninja Forms "nf3_forms" table, as mysqldump writes it.
+		$this->assertQuery( "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'" );
+		$this->assertQuery(
+			'CREATE TABLE `wp_nf3_forms` (
+				`id` int NOT NULL AUTO_INCREMENT,
+				`title` longtext,
+				`key` longtext,
+				`created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+				`updated_at` datetime DEFAULT NULL,
+				`views` int DEFAULT NULL,
+				`subs` int DEFAULT NULL,
+				`form_title` longtext,
+				`default_label_pos` varchar(15),
+				`show_title` bit(1),
+				`clear_complete` bit(1),
+				`hide_complete` bit(1),
+				`logged_in` bit(1),
+				`seq_num` int,
+				PRIMARY KEY (`id`)
+			)'
+		);
+		$this->assertQuery(
+			"INSERT INTO `wp_nf3_forms` VALUES (1,'Contact Me','','2016-08-24 16:39:20',NULL,NULL,NULL,'Contact Me','above',_binary '\x01',_binary '\x01',_binary '\x01',_binary '\\0',6)"
+		);
+
+		$result = $this->assertQuery( 'SELECT show_title + 0 AS show_title, logged_in + 0 AS logged_in FROM `wp_nf3_forms`' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'show_title' => '1',
+					'logged_in'  => '0',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testRejectBinaryStringsOfMoreThan64BitsInBitColumns(): void {
+		$this->assertQuery( 'CREATE TABLE t (b BIT(64))' );
+
+		// Leading zero bytes of a binary string are ignored.
+		$this->assertQuery( "INSERT INTO t VALUES (_binary '\\0\x7f\xff\xff\xff\xff\xff\xff\xff')" );
+		$this->assertSame( '9223372036854775807', $this->assertQuery( 'SELECT b + 0 AS b FROM t' )[0]->b );
+
+		$this->assertQueryError(
+			"INSERT INTO t VALUES (_binary '\x01\xff\xff\xff\xff\xff\xff\xff\xff')",
+			'Data too long for a BIT column.'
+		);
+	}
+
+	public function testRejectBitValuesThatUseThe64thBit(): void {
+		$this->assertQuery( 'CREATE TABLE t (b BIT(64))' );
+		$this->assertQuery( 'INSERT INTO t VALUES (0x7FFFFFFFFFFFFFFF)' );
+		$this->assertSame( '9223372036854775807', $this->assertQuery( 'SELECT b + 0 AS b FROM t' )[0]->b );
+
+		foreach ( array( '0x8000000000000000', '0x8000000000000001', '0xFFFFFFFFFFFFFFFF' ) as $value ) {
+			$this->assertQueryError(
+				"INSERT INTO t VALUES ($value)",
+				'BIT values that use the 64th bit are not supported.'
+			);
+		}
+	}
+
+	public function testEvaluateBitValuesForEachUpdatedRow(): void {
+		$calls    = 0;
+		$callback = static function () use ( &$calls ) {
+			return ++$calls;
+		};
+		if ( $this->sqlite instanceof Pdo\Sqlite ) {
+			$this->sqlite->createFunction( 'bit_test_counter', $callback, 0 );
+		} else {
+			$this->sqlite->sqliteCreateFunction( 'bit_test_counter', $callback, 0 );
+		}
+
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, b BIT(8))' );
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)' );
+
+		$this->assertQuery( 'UPDATE t SET b = bit_test_counter()' );
+		$this->assertSame( 3, $calls );
+		$result = $this->assertQuery( 'SELECT b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame( array( '1', '2', '3' ), array_column( $result, 'b' ) );
+
+		$calls = 0;
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 0), (2, 0), (3, 0) ON DUPLICATE KEY UPDATE b = bit_test_counter()' );
+		$this->assertSame( 3, $calls );
+		$result = $this->assertQuery( 'SELECT b + 0 AS b FROM t ORDER BY id' );
+		$this->assertSame( array( '1', '2', '3' ), array_column( $result, 'b' ) );
 	}
 
 	public function testSelectIndexHintForce() {
@@ -7699,6 +8183,76 @@ QUERY
 		);
 	}
 
+	/**
+	 * @dataProvider multiTableDeletesWithUnmatchedRows
+	 */
+	public function testMultiTableDeleteSkipsUnmatchedRows( string $delete ): void {
+		if ( false !== strpos( $delete, 'RIGHT JOIN' ) && version_compare( $this->engine->get_sqlite_version(), '3.39.0', '<' ) ) {
+			$this->markTestSkipped( 'SQLite versions before 3.39.0 do not support RIGHT JOIN.' );
+		}
+
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY, type TEXT)' );
+		$this->assertQuery( 'CREATE TABLE pm (id INT PRIMARY KEY, post_id INT)' );
+		$this->assertQuery( "INSERT INTO p VALUES (1, 'revision'), (2, 'revision'), (3, 'post')" );
+		$this->assertQuery( 'INSERT INTO pm VALUES (1, 1), (2, 1), (3, 3)' );
+
+		// Post 1 matches metadata with ROWID 0. Post 2 has no matching metadata.
+		$this->sqlite->exec( 'UPDATE pm SET rowid = 0 WHERE id = 1' );
+		$this->assertSame( 4, $this->assertQuery( $delete ) );
+
+		$result = $this->assertQuery( 'SELECT id FROM p ORDER BY id' );
+		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
+		$result = $this->assertQuery( 'SELECT id FROM pm ORDER BY id' );
+		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
+	}
+
+	public static function multiTableDeletesWithUnmatchedRows(): array {
+		return array(
+			'LEFT JOIN'  => array( "DELETE p, pm FROM p LEFT JOIN pm ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+			'USING'      => array( "DELETE FROM p, pm USING p LEFT JOIN pm ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+			'RIGHT JOIN' => array( "DELETE pm, p FROM pm RIGHT JOIN p ON pm.post_id = p.id WHERE p.type = 'revision'" ),
+		);
+	}
+
+	public function testMultiTableDeleteWithLeftJoinAndNoMatchesInJoinedTable(): void {
+		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE pm (id INT PRIMARY KEY, post_id INT)' );
+		$this->assertQuery( 'INSERT INTO p VALUES (1), (2), (3)' );
+		$this->assertQuery( 'INSERT INTO pm VALUES (1, 3)' );
+
+		// Only the joined table is a target, and it has no matching rows.
+		$result = $this->assertQuery( 'DELETE pm FROM p LEFT JOIN pm ON pm.post_id = p.id WHERE p.id < 3' );
+		$this->assertSame( 0, $result );
+
+		// Both tables are targets, and the joined table has no matching rows.
+		$result = $this->assertQuery( 'DELETE p, pm FROM p LEFT JOIN pm ON pm.post_id = p.id WHERE p.id < 3' );
+		$this->assertSame( 2, $result );
+
+		$result = $this->assertQuery( 'SELECT id FROM p ORDER BY id' );
+		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
+		$result = $this->assertQuery( 'SELECT id FROM pm ORDER BY id' );
+		$this->assertSame( array( '1' ), array_column( $result, 'id' ) );
+	}
+
+	public function testMultiTableDeleteWithNoMatchesInMiddleTable(): void {
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE c (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1), (2), (3)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (3)' );
+		$this->assertQuery( 'INSERT INTO c VALUES (1), (2), (3)' );
+
+		$result = $this->assertQuery(
+			'DELETE a, b, c FROM a LEFT JOIN b ON b.id = a.id LEFT JOIN c ON c.id = a.id WHERE a.id < 3'
+		);
+		$this->assertSame( 4, $result );
+
+		foreach ( array( 'a', 'b', 'c' ) as $table ) {
+			$result = $this->assertQuery( "SELECT id FROM $table ORDER BY id" );
+			$this->assertSame( array( '3' ), array_column( $result, 'id' ), $table );
+		}
+	}
+
 	public function testDeleteReturnsZeroAffectedRowsWhenNoMatchingRows() {
 		$this->assertQuery( 'CREATE TABLE t (id INT)' );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
@@ -8268,8 +8822,32 @@ QUERY
 			'wildcards with bytes' => array( "\xff%_\xfe", "\xff*?\xfe" ),
 			'escaped wildcards'    => array( "\xff\\%\\_", "\xff%_" ),
 			'escaped backslash'    => array( "\xff\\\\", "\xff\\" ),
-			'GLOB metacharacters'  => array( "\xff*?]", "\xff[*][?][]]" ),
+			'GLOB metacharacters'  => array( "\xff*?[]", "\xff[*][?][[][]]" ),
+			'leading escaped \\'   => array( '\\\\%\\\\_', '\\*\\?' ),
+			'escaped \\ and %'     => array( '\\\\\\%', '\\%' ),
+			'adjacent wildcards'   => array( '%%__', '**??' ),
+			'escaped GLOB chars'   => array( '\\*\\?\\[\\]', '[*][?][[][]]' ),
+			'trailing backslash'   => array( 'a\\', 'a\\' ),
 		);
+	}
+
+	public function testLikePatternConvertsLongPatterns(): void {
+		$functions = new WP_SQLite_PDO_User_Defined_Functions();
+		$pattern   = str_repeat( '\\\\', 1000 ) . str_repeat( 'a', 1000 ) . '%';
+		$expected  = str_repeat( '\\', 1000 ) . str_repeat( 'a', 1000 ) . '*';
+
+		// A low backtracking limit makes a backtracking regex conversion fail.
+		$backtrack_limit = ini_set( 'pcre.backtrack_limit', '1000' );
+		try {
+			$this->assertSame( $expected, $functions->_helper_like_to_glob_pattern( $pattern ) );
+		} finally {
+			ini_set( 'pcre.backtrack_limit', $backtrack_limit );
+		}
+	}
+
+	public function testLikeBinaryWithNumericPatterns(): void {
+		$this->assertSame( '1', $this->engine->query( "SELECT '123' LIKE BINARY 123" )->fetchColumn() );
+		$this->assertSame( '1', $this->engine->query( "SELECT '12.5' LIKE BINARY 12.5" )->fetchColumn() );
 	}
 
 	/**
@@ -8295,6 +8873,38 @@ QUERY
 			'escaped wildcards' => array( "\xff%_", "\xff\\%\\_", '1' ),
 			'escaped newline'   => array( "\n", "\\\n", '1' ),
 			'escaped Unicode'   => array( '©🙂', '\\©\\🙂', '1' ),
+			'literal brackets'  => array( 'a[b]', 'a[b]', '1' ),
+			'bracket class ab]' => array( 'ab]', 'a[b]', '0' ),
+			'bracket class a[]' => array( 'a[]', 'a[b]', '0' ),
+			'unmatched bracket' => array( 'a[bc', 'a[bc', '1' ),
+			'escaped bracket'   => array( 'a[b]', 'a\\[b]', '1' ),
+			'bracket and %'     => array( 'a[xyz]', 'a[%]', '1' ),
+			'bracket and _'     => array( 'a[x]', 'a[_]', '1' ),
+			'bracket _ miss'    => array( 'ax', 'a[_]', '0' ),
+			'2 \ and %'         => array( '\\tail', '\\\\%', '1' ),
+			'2 \ and % miss'    => array( '%', '\\\\%', '0' ),
+			'1 \ and %'         => array( '%', '\\%', '1' ),
+			'1 \ and % miss'    => array( 'x', '\\%', '0' ),
+			'3 \ and %'         => array( '\\%', '\\\\\\%', '1' ),
+			'3 \ and % miss'    => array( '\\x', '\\\\\\%', '0' ),
+			'4 \ and %'         => array( '\\\\x', '\\\\\\\\%', '1' ),
+			'a, 2 \ and %'      => array( 'a\\tail', 'a\\\\%', '1' ),
+			'a, 1 \ and % miss' => array( 'ax', 'a\\%', '0' ),
+			'2 \ and _'         => array( '\\x', '\\\\_', '1' ),
+			'1 \ and _ miss'    => array( 'x', '\\_', '0' ),
+			'3 \ and _'         => array( '\\_', '\\\\\\_', '1' ),
+			'3 \ and _ miss'    => array( '\\x', '\\\\\\_', '0' ),
+			'a, 2 \ and _'      => array( 'a\\x', 'a\\\\_', '1' ),
+			'a, 1 \ and _ miss' => array( 'ax', 'a\\_', '0' ),
+			'adjacent %'        => array( 'ab', '%%', '1' ),
+			'adjacent _'        => array( 'ab', '__', '1' ),
+			'adjacent _ miss'   => array( 'abc', '__', '0' ),
+			'2 \ and adjacent'  => array( '\\ab', '\\\\__', '1' ),
+			'long escaped run'  => array(
+				'a' . str_repeat( '\\', 1000 ) . 'tail',
+				'a' . str_repeat( '\\\\', 1000 ) . '%%',
+				'1',
+			),
 			'null pattern'      => array( 'x', null, null ),
 			'null value'        => array( null, 'x', null ),
 		);

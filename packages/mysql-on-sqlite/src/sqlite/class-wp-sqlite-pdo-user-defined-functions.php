@@ -91,6 +91,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
+		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
 	);
 
 	/**
@@ -1174,44 +1175,64 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			return null;
 		}
 
-		/*
-		 * 1. Escape characters that have special meaning in GLOB patterns.
-		 *
-		 * We need to:
-		 *  1. Escape "]" as "[]]" to avoid interpreting "[...]" as a character class.
-		 *  2. Escape "*" as "[*]" (must be after 1 to avoid being escaped).
-		 *  3. Escape "?" as "[?]" (must be after 1 to avoid being escaped).
-		 */
-		$pattern = str_replace( ']', '[]]', $pattern );
-		$pattern = str_replace( '*', '[*]', $pattern );
-		$pattern = str_replace( '?', '[?]', $pattern );
+		$pattern = (string) $pattern;
+		$length  = strlen( $pattern );
+		$glob    = '';
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $pattern[ $i ];
+
+			// Translate LIKE wildcards to their GLOB equivalents.
+			if ( '%' === $char ) {
+				$glob .= '*';
+				continue;
+			} elseif ( '_' === $char ) {
+				$glob .= '?';
+				continue;
+			}
+
+			// A backslash escapes any byte, including bytes in multi-byte characters.
+			// For example, "\%" matches "%", "\x" matches "x", and "\©" matches "©".
+			// A backslash at the end of the pattern matches itself.
+			if ( '\\' === $char && $i + 1 < $length ) {
+				$char = $pattern[ ++$i ];
+			}
+
+			// Wrap GLOB metacharacters in brackets so they match literally.
+			$glob .= str_contains( '[]*?', $char ) ? '[' . $char . ']' : $char;
+		}
+		return $glob;
+	}
+
+	/**
+	 * A helper to convert a binary string to the value of a BIT column.
+	 *
+	 * The value is the integer that the bytes represent in big-endian order,
+	 * as a decimal string. PDO SQLite in PHP < 8.4 truncates integers returned
+	 * from user-defined functions to 32 bits, and a string avoids that.
+	 *
+	 * @param string|null $value The binary string.
+	 * @return string|null       The BIT value.
+	 * @throws Exception         When the value has more than 63 bits.
+	 */
+	public function _helper_binary_to_bit_value( $value ) {
+		if ( null === $value ) {
+			return null;
+		}
+
+		$bytes = ltrim( $value, "\0" );
+		if ( strlen( $bytes ) > 8 ) {
+			throw new Exception( 'Data too long for a BIT column.' );
+		}
 
 		/*
-		 * 2. Convert LIKE wildcards to GLOB wildcards ("%" -> "*", "_" -> "?").
-		 *
-		 * We need to convert them only when they don't follow any backslashes,
-		 * or when they follow an even number of backslashes (as "\\" is "\").
+		 * SQLite integers are signed, so a value that uses the 64th bit can't be
+		 * stored. A table without STRICT would silently save it as a REAL.
 		 */
-		$pattern = preg_replace( '/(^|[^\\\\](?:\\\\{2})*)%/', '$1*', $pattern );
-		$pattern = preg_replace( '/(^|[^\\\\](?:\\\\{2})*)_/', '$1?', $pattern );
-
-		/*
-		 * 3. Unescape LIKE escape sequences.
-		 *
-		 * While in MySQL LIKE patterns, a backslash is usually used to escape
-		 * special characters ("%", "_", and "\"), it works with all characters.
-		 *
-		 * That is:
-		 *   SELECT '\\x' prints '\x', but LIKE '\\x' is equivalent to LIKE 'x'.
-		 *
-		 * This is true also for multi-byte characters:
-		 *   SELECT '\\©' prints '\©', but LIKE '\\©' is equivalent to LIKE '©'.
-		 *
-		 * Use "s" to include escaped newlines and omit "u" to preserve raw bytes.
-		 */
-		$pattern = preg_replace( '/\\\\(.)/s', '$1', $pattern );
-
-		return $pattern;
+		$bit_value = unpack( 'J', str_pad( $bytes, 8, "\0", STR_PAD_LEFT ) )[1];
+		if ( $bit_value < 0 ) {
+			throw new Exception( 'BIT values that use the 64th bit are not supported.' );
+		}
+		return (string) $bit_value;
 	}
 
 	/**
@@ -1322,13 +1343,17 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		 * characters like "ą" (0xC4 0x85). (*ANYCRLF) misses only the rare VT and FF.
 		 */
 		if ( $unix_lines ) {
-			$newline = '(*LF)';
+			$prefix = '(*LF)';
 		} elseif ( $binary_mode ) {
-			$newline = '(*ANYCRLF)';
+			$prefix = '(*ANYCRLF)';
 		} else {
-			$newline = '(*ANY)';
+			$prefix = '(*ANY)';
 		}
-		$compiled = '/' . $newline . $this->regexp_escape_pattern( $pattern, $without_g ) . '/' . $modifiers;
+
+		if ( $this->regexp_requires_no_jit( $pattern, $case_sensitive, $binary_mode ) ) {
+			$prefix = '(*NO_JIT)' . $prefix;
+		}
+		$compiled = '/' . $prefix . $this->regexp_escape_pattern( $pattern, $without_g ) . '/' . $modifiers;
 
 		/*
 		 * Compile the pattern by matching it against an empty string. Only a compile
@@ -1353,8 +1378,44 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	}
 
 	/**
-	 * Escape pattern delimiters and NUL bytes that are not already escaped, read
-	 * "\K" as "K", and, if asked, make "\G" never match.
+	 * Before PCRE2 10.40, JIT can split a UTF-8 character or crash PHP when
+	 * a case-insensitive set excludes a single letter. Inline options can
+	 * enable case folding or turn on UTF in a binary pattern.
+	 *
+	 * Before the caret, PCRE2 skips "\E" and empty "\Q\E" quotes. In "(?xx)"
+	 * mode it also skips spaces and tabs. Keep JIT when the set clearly
+	 * excludes a character with no case variants or multiple distinct characters.
+	 *
+	 * Quoted text can look like a set and select the interpreter too.
+	 * Without JIT, long scans can slow down or hit a backtrack or depth
+	 * limit. The version check also covers builds with a backported fix.
+	 *
+	 * @param string $pattern        The MySQL pattern.
+	 * @param bool   $case_sensitive Whether matching starts in case-sensitive mode.
+	 * @param bool   $binary_mode    Whether matching starts in byte mode.
+	 * @return bool Whether to disable JIT for this pattern.
+	 */
+	private function regexp_requires_no_jit( $pattern, $case_sensitive, $binary_mode ) {
+		return PHP_VERSION_ID >= 70300 && false !== strpos( $pattern, '^' )
+			&& ( ! $binary_mode || false !== strpos( $pattern, '(*UTF' ) )
+			&& version_compare( explode( ' ', PCRE_VERSION )[0], '10.40', '<' )
+			&& ( ! $case_sensitive || 0 !== preg_match( '/\(\?\^?[a-zA-Z]*i/', $pattern ) )
+			&& 0 !== preg_match(
+				'~\[(?:[ \t]|\\\\E|\\\\Q\\\\E)*+\^ (?!
+					[ ]\] | (?![a-zA-Z\[\\\\])[\x21-\x7e]                # Space alone, ASCII digit or punctuation.
+					| \\\\ (?:[dDhHsSvVwW]|(?=[\x21-\x7e])[[:punct:]])   # Shorthand class or escaped punctuation.
+					| \[:\^?[a-z]++:\]                                   # POSIX class.
+					| ([a-zA-Z]) (?:
+						-(?!\1)[a-zA-Z0-9]                   # Distinct range endpoints.
+						| (?!(?i:\1)|[-\[\]\\\\])[\x21-\x7e] # A second literal distinct under /i.
+					)
+				)~x',
+				$pattern
+			);
+	}
+
+	/**
+	 * Prepare a MySQL regex for use as a slash-delimited PCRE pattern.
 	 *
 	 * PHP before 8.2 rejects NUL bytes in patterns, so they become "\x00".
 	 *
@@ -1380,6 +1441,40 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			$escapes['G'] = '\\b\\B';
 		}
 
+		/*
+		 * ICU reads the hyphen in "[\w-.]" literally. PCRE2 rejects the range.
+		 * Leave ICU set operations alone. Skip comments, quoted text and control
+		 * escapes because they can hide set boundaries.
+		 *
+		 * Check the rest of the pattern too. Rewriting the hyphen could make
+		 * PCRE2 accept syntax ICU rejects, such as a Python-style named group,
+		 * a quantified lookahead, a bare "\N" or the property "\p{Xan}".
+		 */
+		$escape_hyphens = PHP_VERSION_ID >= 70300
+			&& false !== strpos( $pattern, '-' )
+			&& false !== strpos( $pattern, '\\' )
+			&& preg_match(
+				'~\A(?:
+					[^(\[\]{}\\\\#]++ | \((?:\?:|(?![?*])) |
+					\{[0-9]++(?:,[0-9]*+)?\} | \\\\[dDhHsSvVwWAbBGZzafnrtKRX[:punct:]] |
+					\[\^?(?:
+						[a-zA-Z0-9._](?:-[a-zA-Z0-9._])?+ |
+						\\\\[dDhHsSvVwW]-?+ | \\\\[.\]-] | (?<!-)-(?=\])
+					)++\]
+				)*+\z~x',
+				$pattern
+			);
+
+		/*
+		 * PCRE 8 has no "(*NO_JIT)". Its JIT can split a UTF-8 character when
+		 * matching "[^s]" case-insensitively. Writing "[^ss]" avoids the bug.
+		 * Equivalent forms such as "[^\x73]" and "[^s-s]" can still split a character.
+		 *
+		 * Skip patterns with "\c". In "\c\\Q", the control escape consumes
+		 * the first backslash, so the second backslash starts a "\Q" quote.
+		 */
+		$splits_characters = PHP_VERSION_ID < 70300 && false === strpos( $pattern, '\c' );
+
 		$escaped = '';
 		$quoted  = false;
 		$length  = strlen( $pattern );
@@ -1402,6 +1497,18 @@ class WP_SQLite_PDO_User_Defined_Functions {
 				$escaped .= isset( $escapes[ $next ] ) ? $escapes[ $next ] : $character . $next;
 				$quoted   = 'Q' === $next;
 				++$i;
+
+				if ( $escape_hyphens && false !== strpos( 'dDhHsSvVwW', $next ) && '-' === substr( $pattern, $i + 1, 1 ) ) {
+					$escaped .= '\\-';
+					++$i;
+				}
+			} elseif (
+				$splits_characters && '[' === $character
+				// (*NO_START_OPT) avoids searching for "]" at every "[".
+				&& preg_match( '/(*NO_START_OPT)\[\^([a-zA-Z]|[\xC2-\xF4][\x80-\xBF]{1,3})\]/A', $pattern, $match, 0, $i )
+			) {
+				$escaped .= '[^' . $match[1] . $match[1] . ']';
+				$i       += strlen( $match[0] ) - 1;
 			} elseif ( isset( $special[ $character ] ) ) {
 				$escaped .= $special[ $character ];
 			} else {

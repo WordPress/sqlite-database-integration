@@ -98,9 +98,13 @@ jobs:
             echo "cd packages/mysql-parser && composer dump-autoload && composer run benchmark -- --lexer-only"
             echo '```'
           } > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
           echo "COMMENT_FILE=$RUNNER_TEMP/comment.md" >> "$GITHUB_ENV"
 
       - name: Post or update the PR comment
+        # PRs from another repository have a read-only token and cannot post comments.
+        # Their benchmark results appear in the job summary on the run's Summary page.
+        if: github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
           script: |
