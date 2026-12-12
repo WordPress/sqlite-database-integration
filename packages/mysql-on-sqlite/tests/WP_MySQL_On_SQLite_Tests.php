@@ -10932,6 +10932,7 @@ QUERY
 			array( 'DELETE FROM information_schema.tables WHERE table_name = "t"' ),
 			array( 'DELETE it FROM t, information_schema.tables it WHERE table_name = "t"' ),
 			array( 'DELETE `1` FROM t, information_schema.tables AS `1` WHERE table_name = "t"' ),
+			array( 'DELETE `1` FROM t JOIN (information_schema.tables AS `1`, information_schema.columns) ON 1' ),
 			array( 'TRUNCATE information_schema.tables' ),
 			array( 'CREATE TABLE information_schema.new_table (id INT)' ),
 			array( 'ALTER TABLE information_schema.tables ADD COLUMN new_column INT' ),

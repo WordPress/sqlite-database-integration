@@ -7174,7 +7174,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			} elseif ( 'tableReferenceListParens' === $child->rule_name ) {
 				// Recursively process the "tableReferenceListParens" node.
 				$table_ref_list = $child->get_first_descendant_node( 'tableReferenceList' );
-				$table_map      = array_merge( $table_map, $this->create_table_reference_map( $table_ref_list ) );
+				$table_map      = array_replace( $table_map, $this->create_table_reference_map( $table_ref_list ) );
 			}
 		}
 		return $table_map;
