@@ -9438,6 +9438,45 @@ QUERY
 		);
 	}
 
+	public function testParenthesisedCompoundQueryOperands(): void {
+		$this->assertQuery( 'CREATE TABLE t1 (id INT)' );
+		$this->assertQuery( 'CREATE TABLE t2 (id INT)' );
+		$this->assertQuery( 'INSERT INTO t1 VALUES (1), (2)' );
+		$this->assertQuery( 'INSERT INTO t2 VALUES (2), (3)' );
+
+		// MySQL allows parenthesised operands in a compound query. SQLite has no
+		// such grammar, so the parentheses are dropped during translation.
+		$queries = array(
+			'( SELECT id FROM t1 ) UNION ( SELECT id FROM t2 )'                     => array( 1, 2, 3 ),
+			'( SELECT id FROM t1 ) UNION ALL ( SELECT id FROM t2 )'                 => array( 1, 2, 2, 3 ),
+			'( SELECT id FROM t1 ) EXCEPT ( SELECT id FROM t2 )'                    => array( 1 ),
+			'( SELECT id FROM t1 ) INTERSECT ( SELECT id FROM t2 )'                 => array( 2 ),
+			'( SELECT id FROM t1 ) UNION ( SELECT id FROM t2 ) ORDER BY id DESC'    => array( 3, 2, 1 ),
+			'( ( SELECT id FROM t1 ) UNION ( SELECT id FROM t2 ) ) ORDER BY id'     => array( 1, 2, 3 ),
+			'( SELECT id FROM t1 ORDER BY id LIMIT 1 ) UNION ( SELECT id FROM t2 )' => array( 1, 2, 3 ),
+		);
+
+		foreach ( $queries as $query => $expected ) {
+			$this->assertQuery( $query );
+			$this->assertEquals(
+				array_map(
+					static function ( $id ) {
+						return (object) array( 'id' => (string) $id );
+					},
+					$expected
+				),
+				$this->last_result,
+				$query
+			);
+		}
+
+		// Parentheses that belong to a subquery keep their meaning.
+		$this->assertQuery( 'SELECT id FROM t1 WHERE id IN ( SELECT id FROM t2 )' );
+		$this->assertEquals( array( (object) array( 'id' => '2' ) ), $this->last_result );
+		$this->assertQuery( 'SELECT * FROM ( SELECT 1 AS a ) x' );
+		$this->assertEquals( array( (object) array( 'a' => '1' ) ), $this->last_result );
+	}
+
 	public function testInformationSchemaColumnsDatetimePrecision(): void {
 		$this->assertQuery(
 			'CREATE TABLE _tmp_table (
