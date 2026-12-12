@@ -2843,7 +2843,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				$table_ref  = $single_table->get_first_child_node( 'tableRef' );
 				$alias_node = $single_table->get_first_child_node( 'tableAlias' );
 				if ( $alias_node ) {
-					$alias = $this->unquote_sqlite_identifier( $this->translate( $alias_node ) );
+					$alias = $this->unquote_sqlite_identifier(
+						$this->translate( $alias_node->get_first_child_node( 'identifier' ) )
+					);
 				} else {
 					$alias = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
 				}
@@ -2960,7 +2962,23 @@ class WP_MySQL_On_SQLite extends PDO {
 			return;
 		}
 
-		$query                       = $this->translate( $node );
+		/*
+		 * MySQL allows a table alias without the AS keyword, but SQLite requires
+		 * it in a DELETE statement. For instance, the following query:
+		 *   DELETE FROM t x WHERE x.c = 2;
+		 * Will be rewritten to:
+		 *   DELETE FROM t AS x WHERE x.c = 2;
+		 */
+		$parts = array();
+		foreach ( $node->get_children() as $child ) {
+			if ( $child instanceof WP_Parser_Node && 'tableAlias' === $child->rule_name ) {
+				$parts[] = 'AS ' . $this->translate( $child->get_first_child_node( 'identifier' ) );
+			} else {
+				$parts[] = $this->translate( $child );
+			}
+		}
+
+		$query                       = implode( ' ', array_filter( $parts, 'is_string' ) );
 		$this->last_result_statement = $this->execute_sqlite_query( $query );
 	}
 

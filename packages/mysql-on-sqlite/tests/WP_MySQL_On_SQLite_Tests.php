@@ -8253,6 +8253,58 @@ QUERY
 		}
 	}
 
+	/**
+	 * @dataProvider deletesWithTableAlias
+	 */
+	public function testDeleteWithTableAlias( string $delete ): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT)' );
+		$this->assertQuery( 'INSERT INTO t VALUES (1), (2), (3)' );
+
+		$this->assertSame( 1, $this->assertQuery( $delete ) );
+
+		$result = $this->assertQuery( 'SELECT id FROM t ORDER BY id' );
+		$this->assertSame( array( '1', '3' ), array_column( $result, 'id' ) );
+	}
+
+	public static function deletesWithTableAlias(): array {
+		return array(
+			'AS'                      => array( 'DELETE FROM t AS x WHERE x.id = 2' ),
+			'without AS'              => array( 'DELETE FROM t x WHERE x.id = 2' ),
+			'quoted without AS'       => array( 'DELETE FROM t `x` WHERE `x`.id = 2' ),
+			'without AS and ORDER BY' => array( 'DELETE FROM t x WHERE x.id > 1 ORDER BY x.id LIMIT 1' ),
+		);
+	}
+
+	/**
+	 * @dataProvider multiTableDeletesWithTableAlias
+	 */
+	public function testMultiTableDeleteWithTableAlias( string $delete, int $affected_rows, array $p_ids, array $pm_ids ): void {
+		$this->assertQuery( 'CREATE TABLE p (id INT)' );
+		$this->assertQuery( 'CREATE TABLE pm (id INT, post_id INT)' );
+		$this->assertQuery( 'INSERT INTO p VALUES (1), (2), (3)' );
+		$this->assertQuery( 'INSERT INTO pm VALUES (1, 1), (3, 3)' );
+
+		$this->assertSame( $affected_rows, $this->assertQuery( $delete ) );
+
+		$result = $this->assertQuery( 'SELECT id FROM p ORDER BY id' );
+		$this->assertSame( $p_ids, array_column( $result, 'id' ) );
+		$result = $this->assertQuery( 'SELECT id FROM pm ORDER BY id' );
+		$this->assertSame( $pm_ids, array_column( $result, 'id' ) );
+	}
+
+	public static function multiTableDeletesWithTableAlias(): array {
+		return array(
+			'AS'                          => array( 'DELETE x FROM p AS x LEFT JOIN pm AS y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
+			'AS and quoted alias'         => array( 'DELETE x FROM p AS `x` LEFT JOIN pm ON pm.post_id = x.id WHERE pm.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
+			'AS without a join'           => array( 'DELETE x FROM p AS x WHERE x.id = 2', 1, array( '1', '3' ), array( '1', '3' ) ),
+			'AS with a wildcard target'   => array( 'DELETE x.* FROM p AS x JOIN pm AS y ON y.post_id = x.id', 2, array( '2' ), array( '1', '3' ) ),
+			'AS with both targets'        => array( 'DELETE x, y FROM p AS x JOIN pm y ON y.post_id = x.id WHERE x.id = 1', 2, array( '2', '3' ), array( '3' ) ),
+			'AS on the joined table only' => array( 'DELETE y FROM p x JOIN pm AS y ON y.post_id = x.id WHERE x.id = 3', 1, array( '1', '2', '3' ), array( '1' ) ),
+			'USING with AS'               => array( 'DELETE FROM x USING p AS x LEFT JOIN pm AS y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
+			'without AS'                  => array( 'DELETE x FROM p x LEFT JOIN pm y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
+		);
+	}
+
 	public function testDeleteReturnsZeroAffectedRowsWhenNoMatchingRows() {
 		$this->assertQuery( 'CREATE TABLE t (id INT)' );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
