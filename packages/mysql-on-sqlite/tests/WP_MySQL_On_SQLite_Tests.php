@@ -8302,6 +8302,8 @@ QUERY
 			'AS on the joined table only' => array( 'DELETE y FROM p x JOIN pm AS y ON y.post_id = x.id WHERE x.id = 3', 1, array( '1', '2', '3' ), array( '1' ) ),
 			'USING with AS'               => array( 'DELETE FROM x USING p AS x LEFT JOIN pm AS y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
 			'without AS'                  => array( 'DELETE x FROM p x LEFT JOIN pm y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
+			'subquery alias with AS'      => array( 'DELETE x FROM p x JOIN (SELECT post_id FROM pm AS x) AS d ON d.post_id = x.id', 2, array( '2' ), array( '1', '3' ) ),
+			'subquery alias without AS'   => array( 'DELETE x FROM p AS x JOIN (SELECT post_id FROM pm x) d ON d.post_id = x.id', 2, array( '2' ), array( '1', '3' ) ),
 		);
 	}
 
@@ -10929,6 +10931,7 @@ QUERY
 			array( 'UPDATE information_schema.tables, information_schema.columns SET table_name = "new_t" WHERE table_name = "t"' ),
 			array( 'DELETE FROM information_schema.tables WHERE table_name = "t"' ),
 			array( 'DELETE it FROM t, information_schema.tables it WHERE table_name = "t"' ),
+			array( 'DELETE `1` FROM t, information_schema.tables AS `1` WHERE table_name = "t"' ),
 			array( 'TRUNCATE information_schema.tables' ),
 			array( 'CREATE TABLE information_schema.new_table (id INT)' ),
 			array( 'ALTER TABLE information_schema.tables ADD COLUMN new_column INT' ),

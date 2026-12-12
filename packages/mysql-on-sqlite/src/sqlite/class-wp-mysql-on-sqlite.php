@@ -2836,30 +2836,29 @@ class WP_MySQL_On_SQLite extends PDO {
 				);
 			}
 
-			// 2. Create an alias to table name map.
+			/*
+			 * 2. Create an alias to table name map.
+			 *
+			 * Only the tables at the root level of the query are included, so
+			 * that a table alias in a subquery can't shadow a DELETE target.
+			 */
 			$alias_map      = array();
 			$table_ref_list = $node->get_first_child_node( 'tableReferenceList' );
-			foreach ( $table_ref_list->get_descendant_nodes( 'singleTable' ) as $single_table ) {
-				$table_ref  = $single_table->get_first_child_node( 'tableRef' );
-				$alias_node = $single_table->get_first_child_node( 'tableAlias' );
-				if ( $alias_node ) {
-					$alias = $this->unquote_sqlite_identifier(
-						$this->translate( $alias_node->get_first_child_node( 'identifier' ) )
-					);
-				} else {
-					$alias = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
+			foreach ( $this->create_table_reference_map( $table_ref_list ) as $alias => $table ) {
+				// Derived tables can't be DELETE targets.
+				if ( null === $table['table_name'] ) {
+					continue;
 				}
 
 				// For an information schema table, check if is a DELETE target.
-				$database = $this->get_database_name( $table_ref );
 				if (
-					'information_schema' === strtolower( $database )
-					&& in_array( $alias, $table_aliases, true )
+					'information_schema' === strtolower( $table['database'] )
+					&& in_array( (string) $alias, $table_aliases, true )
 				) {
 					throw $this->new_access_denied_to_information_schema_exception();
 				}
 
-				$alias_map[ $alias ] = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
+				$alias_map[ $alias ] = $table['table_name'];
 			}
 
 			// 3. Compose the SELECT query to fetch ROWIDs to delete.
