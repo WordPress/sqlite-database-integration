@@ -4353,6 +4353,8 @@ class WP_MySQL_On_SQLite extends PDO {
 		switch ( $rule_name ) {
 			case 'queryExpression':
 				return $this->translate_query_expression( $node );
+			case 'queryExpressionBody':
+				return $this->translate_query_expression_body( $node );
 			case 'querySpecification':
 				return $this->translate_query_specification( $node );
 			case 'tableRef':
@@ -4917,6 +4919,146 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Translate a MySQL query expression body to SQLite.
+	 *
+	 * MySQL allows parenthesised operands in a compound query, so both of these
+	 * are valid and meant to be equivalent:
+	 *
+	 *     ( SELECT ... ) UNION ( SELECT ... )
+	 *     SELECT ... UNION SELECT ...
+	 *
+	 * SQLite has no parenthesised operands in compound SELECTs — the parentheses
+	 * are a syntax error — so they are dropped here. Only a term whose entire
+	 * content is the parenthesised expression is unwrapped; a parenthesised
+	 * subquery elsewhere in the tree (derived table, "IN ( ... )", and so on)
+	 * keeps its parentheses because it is a different grammar position.
+	 *
+	 * @param  WP_Parser_Node $node       The "queryExpressionBody" AST node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_query_expression_body( WP_Parser_Node $node ): string {
+		// UNION and EXCEPT are child tokens of the body, while INTERSECT is a
+		// child token of a query term (see the grammar), so both levels are checked.
+		$is_compound = (
+			$node->has_child_token( WP_MySQL_Lexer::UNION_SYMBOL )
+			|| $node->has_child_token( WP_MySQL_Lexer::EXCEPT_SYMBOL )
+		);
+		foreach ( $node->get_child_nodes() as $child ) {
+			if ( 'queryTerm' === $child->rule_name && $child->has_child_token( WP_MySQL_Lexer::INTERSECT_SYMBOL ) ) {
+				$is_compound = true;
+			}
+		}
+		if ( ! $is_compound ) {
+			// A single term whose parentheses wrap an entire compound query —
+			// "( ( SELECT ... ) UNION ( SELECT ... ) )" — is flattened too.
+			$child_nodes = $node->get_child_nodes();
+			if ( 1 === count( $child_nodes ) && 'queryTerm' === $child_nodes[0]->rule_name ) {
+				$parens = $child_nodes[0]->get_first_child_node( 'queryExpressionParens' );
+				$inner  = $parens ? $parens->get_first_child_node( 'queryExpression' ) : null;
+				if ( $inner && $this->is_compound_query_expression( $inner ) ) {
+					$flattened = $this->translate_unwrapped_compound_operand( $parens );
+					if ( null !== $flattened ) {
+						return $flattened;
+					}
+				}
+			}
+			return $this->translate_sequence( $node->get_children() );
+		}
+
+		$parts = array();
+		foreach ( $node->get_children() as $child ) {
+			if ( ! $child instanceof WP_Parser_Node ) {
+				$parts[] = $this->translate( $child );
+				continue;
+			}
+			if ( 'queryTerm' === $child->rule_name ) {
+				$parts[] = $this->translate_compound_query_term( $child );
+				continue;
+			}
+			$part = $this->translate( $child );
+			if ( null !== $part ) {
+				$parts[] = $part;
+			}
+		}
+		return implode( ' ', $parts );
+	}
+
+	/**
+	 * Whether a query expression is a compound SELECT (UNION, EXCEPT, INTERSECT).
+	 *
+	 * @param  WP_Parser_Node $node       The "queryExpression" AST node.
+	 * @return bool
+	 */
+	private function is_compound_query_expression( WP_Parser_Node $node ): bool {
+		$body = $node->get_first_descendant_node( 'queryExpressionBody' );
+		if ( ! $body ) {
+			return false;
+		}
+		if (
+			$body->has_child_token( WP_MySQL_Lexer::UNION_SYMBOL )
+			|| $body->has_child_token( WP_MySQL_Lexer::EXCEPT_SYMBOL )
+		) {
+			return true;
+		}
+		foreach ( $body->get_child_nodes() as $child ) {
+			if ( 'queryTerm' === $child->rule_name && $child->has_child_token( WP_MySQL_Lexer::INTERSECT_SYMBOL ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Translate one operand of a compound query, dropping operand parentheses.
+	 *
+	 * @param  WP_Parser_Node $node       The "queryTerm" AST node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_compound_query_term( WP_Parser_Node $node ): string {
+		$is_intersect = $node->has_child_token( WP_MySQL_Lexer::INTERSECT_SYMBOL );
+		$parts        = array();
+		foreach ( $node->get_children() as $child ) {
+			if ( ! $child instanceof WP_Parser_Node ) {
+				$parts[] = $this->translate( $child );
+				continue;
+			}
+			$stripped = $this->translate_unwrapped_compound_operand( $child );
+			$parts[]  = null !== $stripped ? $stripped : $this->translate( $child );
+		}
+		// Keep the operands and the INTERSECT keyword separated; "a b" would
+		// otherwise read as an alias in the first operand's position.
+		return $is_intersect ? implode( ' ', $parts ) : implode( ' ', $parts );
+	}
+
+	/**
+	 * Strip the parentheses around a compound query operand, or wrap it when the
+	 * parentheses carry an ORDER BY or LIMIT clause (SQLite has no grammar for
+	 * a sorted or limited operand inside a compound SELECT).
+	 *
+	 * @param  WP_Parser_Node $node       A "queryExpressionParens" or "queryPrimary" AST node.
+	 * @return string|null                The translated value, or null when not applicable.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_unwrapped_compound_operand( WP_Parser_Node $node ): ?string {
+		if ( 'queryExpressionParens' !== $node->rule_name ) {
+			return null;
+		}
+		$inner = $node->get_first_child_node( 'queryExpression' );
+		if ( ! $inner ) {
+			return null;
+		}
+		$translated = $this->translate( $inner );
+		// A parenthesised operand with ORDER BY or LIMIT cannot be flattened;
+		// turn it into a subquery instead so the clause keeps its own scope.
+		if ( $inner->has_child_node( 'orderClause' ) || $inner->has_child_node( 'limitClause' ) ) {
+			return sprintf( 'SELECT * FROM ( %s )', $translated );
+		}
+		return $translated;
+	}
+
+	/**
 	 * Translate a MySQL query expression to SQLite.
 	 *
 	 * @param  WP_Parser_Node $node       The "queryExpression" AST node.
@@ -4924,6 +5066,13 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_query_expression( WP_Parser_Node $node ): string {
+		// A whole query expression wrapped in parentheses — "( SELECT ... ) ORDER BY ..."
+		// — has no SQLite equivalent, so the wrapping parentheses are dropped.
+		$outer_parens = $node->get_first_child_node( 'queryExpressionParens' );
+		if ( $outer_parens && ! $node->get_first_child_node( 'queryExpressionBody' ) ) {
+			return $this->translate_query_expression_without_outer_parens( $node, $outer_parens );
+		}
+
 		// Get the query expression subnode under which we need to look for the
 		// SELECT item list node. This prevents searching under "withClause".
 		$query_expr_main = (
@@ -4989,6 +5138,48 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		return $this->translate_sequence( $node->get_children() );
+	}
+
+	/**
+	 * Translate a query expression whose body is parenthesised, dropping the outer
+	 * parentheses. MySQL accepts "( SELECT ... ) ORDER BY ..." as a statement, while
+	 * SQLite does not accept a parenthesised top-level SELECT.
+	 *
+	 * @param  WP_Parser_Node $node       The "queryExpression" AST node.
+	 * @param  WP_Parser_Node $parens     The enclosing "queryExpressionParens" node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_query_expression_without_outer_parens(
+		WP_Parser_Node $node,
+		WP_Parser_Node $parens
+	): string {
+		$inner = $parens->get_first_child_node( 'queryExpression' );
+		if ( ! $inner ) {
+			return $this->translate_sequence( $node->get_children() );
+		}
+
+		// An inner ORDER BY or LIMIT belongs to the inner query, so it cannot be
+		// flattened into the outer one.
+		$inner_has_clause = (
+			$inner->has_child_node( 'orderClause' )
+			|| $inner->has_child_node( 'limitClause' )
+		);
+		if ( $inner_has_clause ) {
+			return $this->translate_sequence( $node->get_children() );
+		}
+
+		$parts = array( $this->translate( $inner ) );
+		foreach ( $node->get_children() as $child ) {
+			if ( $child instanceof WP_Parser_Node && 'queryExpressionParens' === $child->rule_name ) {
+				continue;
+			}
+			$part = $this->translate( $child );
+			if ( null !== $part ) {
+				$parts[] = $part;
+			}
+		}
+		return implode( ' ', $parts );
 	}
 
 	/**
