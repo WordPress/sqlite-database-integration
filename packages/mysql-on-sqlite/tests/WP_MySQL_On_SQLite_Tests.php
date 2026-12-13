@@ -8304,6 +8304,8 @@ QUERY
 			'without AS'                  => array( 'DELETE x FROM p x LEFT JOIN pm y ON y.post_id = x.id WHERE y.id IS NULL', 1, array( '1', '3' ), array( '1', '3' ) ),
 			'subquery alias with AS'      => array( 'DELETE x FROM p x JOIN (SELECT post_id FROM pm AS x) AS d ON d.post_id = x.id', 2, array( '2' ), array( '1', '3' ) ),
 			'subquery alias without AS'   => array( 'DELETE x FROM p AS x JOIN (SELECT post_id FROM pm x) d ON d.post_id = x.id', 2, array( '2' ), array( '1', '3' ) ),
+			'subquery alias in ON'        => array( 'DELETE x FROM p x JOIN pm y ON y.post_id = x.id AND x.id IN (SELECT post_id FROM pm AS x)', 2, array( '2' ), array( '1', '3' ) ),
+			'chained joins without ON'    => array( 'DELETE y FROM p x JOIN p z JOIN pm AS y WHERE y.post_id = x.id AND z.id = x.id AND x.id = 1', 1, array( '1', '2', '3' ), array( '3' ) ),
 		);
 	}
 
