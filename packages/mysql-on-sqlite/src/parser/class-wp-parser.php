@@ -29,12 +29,13 @@ class WP_Parser {
 	}
 
 	private function parse_recursive( $rule_id ) {
+		// Invalid input can end the token stream before the EOF token.
+		if ( $this->position >= count( $this->tokens ) ) {
+			return false;
+		}
+
 		$is_terminal = $rule_id <= $this->grammar->highest_terminal_id;
 		if ( $is_terminal ) {
-			if ( $this->position >= count( $this->tokens ) ) {
-				return false;
-			}
-
 			if ( WP_Parser_Grammar::EMPTY_RULE_ID === $rule_id ) {
 				return true;
 			}

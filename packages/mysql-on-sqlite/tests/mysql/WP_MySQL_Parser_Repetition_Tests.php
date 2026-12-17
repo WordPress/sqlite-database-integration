@@ -23,6 +23,7 @@ class WP_MySQL_Parser_Repetition_Tests extends TestCase {
 	public function test_incomplete_row_cannot_be_consumed_as_an_empty_match(): void {
 		$this->assertNull( $this->parse( 'INSERT INTO t VALUES (1),(2),' ) );
 		$this->assertNull( $this->parse( 'INSERT INTO t VALUES (1),(2),(3' ) );
+		$this->assertNull( $this->parse( "INSERT INTO t VALUES (1),(2),('unfinished" ) );
 	}
 
 	public function test_alter_database_requires_one_or_more_options(): void {
