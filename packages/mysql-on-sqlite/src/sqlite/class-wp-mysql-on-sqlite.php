@@ -2154,8 +2154,10 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * @see self::begin_wrapper_transaction()
 		 */
 		$this->connection->query( 'BEGIN IMMEDIATE' );
-		$this->in_transaction  = true;
-		$this->savepoint_names = array();
+		// Starting a transaction releases table locks acquired with LOCK TABLES.
+		$this->table_lock_active = false;
+		$this->in_transaction    = true;
+		$this->savepoint_names   = array();
 	}
 
 	/**
