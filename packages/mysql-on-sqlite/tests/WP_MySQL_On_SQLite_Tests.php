@@ -66,7 +66,7 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		return $retval;
 	}
 
-	private function assertQueryError( $sql, $error_message ) {
+	private function assertQueryError( $sql, $error_message ): WP_MySQL_On_SQLite_Exception {
 		$exception = null;
 		try {
 			$this->query( $sql );
@@ -75,6 +75,7 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		}
 		$this->assertNotNull( $exception, 'An exception was expected, but none was thrown.' );
 		$this->assertSame( $error_message, $exception->getMessage() );
+		return $exception;
 	}
 
 	private function query( $sql ) {
@@ -18196,10 +18197,13 @@ END;
 
 		// A number that is not the position of an expression is an error, as in MySQL.
 		if ( version_compare( $this->engine->get_sqlite_version(), '3.44.0', '>=' ) ) {
-			$this->assertQueryError(
+			$driver_message = "Unknown column '2' in 'order clause'";
+			$exception      = $this->assertQueryError(
 				'SELECT GROUP_CONCAT(x ORDER BY 2) AS result FROM t',
-				"SQLSTATE[42S22]: Column not found: 1054 Unknown column '2' in 'order clause'"
+				'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message
 			);
+			$this->assertSame( '42S22', $exception->getCode() );
+			$this->assertSame( array( '42S22', 1054, $driver_message ), $exception->errorInfo );
 		}
 	}
 

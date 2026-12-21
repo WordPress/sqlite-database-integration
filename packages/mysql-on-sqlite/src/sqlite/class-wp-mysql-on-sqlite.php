@@ -5488,9 +5488,12 @@ class WP_MySQL_On_SQLite extends PDO {
 				} elseif ( $position >= 1 && $position <= count( $expressions ) ) {
 					$sql = '(' . $expressions[ $position - 1 ] . ')';
 				} else {
+					$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $position );
 					throw $this->new_driver_exception(
-						sprintf( "SQLSTATE[42S22]: Column not found: 1054 Unknown column '%s' in 'order clause'", $position ),
-						'42S22'
+						'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message,
+						'42S22',
+						null,
+						array( '42S22', 1054, $driver_message )
 					);
 				}
 				$terms[] = null === $direction ? $sql : $sql . ' ' . $this->translate( $direction );
