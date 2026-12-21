@@ -13039,6 +13039,34 @@ END;
 		$this->assertQuery( 'UNLOCK TABLES' );
 	}
 
+	/**
+	 * @dataProvider dataTransactionsAfterTableLock
+	 */
+	public function testUnlockTablesDoesNotCommitTransactionStartedAfterLock( array $statements ): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT)' );
+		foreach ( $statements as $statement ) {
+			$this->assertQuery( $statement );
+		}
+		$this->assertQuery( 'INSERT INTO t VALUES (1)' );
+
+		// Starting a transaction releases the table lock, so UNLOCK TABLES leaves it open.
+		$this->assertQuery( 'UNLOCK TABLES' );
+		$this->assertTrue( $this->engine->inTransaction() );
+		$this->assertQuery( 'ROLLBACK' );
+		$this->assertFalse( $this->engine->inTransaction() );
+		$result = $this->assertQuery( 'SELECT id FROM t' );
+		$this->assertSame( array(), array_column( $result, 'id' ) );
+	}
+
+	public static function dataTransactionsAfterTableLock(): array {
+		return array(
+			'start transaction'           => array( array( 'LOCK TABLES t WRITE', 'START TRANSACTION' ) ),
+			'start transaction via BEGIN' => array( array( 'LOCK TABLES t WRITE', 'BEGIN' ) ),
+			'start after commit'          => array( array( 'LOCK TABLES t WRITE', 'COMMIT', 'START TRANSACTION' ) ),
+			'start after rollback'        => array( array( 'LOCK TABLES t WRITE', 'ROLLBACK', 'START TRANSACTION' ) ),
+		);
+	}
+
 	public function testLockNonExistentTableForRead(): void {
 		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
 		$this->expectExceptionMessage( "Table 'wp.t' doesn't exist" );

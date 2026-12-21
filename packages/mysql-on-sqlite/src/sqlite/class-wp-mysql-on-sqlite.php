@@ -725,8 +725,9 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Whether a MySQL table lock is active.
 	 *
-	 * Set to "true" when a lock is acquired using the MySQL LOCK statement.
-	 * Set to "false" when locks are released using the MySQL UNLOCK statement.
+	 * Set to "true" when LOCK TABLES successfully starts the lock transaction.
+	 * Set to "false" when UNLOCK TABLES commits the lock transaction or when
+	 * a new user transaction starts.
 	 *
 	 * @var bool
 	 */
@@ -2154,8 +2155,10 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * @see self::begin_wrapper_transaction()
 		 */
 		$this->connection->query( 'BEGIN IMMEDIATE' );
-		$this->in_transaction  = true;
-		$this->savepoint_names = array();
+		// Starting a transaction releases table locks acquired with LOCK TABLES.
+		$this->table_lock_active = false;
+		$this->in_transaction    = true;
+		$this->savepoint_names   = array();
 	}
 
 	/**
