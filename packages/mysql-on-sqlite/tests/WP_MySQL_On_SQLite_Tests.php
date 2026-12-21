@@ -18165,6 +18165,24 @@ END;
 		$this->assertNull( $result[0]->result );
 	}
 
+	public function testRejectsGroupConcatAsWindowFunction(): void {
+		$this->assertQuery( 'CREATE TABLE t (x INT, y INT)' );
+
+		$driver_message = "This version of MySQL doesn't yet support 'group_concat as window function'";
+		$queries        = array(
+			'SELECT GROUP_CONCAT(x) OVER () FROM t',
+			'SELECT GROUP_CONCAT(DISTINCT x, y ORDER BY 2) OVER (PARTITION BY y) FROM t',
+		);
+		foreach ( $queries as $query ) {
+			$exception = $this->assertQueryError(
+				$query,
+				'SQLSTATE[42000]: Syntax error or access violation: 1235 ' . $driver_message
+			);
+			$this->assertSame( '42000', $exception->getCode() );
+			$this->assertSame( array( '42000', 1235, $driver_message ), $exception->errorInfo );
+		}
+	}
+
 	public function testGroupConcatFunctionWithOrderBy(): void {
 		$this->assertQuery( 'CREATE TABLE t (g INT, x VARCHAR(10), y INT)' );
 		$this->assertQuery( "INSERT INTO t VALUES (1, 'b', 2), (1, 'a', 1), (1, 'b', 3), (2, 'c', 1), (2, 'a,b', 2)" );
@@ -18194,17 +18212,32 @@ END;
 			$result = $this->assertQuery( $query );
 			$this->assertSame( $expected, array_column( $result, 'result' ), $expression );
 		}
+	}
 
-		// A number that is not the position of an expression is an error, as in MySQL.
-		if ( version_compare( $this->engine->get_sqlite_version(), '3.44.0', '>=' ) ) {
-			$driver_message = "Unknown column '2' in 'order clause'";
-			$exception      = $this->assertQueryError(
-				'SELECT GROUP_CONCAT(x ORDER BY 2) AS result FROM t',
-				'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message
-			);
-			$this->assertSame( '42S22', $exception->getCode() );
-			$this->assertSame( array( '42S22', 1054, $driver_message ), $exception->errorInfo );
-		}
+	/**
+	 * @dataProvider invalidGroupConcatOrderPositions
+	 */
+	public function testRejectsInvalidGroupConcatOrderPosition( string $expression, string $position ): void {
+		$this->assertQuery( 'CREATE TABLE t (x INT, y INT)' );
+
+		$driver_message = "Unknown column '$position' in 'order clause'";
+		$exception      = $this->assertQueryError(
+			"SELECT $expression FROM t",
+			'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message
+		);
+		$this->assertSame( '42S22', $exception->getCode() );
+		$this->assertSame( array( '42S22', 1054, $driver_message ), $exception->errorInfo );
+	}
+
+	public static function invalidGroupConcatOrderPositions(): array {
+		return array(
+			array( 'GROUP_CONCAT(x ORDER BY 2)', '2' ),
+			array( 'GROUP_CONCAT(x ORDER BY y, 0)', '0' ),
+			array( 'GROUP_CONCAT(x ORDER BY 2) OVER ()', '2' ),
+			array( 'GROUP_CONCAT(DISTINCT x, y ORDER BY 3) OVER (PARTITION BY y)', '3' ),
+			array( 'GROUP_CONCAT(DISTINCT x, y ORDER BY 3)', '3' ),
+			array( "GROUP_CONCAT(DISTINCT x ORDER BY 2 SEPARATOR ';')", '2' ),
+		);
 	}
 
 	public function testGroupConcatFunctionWithDistinctAndSeparator(): void {

@@ -5441,8 +5441,31 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_group_concat( WP_Parser_Node $node ): string {
+		$expr_nodes = $node->get_first_child_node( 'exprList' )->get_child_nodes( 'expr' );
+
+		// MySQL resolves ORDER BY positions before rejecting window functions.
+		$order       = $node->get_first_child_node( 'orderClause' );
+		$order_terms = array();
+		if ( null !== $order ) {
+			foreach ( $order->get_first_child_node( 'orderList' )->get_child_nodes( 'orderExpression' ) as $term ) {
+				$expr          = $term->get_first_child_node( 'expr' );
+				$position      = $this->get_order_position( $expr, count( $expr_nodes ) );
+				$order_terms[] = array( $expr, $position, $term->get_first_child_node( 'direction' ) );
+			}
+		}
+
+		if ( $node->has_child_node( 'windowingClause' ) ) {
+			$driver_message = "This version of MySQL doesn't yet support 'group_concat as window function'";
+			throw $this->new_driver_exception(
+				'SQLSTATE[42000]: Syntax error or access violation: 1235 ' . $driver_message,
+				'42000',
+				null,
+				array( '42000', 1235, $driver_message )
+			);
+		}
+
 		$expressions = array();
-		foreach ( $node->get_first_child_node( 'exprList' )->get_child_nodes( 'expr' ) as $expr ) {
+		foreach ( $expr_nodes as $expr ) {
 			$expressions[] = $this->translate( $expr );
 		}
 
@@ -5471,42 +5494,21 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 
-		$order = $node->get_first_child_node( 'orderClause' );
-		if ( null !== $order ) {
+		if ( $order_terms ) {
 			if ( version_compare( $this->get_sqlite_version(), '3.44.0', '<' ) ) {
 				throw $this->new_not_supported_exception(
 					'GROUP_CONCAT() with ORDER BY requires SQLite 3.44.0 or newer'
 				);
 			}
 			$terms = array();
-			foreach ( $order->get_first_child_node( 'orderList' )->get_child_nodes( 'orderExpression' ) as $term ) {
-				$expr      = $term->get_first_child_node( 'expr' );
-				$direction = $term->get_first_child_node( 'direction' );
-				$position  = $this->get_order_position( $expr );
-				if ( null === $position ) {
-					$sql = $this->translate( $expr );
-				} elseif ( $position >= 1 && $position <= count( $expressions ) ) {
-					$sql = '(' . $expressions[ $position - 1 ] . ')';
-				} else {
-					$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $position );
-					throw $this->new_driver_exception(
-						'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message,
-						'42S22',
-						null,
-						array( '42S22', 1054, $driver_message )
-					);
-				}
+			foreach ( $order_terms as list( $expr, $position, $direction ) ) {
+				$sql     = null === $position ? $this->translate( $expr ) : '(' . $expressions[ $position - 1 ] . ')';
 				$terms[] = null === $direction ? $sql : $sql . ' ' . $this->translate( $direction );
 			}
 			$args .= ' ORDER BY ' . implode( ', ', $terms );
 		}
 
-		$sql    = sprintf( 'GROUP_CONCAT(%s)', $args );
-		$window = $node->get_first_child_node( 'windowingClause' );
-		if ( null !== $window ) {
-			$sql .= ' ' . $this->translate( $window );
-		}
-		return $sql;
+		return sprintf( 'GROUP_CONCAT(%s)', $args );
 	}
 
 	/**
@@ -5515,10 +5517,12 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * In MySQL, an ORDER BY term that is an integer, also in parentheses, is a
 	 * position, not a constant. Other expressions, such as "-1" or "1 + 1", are not.
 	 *
-	 * @param  WP_Parser_Node $expr The "expr" AST node of the ORDER BY term.
-	 * @return int|null             The position, or null when the term is not one.
+	 * @param  WP_Parser_Node $expr             The "expr" AST node of the ORDER BY term.
+	 * @param  int            $expression_count The number of expressions available to order by.
+	 * @return int|null The position, or null when the term is not one.
+	 * @throws WP_MySQL_On_SQLite_Exception When the position is out of range.
 	 */
-	private function get_order_position( WP_Parser_Node $expr ): ?int {
+	private function get_order_position( WP_Parser_Node $expr, int $expression_count ): ?int {
 		$number = null;
 		foreach ( $expr->get_descendant_tokens() as $token ) {
 			if ( WP_MySQL_Lexer::INT_NUMBER === $token->id && null === $number ) {
@@ -5527,7 +5531,21 @@ class WP_MySQL_On_SQLite extends PDO {
 				return null;
 			}
 		}
-		return null === $number ? null : (int) $number->get_value();
+		if ( null === $number ) {
+			return null;
+		}
+
+		$position = (int) $number->get_value();
+		if ( $position < 1 || $position > $expression_count ) {
+			$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $position );
+			throw $this->new_driver_exception(
+				'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message,
+				'42S22',
+				null,
+				array( '42S22', 1054, $driver_message )
+			);
+		}
+		return $position;
 	}
 
 	/**
