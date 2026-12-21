@@ -5432,7 +5432,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * with a separator other than the default ",". Nor with several expressions:
 	 * MySQL compares their values separately, not their concatenation.
 	 *
-	 * A number in ORDER BY refers to an expression of GROUP_CONCAT() itself, as
+	 * An integer in ORDER BY refers to an expression of GROUP_CONCAT() itself, as
 	 * in MySQL ("ORDER BY 1" sorts by the first one). SQLite would take it as a
 	 * constant, so it is replaced with that expression.
 	 *
@@ -5514,8 +5514,8 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Get the position an ORDER BY term refers to, if it is one.
 	 *
-	 * In MySQL, an ORDER BY term that is an integer, also in parentheses, is a
-	 * position, not a constant. Other expressions, such as "-1" or "1 + 1", are not.
+	 * MySQL treats a single integer literal as a position, even with parentheses
+	 * or unary plus. Other expressions, such as "-1" and "1 + 1", are not positions.
 	 *
 	 * @param  WP_Parser_Node $expr             The "expr" AST node of the ORDER BY term.
 	 * @param  int            $expression_count The number of expressions available to order by.
@@ -5523,21 +5523,37 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the position is out of range.
 	 */
 	private function get_order_position( WP_Parser_Node $expr, int $expression_count ): ?int {
-		$number = null;
+		$literal = null;
 		foreach ( $expr->get_descendant_tokens() as $token ) {
-			if ( WP_MySQL_Lexer::INT_NUMBER === $token->id && null === $number ) {
-				$number = $token;
-			} elseif ( WP_MySQL_Lexer::OPEN_PAR_SYMBOL !== $token->id && WP_MySQL_Lexer::CLOSE_PAR_SYMBOL !== $token->id ) {
-				return null;
+			switch ( $token->id ) {
+				case WP_MySQL_Lexer::OPEN_PAR_SYMBOL:
+				case WP_MySQL_Lexer::CLOSE_PAR_SYMBOL:
+				case WP_MySQL_Lexer::PLUS_OPERATOR:
+					break;
+				case WP_MySQL_Lexer::INT_NUMBER:
+				case WP_MySQL_Lexer::LONG_NUMBER:
+				case WP_MySQL_Lexer::ULONGLONG_NUMBER:
+					if ( null !== $literal ) {
+						return null;
+					}
+					$literal = $token->get_value();
+					break;
+				default:
+					return null;
 			}
 		}
-		if ( null === $number ) {
+		if ( null === $literal ) {
 			return null;
 		}
 
-		$position = (int) $number->get_value();
+		// MySQL casts positions to uint32. The literal may exceed PHP_INT_MAX.
+		$position = 0;
+		for ( $i = 0; $i < strlen( $literal ); ++$i ) {
+			$position = ( $position * 10 + (int) $literal[ $i ] ) & 0xFFFFFFFF;
+		}
+
 		if ( $position < 1 || $position > $expression_count ) {
-			$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $position );
+			$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $literal );
 			throw $this->new_driver_exception(
 				'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message,
 				'42S22',

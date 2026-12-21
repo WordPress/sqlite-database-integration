@@ -18192,10 +18192,20 @@ END;
 			"GROUP_CONCAT(x ORDER BY y DESC SEPARATOR '; ')" => array( 'b; b; a', 'a,b; c' ),
 			"GROUP_CONCAT(x ORDER BY x, y DESC SEPARATOR '|')" => array( 'a|b|b', 'a,b|c' ),
 			'GROUP_CONCAT(DISTINCT x ORDER BY x DESC)' => array( 'b,a', 'c,a,b' ),
-			// A number refers to an expression of GROUP_CONCAT(), also in parentheses.
+			// Parentheses and unary plus preserve integer positions.
 			'GROUP_CONCAT(x ORDER BY 1)'               => array( 'a,b,b', 'a,b,c' ),
+			'GROUP_CONCAT(x ORDER BY +1)'              => array( 'a,b,b', 'a,b,c' ),
+			'GROUP_CONCAT(x ORDER BY +(+01))'          => array( 'a,b,b', 'a,b,c' ),
 			'GROUP_CONCAT(x, y ORDER BY 2 DESC)'       => array( 'b3,b2,a1', 'a,b2,c1' ),
 			"GROUP_CONCAT(x ORDER BY (1) DESC SEPARATOR '|')" => array( 'b|b|a', 'c|a,b' ),
+			// MySQL uses the low 32 bits of integer positions.
+			'GROUP_CONCAT(x ORDER BY 4294967297)'      => array( 'a,b,b', 'a,b,c' ),
+			'GROUP_CONCAT(x, y ORDER BY 9223372036854775810 DESC)' => array( 'b3,b2,a1', 'a,b2,c1' ),
+			// These constants leave the ordering to the second term, position 1.
+			'GROUP_CONCAT(x ORDER BY +1 + 1, 1 DESC)'  => array( 'b,b,a', 'c,a,b' ),
+			'GROUP_CONCAT(x ORDER BY -1, 1 DESC)'      => array( 'b,b,a', 'c,a,b' ),
+			'GROUP_CONCAT(x ORDER BY 2.0, 1 DESC)'     => array( 'b,b,a', 'c,a,b' ),
+			'GROUP_CONCAT(x ORDER BY 18446744073709551616, 1 DESC)' => array( 'b,b,a', 'c,a,b' ),
 		);
 		foreach ( $tests as $expression => $expected ) {
 			$query = "SELECT $expression AS result FROM t GROUP BY g ORDER BY g";
@@ -18232,6 +18242,13 @@ END;
 	public static function invalidGroupConcatOrderPositions(): array {
 		return array(
 			array( 'GROUP_CONCAT(x ORDER BY 2)', '2' ),
+			array( 'GROUP_CONCAT(x ORDER BY 02)', '02' ),
+			array( 'GROUP_CONCAT(x ORDER BY (000))', '000' ),
+			array( 'GROUP_CONCAT(x ORDER BY +2)', '2' ),
+			array( 'GROUP_CONCAT(x ORDER BY (+002))', '002' ),
+			array( 'GROUP_CONCAT(x ORDER BY 2147483648)', '2147483648' ),
+			array( 'GROUP_CONCAT(x ORDER BY 4294967296)', '4294967296' ),
+			array( 'GROUP_CONCAT(x ORDER BY 18446744073709551615)', '18446744073709551615' ),
 			array( 'GROUP_CONCAT(x ORDER BY y, 0)', '0' ),
 			array( 'GROUP_CONCAT(x ORDER BY 2) OVER ()', '2' ),
 			array( 'GROUP_CONCAT(DISTINCT x, y ORDER BY 3) OVER (PARTITION BY y)', '3' ),
