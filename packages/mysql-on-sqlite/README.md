@@ -103,7 +103,7 @@ Supported areas include:
 - **Value semantics:** MySQL-style casting, coercion, defaults, auto-increment
   values, and date and time behavior.
 - **Expressions and functions:** MySQL operators and string, numeric, date/time,
-  aggregate, regular-expression, conversion, and utility functions.
+  aggregate, regular-expression, JSON, conversion, and utility functions.
 - **Metadata:** `INFORMATION_SCHEMA`, `SHOW`, `DESCRIBE`, and database selection
   with `USE`.
 - **Session state:** SQL modes and system and user variables.
