@@ -5158,9 +5158,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				// TODO: Emulate UNSIGNED cast. SQLite has no unsigned integer type.
 				return $this->translate_cast_expr( $expr, $cast_type );
 			} else {
-				// CONVERT(expr USING charset): Keep "expr" as is (no SQLite support).
+				// CONVERT(expr USING charset): Keep the expression grouped.
 				// TODO: Consider rejecting UTF-8-incompatible charsets.
-				return $this->translate( $expr );
+				return '(' . $this->translate( $expr ) . ')';
 			}
 		}
 

@@ -2296,6 +2296,8 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 			array( '0 <=> (NOT 5)', '1' ),
 			array( 'NULL <=> (NOT NULL)', '1' ),
 			array( '1 <=> (NOT NULL)', '0' ),
+			array( 'NULL <=> CONVERT(NOT NULL USING utf8mb4)', '1' ),
+			array( '5 <=> CONVERT(NOT 0 USING utf8mb4)', '0' ),
 
 			// Precedence and chaining.
 			array( 'NOT 1 <=> 1', '0' ),
