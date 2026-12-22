@@ -120,11 +120,13 @@ SQL
 				"JSON_UNQUOTE(JSON_EXTRACT($json, '$' '.list' '[0]'))" => 'x',
 			)
 		);
+	}
 
+	public function testUnsupportedJsonPaths(): void {
 		$unsupported_paths = array( '$.*', '$.list[*]', '$**.a', '$.list[1 to 2]', '$.list[-1]', '$.', 'list', '' );
 		foreach ( $unsupported_paths as $path ) {
 			$this->assertQueryError(
-				"SELECT JSON_UNQUOTE(JSON_EXTRACT($json, '$path'))",
+				"SELECT JSON_UNQUOTE(JSON_EXTRACT('{}', '$path'))",
 				"MySQL query not supported. Cause: JSON path: '$path'"
 			);
 			$this->assertQueryError(
@@ -229,11 +231,51 @@ SQL
 		$this->assertRowValues( array( 'id' => array( '2', '3' ) ) );
 	}
 
+	public function testJsonValueFunction(): void {
+		$this->assertRowValues(
+			array(
+				"JSON_VALUE(j, '$.a')"        => array( '1', 'x', null ),
+				"JSON_VALUE(j, '$.r')"        => array( '1.5', null, null ),
+				"JSON_VALUE(j, '$.t')"        => array( 'true', null, null ),
+				"JSON_VALUE(j, '$.f')"        => array( 'false', null, null ),
+				// Unlike with "->>", a JSON null is NULL.
+				"JSON_VALUE(j, '$.z')"        => array( null, null, null ),
+				"JSON_VALUE(j, '$.missing')"  => array( null, null, null ),
+				"JSON_VALUE(j, '$.arr')"      => array( '[1,"x",true,null]', '[]', null ),
+				"JSON_VALUE(j, '$.o')"        => array( '{"k":"v"}', '{}', null ),
+				"JSON_VALUE(j, '$.q')"        => array( '"hi"', null, null ),
+				"JSON_VALUE(j->'$.o', '$.k')" => array( 'v', null, null ),
+				"JSON_VALUE(j, '$.n') + 1"    => array( '6', '11', null ),
+				"JSON_ARRAY(JSON_VALUE(j, '$.n'), JSON_VALUE(j, '$.o'))" => array( '["5","{\"k\":\"v\"}"]', '["10","{}"]', '[null,null]' ),
+			)
+		);
+		$this->assertMatchingIds(
+			array(
+				"JSON_VALUE(j, '$.n') = 5"   => array( 1 ),
+				"JSON_VALUE(j, '$.n') = '5'" => array( 1 ),
+				"JSON_VALUE(j, '$.n') > 7"   => array( 2 ),
+				"JSON_VALUE(j, '$.n') > '7'" => array(),
+				"JSON_VALUE(j, '$.a') = 'x'" => array( 2 ),
+			)
+		);
+
+		// Invalid JSON returns NULL.
+		$this->assertValues(
+			array(
+				"JSON_VALUE('abc', '$.a')"   => null,
+				"JSON_VALUE('', '$.a')"      => null,
+				"JSON_VALUE('{a:1}', '$.a')" => null,
+				"JSON_VALUE('[1]', '$[0]')"  => '1',
+			)
+		);
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
 			"j ->> '$.a'",
 			"JSON_UNQUOTE( j->'$.a' )",
+			"JSON_VALUE(j, '$.a')",
 		);
 		foreach ( $expressions as $expression ) {
 			$row = $this->driver->query( "SELECT $expression FROM t" )->fetch( PDO::FETCH_ASSOC );
@@ -255,6 +297,9 @@ SQL
 		$errors = array(
 			"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))" => 'JSON_EXTRACT() must have exactly one path when it is used in another JSON function',
 		);
+		foreach ( array( 'RETURNING SIGNED', 'NULL ON EMPTY', "DEFAULT 'a' ON ERROR", 'RETURNING CHAR ERROR ON EMPTY ERROR ON ERROR' ) as $clause ) {
+			$errors[ "JSON_VALUE(j, '$.a' $clause)" ] = 'JSON_VALUE() with RETURNING, ON EMPTY, or ON ERROR';
+		}
 		foreach ( $errors as $expression => $cause ) {
 			$this->assertQueryError( "SELECT $expression FROM t", "MySQL query not supported. Cause: $cause" );
 		}

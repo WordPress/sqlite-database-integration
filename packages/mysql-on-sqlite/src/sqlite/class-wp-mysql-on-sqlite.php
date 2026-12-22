@@ -350,6 +350,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
 		'JSON_UNQUOTE' => array( 1, 1 ),
+		'JSON_VALUE'   => array( 2, 2 ),
 	);
 
 	/**
@@ -5321,7 +5322,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Check if an expression returns an unquoted JSON value.
 	 *
 	 * @param  WP_Parser_Node $node The expression AST node.
-	 * @return bool                 True for "->>" and JSON_UNQUOTE().
+	 * @return bool                 True for "->>", JSON_UNQUOTE(), and JSON_VALUE().
 	 */
 	private function is_unquoted_json( WP_Parser_Node $node ): bool {
 		$expr = $this->get_inner_expression( $node );
@@ -5329,7 +5330,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$operator = $expr->get_first_child_node( 'jsonOperator' );
 			return null !== $operator && $operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL );
 		}
-		return 'JSON_UNQUOTE' === $this->get_function_name( $expr );
+		return in_array( $this->get_function_name( $expr ), array( 'JSON_UNQUOTE', 'JSON_VALUE' ), true );
 	}
 
 	/**
@@ -5445,6 +5446,9 @@ class WP_MySQL_On_SQLite extends PDO {
 					$this->translate( $nodes[0] ),
 					array( array( WP_MySQL_Lexer::DATE_SUB_SYMBOL === $child->id, $nodes[1], $nodes[2] ) )
 				);
+			case WP_MySQL_Lexer::JSON_VALUE_SYMBOL:
+				// Without these clauses, it is parsed as a "functionCall".
+				throw $this->new_not_supported_exception( 'JSON_VALUE() with RETURNING, ON EMPTY, or ON ERROR' );
 			case WP_MySQL_Lexer::LEFT_SYMBOL:
 				$nodes = $node->get_child_nodes();
 				return sprintf(
@@ -5678,6 +5682,14 @@ class WP_MySQL_On_SQLite extends PDO {
 					"CAST(COALESCE(json_extract(CASE WHEN (%1\$s) LIKE '\"%%\"' THEN %1\$s END, '$'), %1\$s) || '' AS TEXT)",
 					$this->translate( $args[0] )
 				);
+			case 'JSON_VALUE':
+				// Similar to "->>", but invalid JSON and JSON null are returned as NULL.
+				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] );
+				return $this->get_unquoted_json_sql(
+					sprintf( 'CASE WHEN json_valid(%1$s) THEN %1$s END', $document ),
+					$path,
+					'NULL'
+				);
 			default:
 				throw $this->new_invalid_input_exception();
 		}
@@ -5693,16 +5705,40 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * The concatenation drops SQLite's internal mark that the value is JSON.
 	 * Otherwise, JSON functions would embed an array or object instead of a string.
 	 *
-	 * @param  string $document The SQL of the JSON document.
-	 * @param  string $path     The SQL of the path in the document.
-	 * @return string           The SQL of the unquoted value.
+	 * @param  string $document  The SQL of the JSON document.
+	 * @param  string $path      The SQL of the path in the document.
+	 * @param  string $json_null The SQL of the result for a JSON null.
+	 * @return string            The SQL of the unquoted value.
 	 */
-	private function get_unquoted_json_sql( string $document, string $path ): string {
+	private function get_unquoted_json_sql( string $document, string $path, string $json_null = "'null'" ): string {
 		return sprintf(
-			"CAST(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' ELSE json_extract(%1\$s, %2\$s) END || '' AS TEXT)",
+			"CAST(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN %3\$s ELSE json_extract(%1\$s, %2\$s) END || '' AS TEXT)",
 			$document,
-			$path
+			$path,
+			$json_null
 		);
+	}
+
+	/**
+	 * Get the document and the path to read the value of a JSON argument from.
+	 *
+	 * @param  WP_Parser_Node      $document The AST node of the JSON argument.
+	 * @param  WP_Parser_Node|null $path     The AST node of the path in the argument, if any.
+	 * @return string[]                      The SQL of the document and of the path.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function get_json_source( WP_Parser_Node $document, ?WP_Parser_Node $path = null ): array {
+		$path_sql   = null === $path ? "'$'" : $this->translate_json_path( $path );
+		$extraction = $this->get_json_extraction( $document );
+		if ( null === $extraction ) {
+			return array( $this->translate( $document ), $path_sql );
+		}
+		if ( null === $path ) {
+			return $extraction;
+		}
+
+		// Join the paths of nested extractions: "$.a" and "$.b" become "$.a.b".
+		return array( $extraction[0], sprintf( '%s || SUBSTR(%s, 2)', $extraction[1], $path_sql ) );
 	}
 
 	/**
@@ -5743,13 +5779,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			);
 		}
 
-		// For nested extractions, join the paths: "$.a" and "$.b" become "$.a.b".
-		$path       = $this->translate_json_path( $args[1] );
-		$extraction = $this->get_json_extraction( $args[0] );
-		if ( null === $extraction ) {
-			return array( $this->translate( $args[0] ), $path );
-		}
-		return array( $extraction[0], sprintf( '%s || SUBSTR(%s, 2)', $extraction[1], $path ) );
+		return $this->get_json_source( $args[0], $args[1] );
 	}
 
 	/**
