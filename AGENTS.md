@@ -61,6 +61,10 @@ composer run wp-test-e2e                # Run WordPress E2E tests (Playwright)
 composer run wp-test-clean              # Clean up WordPress environment (Docker and DB)
 ```
 
+The PHPUnit workflow builds SQLite from the GitHub mirror and falls back to
+sqlite.org. Keep the extracted sources in `sqlite/`. For `latest`, the workflow
+checks the version loaded by PHP against `sqlite/VERSION`.
+
 ## Release workflow
 Release is streamlined with a local preparation script and GitHub Actions:
 
