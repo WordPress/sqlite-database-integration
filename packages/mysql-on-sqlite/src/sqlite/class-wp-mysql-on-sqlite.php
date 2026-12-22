@@ -4541,6 +4541,11 @@ class WP_MySQL_On_SQLite extends PDO {
 					return $this->translate_group_concat( $node );
 				}
 				return $this->translate_sequence( $node->get_children() );
+			case 'jsonFunction':
+				if ( $node->has_child_token( WP_MySQL_Lexer::JSON_ARRAYAGG_SYMBOL ) ) {
+					return $this->translate_json_arrayagg( $node );
+				}
+				return $this->translate_sequence( $node->get_children() );
 			case 'runtimeFunctionCall':
 				return $this->translate_runtime_function_call( $node );
 			case 'functionCall':
@@ -5787,6 +5792,11 @@ class WP_MySQL_On_SQLite extends PDO {
 					)
 				);
 			case 'JSON_LENGTH':
+				if ( ! isset( $args[1] ) && 'jsonFunction' === $this->get_inner_expression( $args[0] )->rule_name ) {
+					// The result of JSON_ARRAYAGG(). It doesn't need json_each(), which can't be used with aggregate functions.
+					return sprintf( 'json_array_length(%s)', $this->translate( $args[0] ) );
+				}
+
 				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
 				return $this->get_json_each_sql(
 					'CASE WHEN json_type(json_document, json_path) IS NOT NULL THEN (SELECT COUNT(*) FROM json_each(json_document, json_path)) END',
@@ -5802,12 +5812,12 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * In MySQL, a patch that isn't an object replaces any previous value,
 				 * including NULL. In SQLite, the result is always NULL for a NULL.
 				 */
-				$sql = $this->translate_json_argument( $args[0] );
+				$sql = $this->translate_json_value( $args[0] );
 				foreach ( array_slice( $args, 1 ) as $arg ) {
 					$sql = sprintf(
 						"json_patch(COALESCE(%1\$s, CASE WHEN json_type(%2\$s) <> 'object' THEN '{}' END), %2\$s)",
 						$sql,
-						$this->translate_json_argument( $arg )
+						$this->translate_json_value( $arg )
 					);
 				}
 				return $sql;
@@ -5858,24 +5868,83 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
-	 * Translate a JSON argument to an SQLite expression that returns JSON.
+	 * Translate MySQL JSON_ARRAYAGG() to SQLite.
 	 *
-	 * Use "get_json_source()" instead for functions that accept a path.
+	 * GROUP_CONCAT() returns NULL when there are no rows, as in MySQL. It is used
+	 * also because json_group_array() returns wrong results as a window function
+	 * before SQLite 3.38.3. See: https://sqlite.org/src/info/9430ead7ba433cbf
 	 *
-	 * @param  WP_Parser_Node $node       The AST node of the argument.
-	 * @return string                     The translated argument.
+	 * @param  WP_Parser_Node $node       The "jsonFunction" AST node.
+	 * @return string                     The translated value.
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
-	private function translate_json_argument( WP_Parser_Node $node ): string {
+	private function translate_json_arrayagg( WP_Parser_Node $node ): string {
+		$value  = $node->get_first_child_node( 'inSumExpr' )->get_first_child_node( 'expr' );
+		$window = $node->get_first_child_node( 'windowingClause' );
+		return sprintf(
+			"('[' || GROUP_CONCAT(json_quote(%s), ',')%s || ']')",
+			$this->translate_json_value( $value ),
+			null === $window ? '' : ' ' . $this->translate( $window )
+		);
+	}
+
+	/**
+	 * Translate an expression that is used as a value in a JSON document.
+	 *
+	 * SQLite functions insert a value as JSON only when it is a direct result of
+	 * another JSON function. Any other JSON would be inserted as a string, so it
+	 * needs to be passed to json().
+	 *
+	 * @param  WP_Parser_Node $node       The expression AST node.
+	 * @return string                     The translated expression.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_json_value( WP_Parser_Node $node ): string {
 		$extraction = $this->get_json_extraction( $node );
-		if ( null === $extraction ) {
+		if ( null !== $extraction ) {
+			return vsprintf(
+				"json(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null'"
+					. " WHEN 'text' THEN json_quote(json_extract(%1\$s, %2\$s)) ELSE json_extract(%1\$s, %2\$s) END)",
+				$extraction
+			);
+		}
+
+		if ( $this->is_boolean_expression( $node ) ) {
+			// The addition converts the result of a user-defined function to a number.
+			return sprintf( "CASE (%s) + 0 WHEN 1 THEN json('true') WHEN 0 THEN json('false') END", $this->translate( $node ) );
+		}
+
+		if ( ! $this->is_json_expression( $node, $this->query_scopes ) ) {
 			return $this->translate( $node );
 		}
-		return vsprintf(
-			"json(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null'"
-				. " WHEN 'text' THEN json_quote(json_extract(%1\$s, %2\$s)) ELSE json_extract(%1\$s, %2\$s) END)",
-			$extraction
-		);
+
+		// Conditional expressions can return JSON extracted from a document, so handle each result separately.
+		$expr    = $this->get_inner_expression( $node );
+		$results = $this->get_conditional_results( $expr );
+		if ( 0 === count( $results ) ) {
+			return sprintf( 'json(%s)', $this->translate( $node ) );
+		}
+
+		$values = array_map( array( $this, 'translate_json_value' ), $results );
+		if ( 'functionCall' === $expr->rule_name ) {
+			return sprintf( 'COALESCE(%s)', implode( ', ', $values ) );
+		}
+		if ( 'runtimeFunctionCall' === $expr->rule_name ) {
+			return sprintf( 'CASE WHEN %s THEN %s ELSE %s END', $this->translate( $expr->get_first_child_node() ), $values[0], $values[1] );
+		}
+
+		// CASE [value] WHEN ... THEN ... [ELSE ...] END.
+		$parts = array();
+		foreach ( $expr->get_children() as $child ) {
+			$rule_name = $child instanceof WP_Parser_Node ? $child->rule_name : null;
+			if ( 'thenExpression' === $rule_name || 'elseExpression' === $rule_name ) {
+				$parts[] = $this->translate( $child->get_first_child_token() );
+				$parts[] = array_shift( $values );
+			} else {
+				$parts[] = $this->translate( $child );
+			}
+		}
+		return implode( ' ', $parts );
 	}
 
 	/**
@@ -7651,7 +7720,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			case 'predicate': // IN, BETWEEN, LIKE, REGEXP, MEMBER OF.
 				return true;
 			case 'simpleExprBody':
-				return $expr->has_child_token( WP_MySQL_Lexer::EXISTS_SYMBOL ) || $expr->has_child_node( 'not2Rule' );
+				return $expr->has_child_token( WP_MySQL_Lexer::EXISTS_SYMBOL );
 			default:
 				return in_array(
 					$this->get_function_name( $expr ),

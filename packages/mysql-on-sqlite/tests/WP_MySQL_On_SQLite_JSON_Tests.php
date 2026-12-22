@@ -643,6 +643,146 @@ SQL
 		}
 	}
 
+	public function testJsonArrayaggFunction(): void {
+		$this->assertAggregates(
+			array(
+				'JSON_ARRAYAGG(n)'                      => '[5,10,null]',
+				'JSON_ARRAYAGG(ALL n)'                  => '[5,10,null]',
+				'JSON_ARRAYAGG(s)'                      => '["a","b\"c",null]',
+				'JSON_ARRAYAGG(NULL)'                   => '[null,null,null]',
+				'JSON_ARRAYAGG(n + 1)'                  => '[6,11,null]',
+				"JSON_ARRAYAGG(CONCAT(s, ']'))"         => '["a]","b\"c]",null]',
+				"JSON_ARRAYAGG('[1]')"                  => '["[1]","[1]","[1]"]',
+				// Booleans.
+				'JSON_ARRAYAGG(TRUE)'                   => '[true,true,true]',
+				'JSON_ARRAYAGG(n > 5)'                  => '[false,true,null]',
+				'JSON_ARRAYAGG((n IS NULL))'            => '[false,false,true]',
+				'JSON_ARRAYAGG(NOT n > 5)'              => '[true,false,null]',
+				"JSON_ARRAYAGG(s LIKE 'a' OR n = 9)"    => '[true,false,null]',
+				'JSON_ARRAYAGG(id IN (1, 2))'           => '[true,true,false]',
+				'JSON_ARRAYAGG(id BETWEEN 1 AND 2)'     => '[true,true,false]',
+				'JSON_ARRAYAGG(EXISTS (SELECT 1))'      => '[true,true,true]',
+				"JSON_ARRAYAGG(JSON_CONTAINS_PATH(j, 'one', '$.t'))" => '[true,false,null]',
+				'JSON_ARRAYAGG(3 MEMBER OF(value))'     => '[true,false,null]',
+				'JSON_ARRAYAGG(IF(n > 5, TRUE, FALSE))' => '[0,1,0]',
+				'JSON_ARRAYAGG((n > 5) + 1)'            => '[1,2,null]',
+				// JSON values.
+				'JSON_ARRAYAGG(value)'                  => '[[1,2,3],{"a":1},null]',
+				"JSON_ARRAYAGG(j->'$.a')"               => '[1,"x",null]',
+				"JSON_ARRAYAGG(JSON_EXTRACT(j, '$.s'))" => '["5","abc",null]',
+				"JSON_ARRAYAGG(j->'$.t')"               => '[true,null,null]',
+				"JSON_ARRAYAGG(j->'$.o')"               => '[{"k":"v"},{},null]',
+				"JSON_ARRAYAGG(CAST('[1]' AS JSON))"    => '[[1],[1],[1]]',
+				"JSON_ARRAYAGG(CAST('\"a\"' AS JSON))"  => '["a","a","a"]',
+				'JSON_ARRAYAGG(JSON_ARRAY(id, s))'      => '[[1,"a"],[2,"b\"c"],[3,null]]',
+				"JSON_ARRAYAGG(JSON_OBJECT('s', s, 'id', id))" => '[{"s":"a","id":1},{"s":"b\"c","id":2},{"s":null,"id":3}]',
+				"JSON_ARRAYAGG(JSON_KEYS(j, '$.o'))"    => '[["k"],[],null]',
+				"JSON_ARRAYAGG(JSON_MERGE_PATCH(value, '{\"b\":2}'))" => '[{"b":2},{"a":1,"b":2},null]',
+				'JSON_ARRAYAGG((SELECT value FROM t AS t2 WHERE t2.id = t.id))' => '[[1,2,3],{"a":1},null]',
+				'JSON_ARRAYAGG((SELECT JSON_ARRAYAGG(n) FROM t AS t2 WHERE t2.id = t.id))' => '[[5],[10],[null]]',
+				// Conditional expressions return JSON only when all results are JSON.
+				'JSON_ARRAYAGG(IFNULL(value, JSON_ARRAY()))' => '[[1,2,3],{"a":1},[]]',
+				"JSON_ARRAYAGG(COALESCE(j->'$.t', j->'$.a', NULL))" => '[true,"x",null]',
+				"JSON_ARRAYAGG(IF(id = 1, j->'$.s', value))" => '["5",{"a":1},null]',
+				"JSON_ARRAYAGG(CASE id WHEN 1 THEN value WHEN 2 THEN j->'$.a' ELSE JSON_ARRAY(1) END)" => '[[1,2,3],"x",[1]]',
+				'JSON_ARRAYAGG(CASE WHEN id = 1 THEN value END)' => '[[1,2,3],null,null]',
+				"JSON_ARRAYAGG(NULLIF(value, '1'))"     => '[[1,2,3],{"a":1},null]',
+				"JSON_ARRAYAGG(IFNULL(value, '-'))"     => '["[1,2,3]","{\"a\":1}","-"]',
+				'JSON_ARRAYAGG(CASE WHEN id = 1 THEN value ELSE s END)' => '["[1,2,3]","b\"c",null]',
+				// JSON functions that return a string.
+				"JSON_ARRAYAGG(j->>'$.o')"              => '["{\"k\":\"v\"}","{}",null]',
+				"JSON_ARRAYAGG(JSON_VALUE(j, '$.o'))"   => '["{\"k\":\"v\"}","{}",null]',
+				'JSON_ARRAYAGG(JSON_UNQUOTE(value))'    => '["[1,2,3]","{\"a\":1}",null]',
+				'JSON_ARRAYAGG(JSON_QUOTE(s))'          => '["\"a\"","\"b\\\\\"c\"",null]',
+				'JSON_ARRAYAGG(JSON_TYPE(value))'       => '["ARRAY","OBJECT",null]',
+				// The result is JSON.
+				"JSON_OBJECT('n', JSON_ARRAYAGG(n))"    => '{"n":[5,10,null]}',
+				'JSON_LENGTH(JSON_ARRAYAGG(n))'         => '3',
+				'JSON_TYPE(JSON_ARRAYAGG(n))'           => 'ARRAY',
+			)
+		);
+
+		// JSON from other sources than a table.
+		$queries = array(
+			'SELECT JSON_ARRAYAGG(x) FROM (SELECT value AS x FROM t WHERE id < 3) q',
+			'SELECT JSON_ARRAYAGG(q.value) FROM (SELECT * FROM t WHERE id < 3) q',
+			'SELECT JSON_ARRAYAGG(q.x) FROM t JOIN (SELECT id, value AS x FROM t WHERE id < 3) q ON q.id = t.id',
+			'WITH q AS (SELECT value AS x FROM t WHERE id < 3) SELECT JSON_ARRAYAGG(x) FROM q',
+			'SELECT JSON_ARRAYAGG(x) FROM (SELECT id, MAX(value) AS x FROM t WHERE id < 3 GROUP BY id) q',
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( '[[1,2,3],{"a":1}]', $this->driver->query( $query )->fetchColumn(), $query );
+		}
+		$this->assertSame(
+			'["a","b\"c"]',
+			$this->driver->query( 'SELECT JSON_ARRAYAGG(q.value) FROM (SELECT s AS value FROM t WHERE id < 3) q' )->fetchColumn()
+		);
+	}
+
+	public function testJsonArrayaggFunctionWithGroups(): void {
+		$this->assertAggregates( array( 'JSON_ARRAYAGG(n)' => null ), 'FROM t WHERE id > 3' );
+		$this->assertRowValues(
+			array(
+				'JSON_ARRAYAGG(id)' => array( '[1,2]', '[3]' ),
+				'JSON_ARRAYAGG(n)'  => array( '[5,10]', '[null]' ),
+			),
+			array(
+				'JSON_ARRAYAGG(id)' => 'FROM t GROUP BY id > 2 ORDER BY MIN(id)',
+				'JSON_ARRAYAGG(n)'  => 'FROM t GROUP BY id > 2 ORDER BY MIN(id)',
+			)
+		);
+		$this->assertRowValues(
+			array( 'JSON_ARRAYAGG(id)' => array( '[1,2]' ) ),
+			array( 'JSON_ARRAYAGG(id)' => 'FROM t GROUP BY id > 2 HAVING JSON_LENGTH(JSON_ARRAYAGG(id)) > 1' )
+		);
+	}
+
+	public function testJsonArrayaggAsWindowFunction(): void {
+		$this->driver->query( "UPDATE t SET s = 'b\"],[c' WHERE id = 2" );
+		$this->assertRowValues(
+			array(
+				'JSON_ARRAYAGG(n) OVER ()'            => array( '[5,10,null]', '[5,10,null]', '[5,10,null]' ),
+				'JSON_ARRAYAGG(n) OVER (ORDER BY id)' => array( '[5]', '[5,10]', '[5,10,null]' ),
+				'JSON_ARRAYAGG(n) OVER (PARTITION BY id > 2 ORDER BY id DESC)' => array( '[10,5]', '[10]', '[null]' ),
+				'JSON_ARRAYAGG(s) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)' => array( '["a"]', '["a","b\"],[c"]', '["b\"],[c",null]' ),
+				'JSON_ARRAYAGG(value) OVER (ORDER BY id ROWS 1 PRECEDING)' => array( '[[1,2,3]]', '[[1,2,3],{"a":1}]', '[{"a":1},null]' ),
+				// The window has no rows.
+				'JSON_ARRAYAGG(n) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)' => array( null, '[5]', '[10]' ),
+				'JSON_ARRAYAGG(n) OVER w'             => array( '[5]', '[5,10]', '[5,10,null]' ),
+			),
+			array( 'JSON_ARRAYAGG(n) OVER w' => 'FROM t WINDOW w AS (ORDER BY id) ORDER BY id' )
+		);
+	}
+
+	public function testJsonArrayaggWithOtherWindowFunctions(): void {
+		// See: https://sqlite.org/src/info/9430ead7ba433cbf
+		$tests = array(
+			'SELECT JSON_ARRAYAGG(id) OVER (), COUNT(*) OVER () FROM t' => array(
+				array( '[1,2,3]', '3' ),
+				array( '[1,2,3]', '3' ),
+				array( '[1,2,3]', '3' ),
+			),
+			'SELECT JSON_ARRAYAGG(id) OVER (ORDER BY id), MAX(n) OVER (ORDER BY id), JSON_ARRAYAGG(value) OVER (ORDER BY id) FROM t ORDER BY id' => array(
+				array( '[1]', '5', '[[1,2,3]]' ),
+				array( '[1,2]', '10', '[[1,2,3],{"a":1}]' ),
+				array( '[1,2,3]', '10', '[[1,2,3],{"a":1},null]' ),
+			),
+			'SELECT JSON_ARRAYAGG(id) OVER (PARTITION BY id > 1), COUNT(*) OVER (PARTITION BY id > 1), JSON_ARRAYAGG(n) OVER (PARTITION BY id > 1) FROM t ORDER BY id' => array(
+				array( '[1]', '1', '[5]' ),
+				array( '[2,3]', '2', '[10,null]' ),
+				array( '[2,3]', '2', '[10,null]' ),
+			),
+			'SELECT JSON_ARRAYAGG(id) OVER w, SUM(id) OVER w, JSON_ARRAY(JSON_ARRAYAGG(s) OVER w) FROM t WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id' => array(
+				array( '[1]', '1', '[["a"]]' ),
+				array( '[1,2]', '3', '[["a","b\"c"]]' ),
+				array( '[2,3]', '5', '[["b\"c",null]]' ),
+			),
+		);
+		foreach ( $tests as $query => $expected ) {
+			$this->assertSame( $expected, $this->driver->query( $query )->fetchAll( PDO::FETCH_NUM ), $query );
+		}
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
@@ -650,6 +790,7 @@ SQL
 			"JSON_UNQUOTE( j->'$.a' )",
 			"JSON_VALUE(j, '$.a')",
 			'1 MEMBER OF(value)',
+			'JSON_ARRAYAGG(value)',
 		);
 		foreach ( $expressions as $expression ) {
 			$row = $this->driver->query( "SELECT $expression FROM t" )->fetch( PDO::FETCH_ASSOC );
@@ -741,6 +882,19 @@ SQL
 		foreach ( $tests as $expression => $expected ) {
 			$query = "SELECT $expression " . ( $from[ $expression ] ?? 'FROM t ORDER BY id' );
 			$this->assertSame( $expected, $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+	}
+
+	/**
+	 * Assert values of expressions with an aggregate function.
+	 *
+	 * @param array<string, string|null> $tests The expected values by expression.
+	 * @param string                     $from  Optional. The FROM clause.
+	 */
+	private function assertAggregates( array $tests, string $from = 'FROM t' ): void {
+		foreach ( $tests as $expression => $expected ) {
+			$query = "SELECT $expression $from";
+			$this->assertSame( array( $expected ), $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
 		}
 	}
 
