@@ -2839,14 +2839,21 @@ class WP_MySQL_On_SQLite extends PDO {
 				);
 			}
 
-			// 2. Create an alias to table name map.
+			/*
+			 * 2. Create an alias to table name map.
+			 *
+			 * Tables inside subqueries are skipped, so that a table alias in
+			 * a subquery can't shadow a DELETE target.
+			 */
 			$alias_map      = array();
 			$table_ref_list = $node->get_first_child_node( 'tableReferenceList' );
-			foreach ( $table_ref_list->get_descendant_nodes( 'singleTable' ) as $single_table ) {
+			foreach ( $this->get_single_tables_outside_subqueries( $table_ref_list ) as $single_table ) {
 				$table_ref  = $single_table->get_first_child_node( 'tableRef' );
 				$alias_node = $single_table->get_first_child_node( 'tableAlias' );
 				if ( $alias_node ) {
-					$alias = $this->unquote_sqlite_identifier( $this->translate( $alias_node ) );
+					$alias = $this->unquote_sqlite_identifier(
+						$this->translate( $alias_node->get_first_child_node( 'identifier' ) )
+					);
 				} else {
 					$alias = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
 				}
@@ -2963,8 +2970,44 @@ class WP_MySQL_On_SQLite extends PDO {
 			return;
 		}
 
-		$query                       = $this->translate( $node );
+		/*
+		 * MySQL allows a table alias without the AS keyword, but SQLite requires
+		 * it in a DELETE statement. For instance, the following query:
+		 *   DELETE FROM t x WHERE x.c = 2;
+		 * Will be rewritten to:
+		 *   DELETE FROM t AS x WHERE x.c = 2;
+		 */
+		$parts = array();
+		foreach ( $node->get_children() as $child ) {
+			if ( $child instanceof WP_Parser_Node && 'tableAlias' === $child->rule_name ) {
+				$parts[] = 'AS ' . $this->translate( $child->get_first_child_node( 'identifier' ) );
+			} else {
+				$parts[] = $this->translate( $child );
+			}
+		}
+
+		$query                       = implode( ' ', array_filter( $parts, 'is_string' ) );
 		$this->last_result_statement = $this->execute_sqlite_query( $query );
+	}
+
+	/**
+	 * Get all "singleTable" descendant nodes of a node, except for those in subqueries.
+	 *
+	 * The nodes are collected in the same order as by "get_descendant_nodes()".
+	 *
+	 * @param  WP_Parser_Node $node The AST node to search.
+	 * @return WP_Parser_Node[]     The "singleTable" nodes outside of subqueries.
+	 */
+	private function get_single_tables_outside_subqueries( WP_Parser_Node $node ): array {
+		$single_tables = array();
+		foreach ( $node->get_child_nodes() as $child ) {
+			if ( 'singleTable' === $child->rule_name ) {
+				$single_tables[] = $child;
+			} elseif ( 'subquery' !== $child->rule_name ) {
+				$single_tables = array_merge( $single_tables, $this->get_single_tables_outside_subqueries( $child ) );
+			}
+		}
+		return $single_tables;
 	}
 
 	/**

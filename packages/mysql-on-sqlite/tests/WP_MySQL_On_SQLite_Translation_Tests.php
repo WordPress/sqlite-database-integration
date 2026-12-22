@@ -539,6 +539,18 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			'DELETE FROM `t` WHERE rowid IN ( SELECT rowid FROM `t` AS `a` WHERE `a`.`c` = 1 LIMIT 1 )',
 			'DELETE FROM t AS a WHERE a.c = 1 LIMIT 1'
 		);
+
+		// DELETE with a table alias.
+		$this->assertQuery(
+			'DELETE FROM `t` AS `a` WHERE `a`.`c` = 1',
+			'DELETE FROM t AS a WHERE a.c = 1'
+		);
+
+		// DELETE with a table alias without the AS keyword.
+		$this->assertQuery(
+			'DELETE FROM `t` AS `a` WHERE `a`.`c` = 1',
+			'DELETE FROM t a WHERE a.c = 1'
+		);
 	}
 
 	public function testCreateTable(): void {
