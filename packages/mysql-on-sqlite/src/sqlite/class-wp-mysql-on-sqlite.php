@@ -7207,7 +7207,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			$tokens = $expr->get_descendant_tokens();
 
 			// A number is a position in the SELECT item list.
-			if ( 1 === count( $tokens ) && WP_MySQL_Lexer::INT_NUMBER === $tokens[0]->id ) {
+			$is_position = 1 === count( $tokens ) && WP_MySQL_Lexer::INT_NUMBER === $tokens[0]->id;
+			if ( $is_position ) {
 				$select_items = array();
 				foreach ( $select_item_list->get_children() as $child ) {
 					$is_node = $child instanceof WP_Parser_Node;
@@ -7234,8 +7235,13 @@ class WP_MySQL_On_SQLite extends PDO {
 			$name                      = $this->get_column_ref_name( $column_ref );
 			$group_by_columns[ $name ] = true;
 
-			// The name can also be an alias of the column.
-			if ( ! $column_ref->get_first_descendant_node( 'dotIdentifier' ) ) {
+			/*
+			 * An unqualified name can also be an alias of the column.
+			 *
+			 * @TODO: When a table column has the same name as the alias, MySQL groups
+			 *        by the table column. We don't know the table columns here.
+			 */
+			if ( ! $is_position && ! $column_ref->get_first_descendant_node( 'dotIdentifier' ) ) {
 				foreach ( $alias_exprs[ $name ] ?? array() as $alias_expr ) {
 					$column_ref = $this->get_simple_column_ref( $alias_expr );
 					if ( null !== $column_ref ) {

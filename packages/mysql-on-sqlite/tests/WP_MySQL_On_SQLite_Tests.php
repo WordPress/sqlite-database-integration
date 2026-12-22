@@ -13775,6 +13775,7 @@ END;
 			'GROUP BY position, wildcard'   => array( 'SELECT *, MAX(id) AS n FROM t GROUP BY 3 HAVING n > 3', array( array( '1', 'a', '1' ) ) ),
 			'GROUP BY alias of the column'  => array( 'SELECT n AS x, MAX(id) AS n FROM t GROUP BY x HAVING n > 3', array( array( '5', '1' ) ) ),
 			'GROUP BY repeated alias'       => array( 'SELECT n AS x, MAX(id) AS n, t.n AS x FROM t GROUP BY x HAVING n > 3', array( array( '5', '1' ) ) ),
+			'GROUP BY position, name reuse' => array( 'SELECT id AS x, title AS id, MAX(id) AS title FROM t GROUP BY 1 HAVING title > 2', array( array( '3', 'c', '3' ) ) ),
 			'GROUP BY other position'       => array( 'SELECT title, MAX(id) AS n FROM t GROUP BY 1 HAVING n > 2', array( array( 'c', '3' ) ) ),
 			'GROUP BY other alias'          => array( 'SELECT title AS x, MAX(id) AS n FROM t GROUP BY x HAVING n > 2', array( array( 'c', '3' ) ) ),
 			'GROUP BY expression'           => array( 'SELECT id AS n FROM t GROUP BY id, n + 1 HAVING n > 2', array( array( '3' ) ) ),
