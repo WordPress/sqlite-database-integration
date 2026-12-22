@@ -134,7 +134,7 @@ try {
 	if ( null !== $value ) {
 		$query_monitor_active = in_array(
 			'query-monitor/query-monitor.php',
-			unserialize( $value->option_value ),
+			unserialize( $value->option_value, array( 'allowed_classes' => false ) ),
 			true
 		);
 	}
