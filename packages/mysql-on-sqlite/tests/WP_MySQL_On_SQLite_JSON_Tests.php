@@ -345,6 +345,92 @@ SQL
 		$this->assertMatchingIds( array( "JSON_QUOTE(s) = '\"a\"'" => array( 1 ) ) );
 	}
 
+	public function testJsonLengthFunction(): void {
+		$this->assertValues(
+			array(
+				'JSON_LENGTH(NULL)'                        => null,
+				"JSON_LENGTH('[]')"                        => '0',
+				"JSON_LENGTH('{}')"                        => '0',
+				"JSON_LENGTH('5')"                         => '1',
+				"JSON_LENGTH('\"abc\"')"                   => '1',
+				"JSON_LENGTH('null')"                      => '1',
+				"JSON_LENGTH('true')"                      => '1',
+				"JSON_LENGTH('[1,[2,3],null]')"            => '3',
+				"JSON_LENGTH('{\"a\":1,\"b\":{\"c\":2}}')" => '2',
+				"JSON_LENGTH('{\"a\":[1,2]}', '$')"        => '1',
+				"JSON_LENGTH('{\"a\":[1,2]}', '$.a')"      => '2',
+				"JSON_LENGTH('{\"a\":[1,2]}', '$.a[1]')"   => '1',
+				"JSON_LENGTH('{\"a\":[1,2]}', '$.b')"      => null,
+				"JSON_LENGTH('{\"a\":[1,2]}', NULL)"       => null,
+				"JSON_LENGTH(NULL, '$.a')"                 => null,
+				"JSON_LENGTH('{\"a\":[1,2]}', CONCAT('$.', 'a'))" => '2',
+				'JSON_LENGTH(JSON_ARRAY(1, 2))'            => '2',
+				"JSON_LENGTH((SELECT '[1,2]'))"            => '2',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_LENGTH(value)'                    => array( '3', '1', null ),
+				'JSON_LENGTH(t.value)'                  => array( '3', '1', null ),
+				"JSON_LENGTH(j, '$.arr')"               => array( '4', '0', null ),
+				"JSON_LENGTH(j->'$.arr')"               => array( '4', '0', null ),
+				"JSON_LENGTH(JSON_EXTRACT(j, '$.arr'))" => array( '4', '0', null ),
+				"JSON_LENGTH(j->'$.s')"                 => array( '1', '1', null ),
+				"JSON_LENGTH(j->'$.z')"                 => array( '1', null, null ),
+				"JSON_LENGTH(j->'$.o', '$.k')"          => array( '1', null, null ),
+				"IF(JSON_LENGTH(value) > 1, 'y', 'n')"  => array( 'y', 'n', 'n' ),
+				'(SELECT JSON_LENGTH(value) FROM t AS t2 WHERE t2.id = t.id)' => array( '3', '1', null ),
+				'(SELECT JSON_LENGTH(t.value) FROM t AS t2 WHERE t2.id = 3)' => array( '3', '1', null ),
+				'SUM(JSON_LENGTH(value))'               => array( '4' ),
+			),
+			array( 'SUM(JSON_LENGTH(value))' => 'FROM t' )
+		);
+		$this->assertMatchingIds(
+			array(
+				'JSON_LENGTH(value) > 1'      => array( 1 ),
+				"JSON_LENGTH(j, '$.arr') = 0" => array( 2 ),
+				'JSON_LENGTH(value) IS NULL'  => array( 3 ),
+				'id IN (SELECT id FROM t WHERE JSON_LENGTH(value) = 1)' => array( 2 ),
+			)
+		);
+		$this->assertSame(
+			array( array( '2', '1' ), array( '1', '3' ) ),
+			$this->driver->query( 'SELECT id, JSON_LENGTH(value) AS length FROM t HAVING length > 0 ORDER BY length' )->fetchAll( PDO::FETCH_NUM )
+		);
+	}
+
+	public function testJsonKeysFunction(): void {
+		$this->assertValues(
+			array(
+				'JSON_KEYS(NULL)'                         => null,
+				"JSON_KEYS('{}')"                         => '[]',
+				"JSON_KEYS('[1]')"                        => null,
+				"JSON_KEYS('5')"                          => null,
+				"JSON_KEYS('null')"                       => null,
+				"JSON_KEYS('{\"a\":{\"x\":1}}')"          => '["a"]',
+				"JSON_KEYS('{\"a\":{\"x\":1}}', '$.a')"   => '["x"]',
+				"JSON_KEYS('{\"a\":{\"x\":1}}', '$.a.x')" => null,
+				"JSON_KEYS('{\"a\":{\"x\":1}}', '$.b')"   => null,
+				"JSON_KEYS('{\"a\":{\"x\":1}}', NULL)"    => null,
+				// MySQL sorts the keys by their length in bytes, and then by their bytes.
+				"JSON_KEYS('{\"b\":1,\"é\":2,\"cc\":3,\"a\":4,\"B\":5,\"1\":6}')" => '["1","B","a","b","cc","é"]',
+				"JSON_KEYS('{\"a\\\\\"b\":1}')"           => '["a\"b"]',
+				// The result is JSON.
+				"JSON_ARRAY(JSON_KEYS('{\"a\":1}'))"      => '[["a"]]',
+				"JSON_LENGTH(JSON_KEYS('{\"a\":1}'))"     => '1',
+				"JSON_UNQUOTE(JSON_EXTRACT(JSON_KEYS('{\"a\":1}'), '$[0]'))" => 'a',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_KEYS(value)'    => array( null, '["a"]', null ),
+				"JSON_KEYS(j->'$.o')" => array( '["k"]', '[]', null ),
+				"JSON_KEYS(j, '$.o')" => array( '["k"]', '[]', null ),
+				'JSON_KEYS(j)'        => array( '["a","f","n","o","q","r","s","t","z","arr"]', '["a","n","o","s","arr"]', null ),
+			)
+		);
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
@@ -364,6 +450,8 @@ SQL
 			"JSON_UNQUOTE(JSON_EXTRACT('abc', '$.a'))",
 			"JSON_TYPE('abc')",
 			"JSON_TYPE('')",
+			"JSON_LENGTH('abc')",
+			"JSON_KEYS('')",
 		);
 		foreach ( $expressions as $expression ) {
 			$this->assertQueryError( "SELECT $expression", 'SQLSTATE[HY000]: General error: 1 malformed JSON' );
@@ -372,7 +460,13 @@ SQL
 
 	public function testUnsupportedForms(): void {
 		$errors = array(
-			"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))" => 'JSON_EXTRACT() must have exactly one path when it is used in another JSON function',
+			"JSON_LENGTH(j, '$.*')"                        => "JSON path: '$.*'",
+			"JSON_KEYS(j, '$.*')"                          => "JSON path: '$.*'",
+			'JSON_LENGTH(MAX(value))'                      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
+			'JSON_LENGTH(JSON_ARRAY(COUNT(*)))'            => 'JSON_LENGTH() with an aggregate or window function in its arguments',
+			'JSON_LENGTH(FIRST_VALUE(value) OVER ())'      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
+			"JSON_KEYS(value, CONCAT('$[', MAX(id), ']'))" => 'JSON_KEYS() with an aggregate or window function in its arguments',
+			"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))"  => 'JSON_EXTRACT() must have exactly one path when it is used in another JSON function',
 		);
 		foreach ( array( 'RETURNING SIGNED', 'NULL ON EMPTY', "DEFAULT 'a' ON ERROR", 'RETURNING CHAR ERROR ON EMPTY ERROR ON ERROR' ) as $clause ) {
 			$errors[ "JSON_VALUE(j, '$.a' $clause)" ] = 'JSON_VALUE() with RETURNING, ON EMPTY, or ON ERROR';
@@ -384,10 +478,12 @@ SQL
 
 	public function testIncorrectArgumentCount(): void {
 		$expressions = array(
-			'JSON_UNQUOTE()'         => 'JSON_UNQUOTE',
-			"json_unquote('a', 'b')" => 'json_unquote',
-			"JSON_TYPE('1', '$')"    => 'JSON_TYPE',
-			'JSON_QUOTE()'           => 'JSON_QUOTE',
+			'JSON_UNQUOTE()'              => 'JSON_UNQUOTE',
+			"json_unquote('a', 'b')"      => 'json_unquote',
+			"JSON_TYPE('1', '$')"         => 'JSON_TYPE',
+			'JSON_QUOTE()'                => 'JSON_QUOTE',
+			"JSON_LENGTH('[]', '$', '$')" => 'JSON_LENGTH',
+			'JSON_KEYS()'                 => 'JSON_KEYS',
 		);
 		foreach ( $expressions as $expression => $name ) {
 			$driver_message = "Incorrect parameter count in the call to native function '$name'";

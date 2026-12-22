@@ -349,6 +349,8 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * maximum number of their arguments.
 	 */
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
+		'JSON_KEYS'    => array( 1, 2 ),
+		'JSON_LENGTH'  => array( 1, 2 ),
 		'JSON_QUOTE'   => array( 1, 1 ),
 		'JSON_TYPE'    => array( 1, 1 ),
 		'JSON_UNQUOTE' => array( 1, 1 ),
@@ -5667,6 +5669,34 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		switch ( strtoupper( $name ) ) {
+			case 'JSON_KEYS':
+				// MySQL sorts the keys by their length in bytes, and then by their bytes.
+				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
+				return sprintf(
+					// The outer json() marks the result as JSON. SQLite drops the mark from a subquery result.
+					'json(%s)',
+					$this->get_json_each_sql(
+						"CASE WHEN json_type(json_document, json_path) = 'object' THEN (SELECT json_group_array(key)"
+							. ' FROM (SELECT key FROM json_each(json_document, json_path) ORDER BY LENGTH(CAST(key AS BLOB)), key)) END',
+						array(
+							'json_document' => $document,
+							'json_path'     => $path,
+						),
+						$node,
+						'JSON_KEYS()'
+					)
+				);
+			case 'JSON_LENGTH':
+				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
+				return $this->get_json_each_sql(
+					'CASE WHEN json_type(json_document, json_path) IS NOT NULL THEN (SELECT COUNT(*) FROM json_each(json_document, json_path)) END',
+					array(
+						'json_document' => $document,
+						'json_path'     => $path,
+					),
+					$node,
+					'JSON_LENGTH()'
+				);
 			case 'JSON_QUOTE':
 				/*
 				 * SQLite returns the string "null" for NULL. A quoted string is never
@@ -5735,6 +5765,38 @@ class WP_MySQL_On_SQLite extends PDO {
 			$path,
 			$json_null
 		);
+	}
+
+	/**
+	 * Get SQL that evaluates an expression using json_each().
+	 *
+	 * The json_each() table has columns like "id", "key", "type", and "value".
+	 * In its arguments, a table column with such a name would be resolved to the
+	 * column of json_each(). Therefore, the arguments are evaluated in a nested
+	 * subquery, and the expression refers to them by the names given here.
+	 *
+	 * In that subquery, aggregate and window functions would be evaluated for its
+	 * single row, and not for the rows of the query, so they can't be supported.
+	 *
+	 * @param  string         $expression The SQL expression using the arguments.
+	 * @param  string[]       $arguments  A map of argument names to their SQL.
+	 * @param  WP_Parser_Node $node       The AST node of the translated MySQL expression.
+	 * @param  string         $name       The name of the MySQL function or operator.
+	 * @return string                     The SQL that evaluates the expression.
+	 * @throws WP_MySQL_On_SQLite_Exception When there is an aggregate or window function.
+	 */
+	private function get_json_each_sql( string $expression, array $arguments, WP_Parser_Node $node, string $name ): string {
+		if ( count( $this->get_nodes_outside_subqueries( $node, array( 'sumExpr', 'windowFunctionCall' ) ) ) > 0 ) {
+			throw $this->new_not_supported_exception(
+				sprintf( '%s with an aggregate or window function in its arguments', $name )
+			);
+		}
+
+		$columns = array();
+		foreach ( $arguments as $column => $sql ) {
+			$columns[] = sprintf( '%s AS %s', $sql, $column );
+		}
+		return sprintf( '(SELECT %s FROM (SELECT %s))', $expression, implode( ', ', $columns ) );
 	}
 
 	/**
@@ -7442,6 +7504,25 @@ class WP_MySQL_On_SQLite extends PDO {
 			$node = $child;
 		}
 		return $node;
+	}
+
+	/**
+	 * Get descendant AST nodes that belong to the same query as a given node.
+	 *
+	 * @param  WP_Parser_Node $node       The AST node to search in.
+	 * @param  string[]       $rule_names The rule names of the nodes to find.
+	 * @return WP_Parser_Node[]           The outermost matching nodes.
+	 */
+	private function get_nodes_outside_subqueries( WP_Parser_Node $node, array $rule_names ): array {
+		$nodes = array();
+		foreach ( $node->get_child_nodes() as $child ) {
+			if ( in_array( $child->rule_name, $rule_names, true ) ) {
+				$nodes[] = $child;
+			} elseif ( 'subquery' !== $child->rule_name ) {
+				$nodes = array_merge( $nodes, $this->get_nodes_outside_subqueries( $child, $rule_names ) );
+			}
+		}
+		return $nodes;
 	}
 
 	/**
