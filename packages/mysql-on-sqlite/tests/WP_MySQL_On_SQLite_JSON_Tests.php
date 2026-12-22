@@ -523,12 +523,133 @@ SQL
 		$this->assertSame( 1, substr_count( $sql, 'marker' ) );
 	}
 
+	public function testMemberOfOperator(): void {
+		$json = '\'[23,"abc",17,"ab",1.5]\'';
+		$this->assertValues(
+			array(
+				"17 MEMBER OF($json)"                     => '1',
+				"'ab' MEMBER OF($json)"                   => '1',
+				"1.5 MEMBER OF($json)"                    => '1',
+				"7 MEMBER OF($json)"                      => '0',
+				"'AB' MEMBER OF($json)"                   => '0',
+				"1 MEMBER OF('[1.0]')"                    => '1',
+				// There is no conversion between strings and numbers.
+				"'17' MEMBER OF($json)"                   => '0',
+				"17 MEMBER OF('[\"17\"]')"                => '0',
+				// Strings are not equal to other JSON values.
+				"'true' MEMBER OF('[true]')"              => '0',
+				"'null' MEMBER OF('[null]')"              => '0',
+				"'[1,2]' MEMBER OF('[[1,2]]')"            => '0',
+				"'[1, 2]' MEMBER OF('[[1,2]]')"           => '0',
+				"'{\"a\":1}' MEMBER OF('[{\"a\":1}]')"    => '0',
+				// Booleans are not equal to numbers.
+				"1 MEMBER OF('[true]')"                   => '0',
+				"0 MEMBER OF('[false]')"                  => '0',
+				"TRUE MEMBER OF('[1]')"                   => '0',
+				"TRUE MEMBER OF('[true]')"                => '1',
+				"FALSE MEMBER OF('[false]')"              => '1',
+				"TRUE MEMBER OF('[false]')"               => '0',
+				"(1 = 1) MEMBER OF('[true]')"             => '1',
+				"(1 = 2) MEMBER OF('[true,1,0]')"         => '0',
+				"(1 IN (1, 2)) MEMBER OF('[true]')"       => '1',
+				"(2 IS NULL) MEMBER OF('[false]')"        => '1',
+				"(2 BETWEEN 1 AND 3) MEMBER OF('[true]')" => '1',
+				// A scalar is handled as an array with a single value, an object is not.
+				"1 MEMBER OF('1')"                        => '1',
+				"'a' MEMBER OF('\"a\"')"                  => '1',
+				"1 MEMBER OF('{\"a\":1}')"                => '0',
+				"1 MEMBER OF('[]')"                       => '0',
+				"NULL MEMBER OF('[null]')"                => null,
+				'1 MEMBER OF(NULL)'                       => null,
+				"'a' MEMBER OF(JSON_ARRAY('a'))"          => '1',
+				"(1 + 1) MEMBER OF('[2]')"                => '1',
+				"CONCAT('a', 'b') MEMBER OF('[\"ab\"]')"  => '1',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'id MEMBER OF(value)'                     => array( '1', '0', null ),
+				"s MEMBER OF('[\"a\"]')"                  => array( '1', '0', null ),
+				// Column types and collations have no effect.
+				"s MEMBER OF('[\"A\"]')"                  => array( '0', '0', null ),
+				"n MEMBER OF('[\"5\",10]')"               => array( '0', '1', null ),
+				"s MEMBER OF(j->'$.arr')"                 => array( '0', '0', null ),
+				"'x' MEMBER OF(JSON_EXTRACT(j, '$.arr'))" => array( '1', '0', null ),
+				"TRUE MEMBER OF(j->'$.arr')"              => array( '1', '0', null ),
+				"'5' MEMBER OF(j->'$.s')"                 => array( '1', '0', null ),
+				"j->>'$.n' MEMBER OF('[\"5\",10]')"       => array( '1', '0', null ),
+			)
+		);
+		$this->assertMatchingIds(
+			array(
+				'3 MEMBER OF(value)'                   => array( 1 ),
+				'NOT 3 MEMBER OF(value)'               => array( 2 ),
+				'(3 MEMBER OF(value)) IS NULL'         => array( 3 ),
+				"'x' MEMBER OF(j->'$.arr') AND id = 1" => array( 1 ),
+			)
+		);
+	}
+
+	public function testRejectsMemberOfOperatorWithJsonOnTheLeftSide(): void {
+		$queries = array(
+			"SELECT CAST('[4]' AS JSON) MEMBER OF('[[4]]')",
+			"SELECT CONVERT('[4]', JSON) MEMBER OF('[[4]]')",
+			"SELECT JSON_ARRAY(4) MEMBER OF('[[4]]')",
+			"SELECT (JSON_OBJECT()) MEMBER OF('[{}]')",
+			"SELECT COALESCE(JSON_ARRAY(4), NULL) MEMBER OF('[[4]]')",
+			"SELECT (SELECT value FROM t WHERE id = 1) MEMBER OF('[[4]]')",
+			"SELECT j->'$.a' MEMBER OF('[1]') FROM t",
+			"SELECT JSON_EXTRACT(j, '$.a') MEMBER OF('[1]') FROM t",
+
+			// JSON columns.
+			"SELECT value MEMBER OF('[1]') FROM t",
+			"SELECT VALUE MEMBER OF('[1]') FROM t",
+			"SELECT t.value MEMBER OF('[1]') FROM t",
+			"SELECT wp.t.value MEMBER OF('[1]') FROM t",
+			"SELECT x.value MEMBER OF('[1]') FROM t AS x",
+			"SELECT id FROM t WHERE value MEMBER OF('[1]')",
+			"SELECT id FROM t GROUP BY id, value HAVING value MEMBER OF('[1]')",
+			"SELECT id FROM t ORDER BY value MEMBER OF('[1]')",
+			"SELECT a.id FROM t AS a JOIN t AS b ON b.value MEMBER OF('[1]')",
+			"SELECT id FROM t WHERE EXISTS (SELECT 1 WHERE value MEMBER OF('[1]'))",
+			"SELECT q.x MEMBER OF('[1]') FROM (SELECT value AS x FROM t) AS q",
+			"SELECT q.value MEMBER OF('[1]') FROM (SELECT * FROM t) AS q",
+			"SELECT q.value MEMBER OF('[1]') FROM (SELECT x.* FROM t AS x) AS q",
+			"SELECT q.x MEMBER OF('[1]') FROM (SELECT JSON_ARRAY(1) AS x) AS q",
+			"WITH q AS (SELECT value AS x FROM t) SELECT x MEMBER OF('[1]') FROM q",
+			"WITH t AS (SELECT * FROM t) SELECT value MEMBER OF('[1]') FROM t",
+			"WITH a AS (SELECT * FROM t), b AS (SELECT value AS x FROM a) SELECT x MEMBER OF('[1]') FROM b",
+			"UPDATE t SET n = 1 WHERE value MEMBER OF('[1]')",
+			"DELETE FROM t WHERE value MEMBER OF('[1]')",
+		);
+		foreach ( $queries as $query ) {
+			$this->assertQueryError(
+				$query,
+				'MySQL query not supported. Cause: MEMBER OF with a JSON value on the left side'
+			);
+		}
+	}
+
+	public function testMemberOfOperatorWithNamesOfJsonColumns(): void {
+		// The columns have the same names as JSON columns, but they don't contain JSON.
+		$queries = array(
+			"SELECT q.value MEMBER OF('[1]') FROM (SELECT id AS value FROM t) AS q",
+			"SELECT value MEMBER OF('[1]') FROM (SELECT id AS value, value AS x FROM t) AS q",
+			"SELECT (SELECT value MEMBER OF('[1]') FROM (SELECT 1 AS value) AS q) FROM t WHERE id = 1",
+			"WITH t AS (SELECT 1 AS value) SELECT value MEMBER OF('[1]') FROM t",
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( '1', $this->driver->query( $query )->fetchColumn(), $query );
+		}
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
 			"j ->> '$.a'",
 			"JSON_UNQUOTE( j->'$.a' )",
 			"JSON_VALUE(j, '$.a')",
+			'1 MEMBER OF(value)',
 		);
 		foreach ( $expressions as $expression ) {
 			$row = $this->driver->query( "SELECT $expression FROM t" )->fetch( PDO::FETCH_ASSOC );
@@ -545,6 +666,7 @@ SQL
 			"JSON_LENGTH('abc')",
 			"JSON_CONTAINS_PATH('abc', 'one', '$.a')",
 			"JSON_MERGE_PATCH('{}', 'abc')",
+			"1 MEMBER OF('abc')",
 			"JSON_KEYS('')",
 		);
 		foreach ( $expressions as $expression ) {
@@ -554,6 +676,9 @@ SQL
 
 	public function testUnsupportedForms(): void {
 		$errors = array(
+			"1 MEMBER OF(j->'$.*')"                        => "JSON path: '$.*'",
+			"COUNT(*) MEMBER OF('[1]')"                    => 'MEMBER OF with an aggregate or window function in its arguments',
+			'1 MEMBER OF(MAX(value))'                      => 'MEMBER OF with an aggregate or window function in its arguments',
 			"JSON_LENGTH(j, '$.*')"                        => "JSON path: '$.*'",
 			"JSON_KEYS(j, '$.*')"                          => "JSON path: '$.*'",
 			"JSON_CONTAINS_PATH(j, 'one', '$.*')"          => "JSON path: '$.*'",
