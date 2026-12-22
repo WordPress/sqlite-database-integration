@@ -345,6 +345,14 @@ class WP_MySQL_On_SQLite extends PDO {
 	);
 
 	/**
+	 * MySQL JSON functions that need a translation, with the minimum and the
+	 * maximum number of their arguments.
+	 */
+	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
+		'JSON_UNQUOTE' => array( 1, 1 ),
+	);
+
+	/**
 	 * A map of MySQL data types to implicit default values for non-strict mode.
 	 *
 	 * In MySQL, when STRICT_TRANS_TABLES and STRICT_ALL_TABLES modes are disabled,
@@ -4455,11 +4463,29 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_bit_expr( $node );
 			case 'simpleExprBody':
 				return $this->translate_simple_expr_body( $node );
+			case 'boolPri':
+				$children = $node->get_children();
+				if ( 3 === count( $children ) && $children[2] instanceof WP_Parser_Node && 'predicate' === $children[2]->rule_name ) {
+					return sprintf(
+						'%s %s %s',
+						$this->translate_comparison_operand( $children[0], $children[2] ),
+						$this->translate( $children[1] ),
+						$this->translate_comparison_operand( $children[2], $children[0] )
+					);
+				}
+				return $this->translate_sequence( $children );
 			case 'predicate':
 				$operations = $node->get_first_child_node( 'predicateOperations' );
 				$token      = null === $operations ? null : $operations->get_first_child_token();
 				if ( null !== $token && WP_MySQL_Lexer::REGEXP_SYMBOL === $token->id ) {
 					return $this->translate_regexp_predicate( $node, $operations );
+				}
+				if ( null !== $token && WP_MySQL_Lexer::BETWEEN_SYMBOL === $token->id ) {
+					return sprintf(
+						'%s %s',
+						$this->translate_comparison_operand( $node->get_first_child_node(), $operations->get_first_child_node( 'bitExpr' ) ),
+						$this->translate_sequence( array_slice( $node->get_children(), 1 ) )
+					);
 				}
 				return $this->translate_sequence( $node->get_children() );
 			case 'predicateOperations':
@@ -5156,6 +5182,15 @@ class WP_MySQL_On_SQLite extends PDO {
 			);
 		}
 
+		// Translate "column->>path".
+		$json_operator = $node->get_first_child_node( 'jsonOperator' );
+		if ( null !== $json_operator && $json_operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL ) ) {
+			return $this->get_unquoted_json_sql(
+				$this->translate( $node->get_first_child_node( 'columnRef' ) ),
+				$this->translate_json_path( $json_operator->get_first_child_node( 'textStringLiteral' ) )
+			);
+		}
+
 		return $this->translate_sequence( $node->get_children() );
 	}
 
@@ -5242,6 +5277,59 @@ class WP_MySQL_On_SQLite extends PDO {
 			return sprintf( 'CAST(%s AS TEXT) COLLATE BINARY', $this->translate( $expr ) );
 		}
 		return sprintf( 'CAST(%s AS %s)', $this->translate( $expr ), $this->translate( $cast_type ) );
+	}
+
+	/**
+	 * Translate an operand of a MySQL comparison to SQLite.
+	 *
+	 * An unquoted JSON value is a string. In MySQL, comparing a string with
+	 * a number compares them as numbers. SQLite does so only when the number is
+	 * a column. Otherwise, it would convert the number to a string.
+	 *
+	 * TODO: This applies to all strings, not only to unquoted JSON values.
+	 *
+	 * @param  WP_Parser_Node $node       The AST node of the operand.
+	 * @param  WP_Parser_Node $other      The AST node of the operand that it is compared with.
+	 * @return string                     The translated operand.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_comparison_operand( WP_Parser_Node $node, WP_Parser_Node $other ): string {
+		$sql = $this->translate( $node );
+		if ( ! $this->is_unquoted_json( $node ) || $this->is_unquoted_json( $other ) ) {
+			return $sql;
+		}
+
+		switch ( $this->get_inner_expression( $other )->rule_name ) {
+			case 'columnRef':
+			case 'textLiteral':
+			case 'textStringLiteral':
+				return $sql;
+			case 'numLiteral':
+			case 'boolLiteral':
+				return sprintf( 'CAST(%s AS NUMERIC)', $sql );
+			default:
+				// The type of other expressions is known only when they are evaluated.
+				return sprintf(
+					"CASE WHEN typeof(%1\$s) IN ('integer', 'real') THEN CAST(%2\$s AS NUMERIC) ELSE %2\$s END",
+					$this->translate( $other ),
+					$sql
+				);
+		}
+	}
+
+	/**
+	 * Check if an expression returns an unquoted JSON value.
+	 *
+	 * @param  WP_Parser_Node $node The expression AST node.
+	 * @return bool                 True for "->>" and JSON_UNQUOTE().
+	 */
+	private function is_unquoted_json( WP_Parser_Node $node ): bool {
+		$expr = $this->get_inner_expression( $node );
+		if ( 'simpleExprBody' === $expr->rule_name ) {
+			$operator = $expr->get_first_child_node( 'jsonOperator' );
+			return null !== $operator && $operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL );
+		}
+		return 'JSON_UNQUOTE' === $this->get_function_name( $expr );
 	}
 
 	/**
@@ -5438,6 +5526,10 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->unquote_sqlite_identifier( $this->translate( $nodes[0] ) )
 		);
 
+		if ( isset( self::JSON_FUNCTION_ARGUMENT_COUNTS[ $name ] ) ) {
+			return $this->translate_json_function( $node );
+		}
+
 		$args = array();
 		if ( isset( $nodes[1] ) ) {
 			foreach ( $nodes[1]->get_child_nodes() as $child ) {
@@ -5543,6 +5635,171 @@ class WP_MySQL_On_SQLite extends PDO {
 			default:
 				return $this->translate_sequence( $node->get_children() );
 		}
+	}
+
+	/**
+	 * Translate a MySQL JSON function call to SQLite.
+	 *
+	 * @param  WP_Parser_Node $node       The "functionCall" AST node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_json_function( WP_Parser_Node $node ): string {
+		$nodes = $node->get_child_nodes();
+		$name  = $this->unquote_sqlite_identifier( $this->translate( $nodes[0] ) );
+		$args  = isset( $nodes[1] ) ? $nodes[1]->get_child_nodes() : array();
+
+		list( $min_count, $max_count ) = self::JSON_FUNCTION_ARGUMENT_COUNTS[ strtoupper( $name ) ];
+		if ( count( $args ) < $min_count || count( $args ) > $max_count ) {
+			$driver_message = sprintf( "Incorrect parameter count in the call to native function '%s'", $name );
+			throw $this->new_driver_exception(
+				'SQLSTATE[42000]: Syntax error or access violation: 1582 ' . $driver_message,
+				'42000',
+				null,
+				array( '42000', 1582, $driver_message )
+			);
+		}
+
+		switch ( strtoupper( $name ) ) {
+			case 'JSON_UNQUOTE':
+				// JSON_UNQUOTE(JSON_EXTRACT(document, path)) equals "document->>path".
+				$extraction = $this->get_json_extraction( $args[0] );
+				if ( null !== $extraction ) {
+					return $this->get_unquoted_json_sql( $extraction[0], $extraction[1] );
+				}
+
+				/*
+				 * Only a value in double quotes is parsed as JSON. Any other value
+				 * is returned as it is, even when it isn't valid JSON.
+				 *
+				 * See "get_unquoted_json_sql()" for the conversion to a string.
+				 */
+				return sprintf(
+					"CAST(COALESCE(json_extract(CASE WHEN (%1\$s) LIKE '\"%%\"' THEN %1\$s END, '$'), %1\$s) || '' AS TEXT)",
+					$this->translate( $args[0] )
+				);
+			default:
+				throw $this->new_invalid_input_exception();
+		}
+	}
+
+	/**
+	 * Get SQL that extracts a JSON value as a string without the JSON quotes.
+	 *
+	 * SQLite's "->>" operator is different. It requires SQLite 3.38.0, returns 1
+	 * for true and 0 for false, and doesn't distinguish null from a missing path.
+	 *
+	 * CAST() makes SQLite compare the result as a string, also with a number.
+	 * The concatenation drops SQLite's internal mark that the value is JSON.
+	 * Otherwise, JSON functions would embed an array or object instead of a string.
+	 *
+	 * @param  string $document The SQL of the JSON document.
+	 * @param  string $path     The SQL of the path in the document.
+	 * @return string           The SQL of the unquoted value.
+	 */
+	private function get_unquoted_json_sql( string $document, string $path ): string {
+		return sprintf(
+			"CAST(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' ELSE json_extract(%1\$s, %2\$s) END || '' AS TEXT)",
+			$document,
+			$path
+		);
+	}
+
+	/**
+	 * Get the document and the path of an expression that extracts a JSON value.
+	 *
+	 * In MySQL, the expression returns JSON. In SQLite, json_extract() returns an
+	 * SQL value: a string without quotes, 1 for true, or NULL for null. Functions
+	 * with a JSON argument must therefore read it from the original document.
+	 *
+	 * @param  WP_Parser_Node $node The expression AST node.
+	 * @return string[]|null        The SQL of the document and of the path, or null when
+	 *                              the expression is neither JSON_EXTRACT() nor "->".
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function get_json_extraction( WP_Parser_Node $node ): ?array {
+		$expr = $this->get_inner_expression( $node );
+
+		if ( 'simpleExprBody' === $expr->rule_name ) {
+			$operator = $expr->get_first_child_node( 'jsonOperator' );
+			if ( null === $operator || ! $operator->has_child_token( WP_MySQL_Lexer::JSON_SEPARATOR_SYMBOL ) ) {
+				return null;
+			}
+			return array(
+				$this->translate( $expr->get_first_child_node( 'columnRef' ) ),
+				$this->translate_json_path( $operator->get_first_child_node( 'textStringLiteral' ) ),
+			);
+		}
+
+		if ( 'JSON_EXTRACT' !== $this->get_function_name( $expr ) ) {
+			return null;
+		}
+
+		$arg_list = $expr->get_first_child_node( 'udfExprList' );
+		$args     = null === $arg_list ? array() : $arg_list->get_child_nodes();
+		if ( 2 !== count( $args ) ) {
+			throw $this->new_not_supported_exception(
+				'JSON_EXTRACT() must have exactly one path when it is used in another JSON function'
+			);
+		}
+
+		// For nested extractions, join the paths: "$.a" and "$.b" become "$.a.b".
+		$path       = $this->translate_json_path( $args[1] );
+		$extraction = $this->get_json_extraction( $args[0] );
+		if ( null === $extraction ) {
+			return array( $this->translate( $args[0] ), $path );
+		}
+		return array( $extraction[0], sprintf( '%s || SUBSTR(%s, 2)', $extraction[1], $path ) );
+	}
+
+	/**
+	 * Translate a MySQL JSON path to SQLite.
+	 *
+	 * SQLite doesn't allow spaces between the parts of a path, and it uses "#-1"
+	 * instead of "last". It has no wildcards. For "$.*", it looks up a key "*".
+	 *
+	 * Only a path literal can be checked and translated. The value of any other
+	 * expression is passed to SQLite unchanged.
+	 *
+	 * @param  WP_Parser_Node $node       The AST node of the path expression.
+	 * @return string                     The translated path.
+	 * @throws WP_MySQL_On_SQLite_Exception When the path is not supported.
+	 */
+	private function translate_json_path( WP_Parser_Node $node ): string {
+		$expr = $this->get_inner_expression( $node );
+		if ( 'textLiteral' !== $expr->rule_name && 'textStringLiteral' !== $expr->rule_name ) {
+			return sprintf( '(%s)', $this->translate( $expr ) );
+		}
+
+		$path = '';
+		foreach ( $expr->get_descendant_tokens() as $token ) {
+			if ( WP_MySQL_Lexer::UNDERSCORE_CHARSET !== $token->id ) {
+				$path .= $token->get_value();
+			}
+		}
+
+		$space     = '[ \t\r\n]*';
+		$key       = '\.' . $space . '(?<key>[^ \t\r\n.[*"]+|"(?:[^"\\\\]|\\\\.)*")';
+		$index     = '\[' . $space . '(?:(?<index>\d+)|last(?:' . $space . '-' . $space . '(?<offset>\d+))?)' . $space . '\]';
+		$remaining = trim( $path, " \t\r\n" );
+		if ( '$' === substr( $remaining, 0, 1 ) ) {
+			$sqlite_path = '$';
+			$remaining   = substr( $remaining, 1 );
+			while ( preg_match( "/^$space(?:$key|$index)/", $remaining, $matches ) ) {
+				if ( '' !== ( $matches['key'] ?? '' ) ) {
+					$sqlite_path .= '.' . $matches['key'];
+				} elseif ( '' !== ( $matches['index'] ?? '' ) ) {
+					$sqlite_path .= '[' . $matches['index'] . ']';
+				} else {
+					$sqlite_path .= '[#-' . ( (int) ( $matches['offset'] ?? 0 ) + 1 ) . ']';
+				}
+				$remaining = substr( $remaining, strlen( $matches[0] ) );
+			}
+			if ( '' === $remaining ) {
+				return $this->quote_sqlite_value( $sqlite_path );
+			}
+		}
+		throw $this->new_not_supported_exception( sprintf( "JSON path: '%s'", $path ) );
 	}
 
 	/**
@@ -7107,6 +7364,49 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		return $node;
+	}
+
+	/**
+	 * Get the innermost AST node that represents a whole expression.
+	 *
+	 * This skips parentheses and nodes with a single child. For "(a > 1)", it
+	 * returns the "boolPri" node, and for "JSON_TYPE(a)", the "functionCall" node.
+	 *
+	 * @param  WP_Parser_Node $node The expression AST node.
+	 * @return WP_Parser_Node       The innermost node. For a column, its "columnRef" node.
+	 */
+	private function get_inner_expression( WP_Parser_Node $node ): WP_Parser_Node {
+		while ( 'columnRef' !== $node->rule_name && 'subquery' !== $node->rule_name ) {
+			$children = $node->get_children();
+			$child    = $children[0];
+			if (
+				3 === count( $children )
+				&& $child instanceof WP_MySQL_Token && WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $child->id
+				&& 1 === count( $children[1]->get_children() )
+			) {
+				$child = $children[1];
+			} elseif ( 1 !== count( $children ) ) {
+				break;
+			}
+			if ( ! $child instanceof WP_Parser_Node ) {
+				break;
+			}
+			$node = $child;
+		}
+		return $node;
+	}
+
+	/**
+	 * Get the uppercase name of a called function.
+	 *
+	 * @param  WP_Parser_Node $node The AST node.
+	 * @return string|null          The function name, or null when the node isn't a "functionCall".
+	 */
+	private function get_function_name( WP_Parser_Node $node ): ?string {
+		if ( 'functionCall' !== $node->rule_name ) {
+			return null;
+		}
+		return strtoupper( $this->unquote_sqlite_identifier( $this->translate( $node->get_first_child_node() ) ) );
 	}
 
 	/**

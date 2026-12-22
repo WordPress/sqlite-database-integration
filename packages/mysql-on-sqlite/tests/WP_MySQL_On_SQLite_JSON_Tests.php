@@ -1,0 +1,326 @@
+<?php
+
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Tests for MySQL JSON functions and operators.
+ *
+ * The expected values come from MySQL 8.4. The only difference is that MySQL
+ * adds a space after "," and ":" in JSON arrays and objects, and SQLite doesn't.
+ */
+class WP_MySQL_On_SQLite_JSON_Tests extends TestCase {
+	/** @var WP_MySQL_On_SQLite */
+	private $driver;
+
+	public function setUp(): void {
+		$this->driver = new WP_MySQL_On_SQLite( 'mysql-on-sqlite:path=:memory:;dbname=wp' );
+		$this->driver->setAttribute( PDO::ATTR_STRINGIFY_FETCHES, true );
+
+		// The "value" column has the same name as a column of SQLite's json_each().
+		$this->driver->query( 'CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(50), j JSON, value JSON)' );
+		$this->driver->query(
+			<<<'SQL'
+			INSERT INTO t VALUES
+				(1, 5, 'a', '{"a":1,"f":false,"n":5,"o":{"k":"v"},"q":"\\"hi\\"","r":1.5,"s":"5","t":true,"z":null,"arr":[1,"x",true,null]}', '[1,2,3]'),
+				(2, 10, 'b"c', '{"a":"x","n":10,"o":{},"s":"abc","arr":[]}', '{"a":1}'),
+				(3, NULL, NULL, NULL, NULL)
+SQL
+		);
+	}
+
+	public function testUnquotingExtractionOperator(): void {
+		$this->assertRowValues(
+			array(
+				"j->>'$.a'"                        => array( '1', 'x', null ),
+				"j->>'$.r'"                        => array( '1.5', null, null ),
+				"j->>'$.t'"                        => array( 'true', null, null ),
+				"j->>'$.f'"                        => array( 'false', null, null ),
+				"j->>'$.z'"                        => array( 'null', null, null ),
+				"j->>'$.missing'"                  => array( null, null, null ),
+				"j->>'$.arr'"                      => array( '[1,"x",true,null]', '[]', null ),
+				"j->>'$.o'"                        => array( '{"k":"v"}', '{}', null ),
+				"value->>'$'"                      => array( '[1,2,3]', '{"a":1}', null ),
+				// A string that contains quotes keeps them.
+				"j->>'$.q'"                        => array( '"hi"', null, null ),
+				// The result is a string.
+				"JSON_ARRAY(j->>'$.n', j->>'$.o')" => array( '["5","{\"k\":\"v\"}"]', '["10","{}"]', '[null,null]' ),
+				"j->>'$.n' + 1"                    => array( '6', '11', null ),
+			)
+		);
+	}
+
+	public function testJsonUnquoteFunction(): void {
+		$this->assertValues(
+			array(
+				'JSON_UNQUOTE(NULL)'                    => null,
+				"JSON_UNQUOTE('')"                      => '',
+				"JSON_UNQUOTE('abc')"                   => 'abc',
+				"JSON_UNQUOTE('\"abc\"')"               => 'abc',
+				"JSON_UNQUOTE('\"\"')"                  => '',
+				"JSON_UNQUOTE('\"')"                    => '"',
+				"JSON_UNQUOTE('\"a\" ')"                => '"a" ',
+				"JSON_UNQUOTE('[\"a\"]')"               => '["a"]',
+				"JSON_UNQUOTE('null')"                  => 'null',
+				// The JSON string contains escape sequences.
+				'JSON_UNQUOTE(\'"\\\\u0041\\\\n\\\\"b\\\\""\')' => "A\n\"b\"",
+				"JSON_UNQUOTE(JSON_ARRAY('a'))"         => '["a"]',
+				"JSON_ARRAY(JSON_UNQUOTE('\"5\"'), JSON_UNQUOTE(JSON_ARRAY(1)))" => '["5","[1]"]',
+				"JSON_UNQUOTE(CONCAT('\"', 'a', '\"'))" => 'a',
+				"JSON_UNQUOTE((SELECT '\"a\"'))"        => 'a',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_UNQUOTE(s)'      => array( 'a', 'b"c', null ),
+				'JSON_UNQUOTE(value)'  => array( '[1,2,3]', '{"a":1}', null ),
+				'JSON_UNQUOTE(MAX(s))' => array( 'b"c' ),
+			),
+			array( 'JSON_UNQUOTE(MAX(s))' => 'FROM t' )
+		);
+	}
+
+	public function testJsonUnquoteFunctionWithExtraction(): void {
+		// These forms are equal to the "->>" operator.
+		foreach ( array( "JSON_UNQUOTE(JSON_EXTRACT(j, '%s'))", "json_unquote((json_extract((j), ('%s'))))", "JSON_UNQUOTE(j->'%s')" ) as $format ) {
+			$this->assertRowValues(
+				array(
+					sprintf( $format, '$.a' )       => array( '1', 'x', null ),
+					sprintf( $format, '$.t' )       => array( 'true', null, null ),
+					sprintf( $format, '$.f' )       => array( 'false', null, null ),
+					sprintf( $format, '$.z' )       => array( 'null', null, null ),
+					sprintf( $format, '$.q' )       => array( '"hi"', null, null ),
+					sprintf( $format, '$.o' )       => array( '{"k":"v"}', '{}', null ),
+					sprintf( $format, '$.missing' ) => array( null, null, null ),
+				)
+			);
+		}
+
+		$this->assertRowValues(
+			array(
+				// Nested extraction.
+				"JSON_UNQUOTE(JSON_EXTRACT(j->'$.o', '$.k'))" => array( 'v', null, null ),
+				"JSON_UNQUOTE(JSON_EXTRACT(JSON_EXTRACT(j, '$.arr'), '$[2]'))" => array( 'true', null, null ),
+				// A path that isn't a literal.
+				"JSON_UNQUOTE(JSON_EXTRACT(j, CONCAT('$.', 't')))" => array( 'true', null, null ),
+				'JSON_UNQUOTE(JSON_EXTRACT(j, NULL))' => array( null, null, null ),
+			)
+		);
+	}
+
+	public function testJsonPaths(): void {
+		$json = '\'{"a b":{"c.d":"e"},"é":1,"list":["x","y","z"]}\'';
+		$this->assertValues(
+			array(
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$.\"a b\".\"c.d\"'))" => 'e',
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$ . \"a b\" . \"c.d\" '))" => 'e',
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$.é'))" => '1',
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$.list[1]'))" => 'y',
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$.list[ 1 ]'))" => 'y',
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$.list[9]'))" => null,
+				"JSON_UNQUOTE(JSON_EXTRACT($json, '$' '.list' '[0]'))" => 'x',
+			)
+		);
+
+		$unsupported_paths = array( '$.*', '$.list[*]', '$**.a', '$.list[1 to 2]', '$.list[-1]', '$.', 'list', '' );
+		foreach ( $unsupported_paths as $path ) {
+			$this->assertQueryError(
+				"SELECT JSON_UNQUOTE(JSON_EXTRACT($json, '$path'))",
+				"MySQL query not supported. Cause: JSON path: '$path'"
+			);
+			$this->assertQueryError(
+				"SELECT j->>'$path' FROM t",
+				"MySQL query not supported. Cause: JSON path: '$path'"
+			);
+		}
+	}
+
+	public function testJsonPathsWithLastArrayIndex(): void {
+		if ( version_compare( $this->driver->get_sqlite_version(), '3.31.0', '<' ) ) {
+			$this->markTestSkipped( 'Indexes from the end of an array require SQLite 3.31.0 or newer.' );
+		}
+
+		$this->assertValues(
+			array(
+				"JSON_UNQUOTE(JSON_EXTRACT('[1,2,3]', '$[last]'))" => '3',
+				"JSON_UNQUOTE(JSON_EXTRACT('[1,2,3]', '$[last-1]'))" => '2',
+				"JSON_UNQUOTE(JSON_EXTRACT('[1,2,3]', '$[ last - 2 ]'))" => '1',
+				"JSON_UNQUOTE(JSON_EXTRACT('[1,2,3]', '$[last-3]'))" => null,
+				"JSON_UNQUOTE(JSON_EXTRACT('{\"a\":[[1,2]]}', '$.a[last][last]'))" => '2',
+			)
+		);
+	}
+
+	public function testUnquotedJsonComparison(): void {
+		$expressions = array( "j->>'$.%s'", "JSON_UNQUOTE(JSON_EXTRACT(j, '$.%s'))" );
+		foreach ( $expressions as $format ) {
+			$a = sprintf( $format, 'a' );
+			$n = sprintf( $format, 'n' );
+			$this->assertMatchingIds(
+				array(
+					// The values are strings.
+					"$n = '5'"                            => array( 1 ),
+					"$n > '7'"                            => array(),
+					"$n BETWEEN '7' AND '9'"              => array(),
+					"$n IN ('5', '7')"                    => array( 1 ),
+					"$n = CONCAT('1', '0')"               => array( 2 ),
+					"$a = 'x'"                            => array( 2 ),
+					"$a = 'X'"                            => array(),
+					"$a <> 'x'"                           => array( 1 ),
+					"$a LIKE 'x%'"                        => array( 2 ),
+					"$a IS NULL"                          => array( 3 ),
+					// Numbers are compared as numbers.
+					"$n = 5"                              => array( 1 ),
+					"$n = 5.0"                            => array( 1 ),
+					"$n > 7"                              => array( 2 ),
+					"7 < $n"                              => array( 2 ),
+					"($n) > (7)"                          => array( 2 ),
+					"$n >= -1"                            => array( 1, 2 ),
+					"$n > 5 + 1"                          => array( 2 ),
+					"$n > ABS(-7)"                        => array( 2 ),
+					"$n > (SELECT 7)"                     => array( 2 ),
+					"$n <> 5"                             => array( 2 ),
+					"$n BETWEEN 7 AND 20"                 => array( 2 ),
+					"$n NOT BETWEEN 7 AND 20"             => array( 1 ),
+					"$n IN (5, 7)"                        => array( 1 ),
+					"$n = n"                              => array( 1, 2 ),
+					"$n > id"                             => array( 1, 2 ),
+					"NOT $n > 7"                          => array( 1 ),
+					"$n > 1 AND $n < 7"                   => array( 1 ),
+					// A string that isn't a number is converted to 0.
+					"$a = 0"                              => array( 2 ),
+					sprintf( $format, 't' ) . ' = 1'      => array(),
+					sprintf( $format, 't' ) . ' = TRUE'   => array(),
+					sprintf( $format, 't' ) . " = 'true'" => array( 1 ),
+					"$n = " . sprintf( $format, 's' )     => array( 1 ),
+				)
+			);
+		}
+
+		$this->assertValues(
+			array(
+				"JSON_UNQUOTE('\"1234567890123456789\"') = 1234567890123456789" => '1',
+				"IF(JSON_UNQUOTE('\"10\"') > 9, 'y', 'n')" => 'y',
+				"CASE WHEN JSON_UNQUOTE('\"10\"') > 9 THEN 'y' END" => 'y',
+			)
+		);
+	}
+
+	public function testUnquotedJsonOrderingAndGrouping(): void {
+		// Strings: '10' < '5'.
+		$this->assertSame(
+			array( '3', '2', '1' ),
+			$this->driver->query( "SELECT id FROM t ORDER BY j->>'$.n'" )->fetchAll( PDO::FETCH_COLUMN )
+		);
+		$this->assertSame(
+			array( array( null, '1' ), array( '10', '1' ), array( '5', '1' ) ),
+			$this->driver->query( "SELECT j->>'$.n' AS n, COUNT(*) FROM t GROUP BY j->>'$.n' ORDER BY n" )->fetchAll( PDO::FETCH_NUM )
+		);
+		$this->assertSame(
+			array( '2' ),
+			$this->driver->query( "SELECT id FROM t GROUP BY id, j HAVING j->>'$.n' > 7" )->fetchAll( PDO::FETCH_COLUMN )
+		);
+	}
+
+	public function testUnquotedJsonInUpdateAndDelete(): void {
+		$this->driver->query( "UPDATE t SET s = j->>'$.s' WHERE j->>'$.n' > 7" );
+		$this->assertRowValues( array( 's' => array( 'a', 'abc', null ) ) );
+
+		$this->driver->query( "DELETE FROM t WHERE JSON_UNQUOTE(JSON_EXTRACT(j, '$.t')) = 'true'" );
+		$this->assertRowValues( array( 'id' => array( '2', '3' ) ) );
+	}
+
+	public function testColumnNames(): void {
+		$expressions = array(
+			"j->>'$.a'",
+			"j ->> '$.a'",
+			"JSON_UNQUOTE( j->'$.a' )",
+		);
+		foreach ( $expressions as $expression ) {
+			$row = $this->driver->query( "SELECT $expression FROM t" )->fetch( PDO::FETCH_ASSOC );
+			$this->assertSame( array( $expression ), array_keys( $row ) );
+		}
+	}
+
+	public function testInvalidJson(): void {
+		$expressions = array(
+			"JSON_UNQUOTE('\"a\" b \"c\"')",
+			"JSON_UNQUOTE(JSON_EXTRACT('abc', '$.a'))",
+		);
+		foreach ( $expressions as $expression ) {
+			$this->assertQueryError( "SELECT $expression", 'SQLSTATE[HY000]: General error: 1 malformed JSON' );
+		}
+	}
+
+	public function testUnsupportedForms(): void {
+		$errors = array(
+			"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))" => 'JSON_EXTRACT() must have exactly one path when it is used in another JSON function',
+		);
+		foreach ( $errors as $expression => $cause ) {
+			$this->assertQueryError( "SELECT $expression FROM t", "MySQL query not supported. Cause: $cause" );
+		}
+	}
+
+	public function testIncorrectArgumentCount(): void {
+		$expressions = array(
+			'JSON_UNQUOTE()'         => 'JSON_UNQUOTE',
+			"json_unquote('a', 'b')" => 'json_unquote',
+		);
+		foreach ( $expressions as $expression => $name ) {
+			$driver_message = "Incorrect parameter count in the call to native function '$name'";
+			$exception      = $this->assertQueryError(
+				"SELECT $expression",
+				'SQLSTATE[42000]: Syntax error or access violation: 1582 ' . $driver_message
+			);
+			$this->assertSame( '42000', $exception->getCode() );
+			$this->assertSame( array( '42000', 1582, $driver_message ), $exception->errorInfo );
+		}
+	}
+
+	/**
+	 * Assert values of expressions that don't use a table.
+	 *
+	 * @param array<string, string|null> $tests The expected values by expression.
+	 */
+	private function assertValues( array $tests ): void {
+		foreach ( $tests as $expression => $expected ) {
+			$this->assertSame( $expected, $this->driver->query( "SELECT $expression" )->fetchColumn(), $expression );
+		}
+	}
+
+	/**
+	 * Assert values of expressions in all rows of the table.
+	 *
+	 * @param array<string, array<string|null>> $tests The expected values by expression.
+	 * @param array<string, string>             $from  Custom FROM clauses by expression.
+	 */
+	private function assertRowValues( array $tests, array $from = array() ): void {
+		foreach ( $tests as $expression => $expected ) {
+			$query = "SELECT $expression " . ( $from[ $expression ] ?? 'FROM t ORDER BY id' );
+			$this->assertSame( $expected, $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+	}
+
+	/**
+	 * Assert which rows of the table match a condition.
+	 *
+	 * @param array<string, int[]> $tests The expected row IDs by condition.
+	 */
+	private function assertMatchingIds( array $tests ): void {
+		foreach ( $tests as $condition => $expected ) {
+			$ids = $this->driver->query( "SELECT id FROM t WHERE $condition ORDER BY id" )->fetchAll( PDO::FETCH_COLUMN );
+			$this->assertSame( $expected, array_map( 'intval', $ids ), $condition );
+		}
+	}
+
+	private function assertQueryError( string $query, string $message ): WP_MySQL_On_SQLite_Exception {
+		$exception = null;
+		try {
+			$this->driver->query( $query );
+		} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+			$exception = $e;
+		}
+		$this->assertNotNull( $exception, "An exception was expected: $query" );
+		$this->assertSame( $message, $exception->getMessage(), $query );
+		return $exception;
+	}
+}
