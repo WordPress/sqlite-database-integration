@@ -4404,6 +4404,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $value;
 			case 'literal':
 				return $this->translate_literal( $node );
+			case 'boolLiteral':
+				/*
+				 * SQLite may resolve TRUE and FALSE as column names or as truth
+				 * tests after IS. An integer expression also avoids being treated
+				 * as a column position in ORDER BY or GROUP BY.
+				 */
+				return $node->has_child_token( WP_MySQL_Lexer::TRUE_SYMBOL ) ? '(1 + 0)' : '(0 + 0)';
 			case 'textLiteral':
 				return $this->translate_text_literal( $node );
 			case 'textStringLiteral':
@@ -4645,6 +4652,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_string_literal( $token->get_value() );
 			case WP_MySQL_Lexer::AUTO_INCREMENT_SYMBOL:
 				return 'AUTOINCREMENT';
+			case WP_MySQL_Lexer::NULL_SAFE_EQUAL_OPERATOR:
+				// In SQLite, IS compares any two values and treats NULLs as equal.
+				return 'IS';
 			case WP_MySQL_Lexer::BINARY_SYMBOL:
 				/*
 				 * "BINARY expr" is translated in "translate_simple_expr_body()".
@@ -5110,8 +5120,19 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * In SQLite, COLLATE BINARY is equivalent in comparison contexts.
 		 */
 		if ( null !== $token && WP_MySQL_Lexer::BINARY_SYMBOL === $token->id ) {
-			$expr = $node->get_first_child_node( 'simpleExpr' );
+			$expr = $node->get_first_child_node( 'simpleExprUnaryOperand' );
 			return sprintf( '%s COLLATE BINARY', $this->translate( $expr ) );
+		}
+
+		/*
+		 * Translate "!expr" to "(NOT expr)". With the HIGH_NOT_PRECEDENCE SQL mode,
+		 * this also applies to "NOT expr".
+		 *
+		 * SQLite has no "!" operator, and its NOT binds less tightly. The parentheses
+		 * also prevent SQLite from reading "a IS NOT b" as the IS NOT operator.
+		 */
+		if ( $node->has_child_node( 'not2Rule' ) ) {
+			return sprintf( '(NOT %s)', $this->translate( $node->get_first_child_node( 'simpleExprUnaryOperand' ) ) );
 		}
 
 		// Translate "CAST(expr AS type)" to its SQLite equivalent.
@@ -5137,9 +5158,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				// TODO: Emulate UNSIGNED cast. SQLite has no unsigned integer type.
 				return $this->translate_cast_expr( $expr, $cast_type );
 			} else {
-				// CONVERT(expr USING charset): Keep "expr" as is (no SQLite support).
+				// CONVERT(expr USING charset): Keep the expression grouped.
 				// TODO: Consider rejecting UTF-8-incompatible charsets.
-				return $this->translate( $expr );
+				return '(' . $this->translate( $expr ) . ')';
 			}
 		}
 

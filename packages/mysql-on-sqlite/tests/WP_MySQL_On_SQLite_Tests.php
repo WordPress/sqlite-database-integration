@@ -2134,11 +2134,385 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertCount( 1, $result );
 	}
 
+	/**
+	 * @dataProvider logicalNotExpressions
+	 */
+	public function testLogicalNotOperator( string $expression, ?string $expected ): void {
+		$result = $this->assertQuery( "SELECT $expression AS result" );
+		$this->assertSame( $expected, $result[0]->result );
+	}
+
+	public static function logicalNotExpressions(): array {
+		return array(
+			array( '!0', '1' ),
+			array( '!1', '0' ),
+			array( '!5', '0' ),
+			array( '!NULL', null ),
+			array( '! !5', '1' ),
+			array( '!TRUE', '0' ),
+			array( '!(1 = 1)', '0' ),
+			array( '!(SELECT 1)', '0' ),
+
+			// Unlike NOT, "!" binds more tightly than other operators.
+			array( '!1 + 1', '1' ),
+			array( '!1 = 1', '0' ),
+			array( '!0 * 5', '5' ),
+			array( '!-1', '0' ),
+			array( '-!0', '-1' ),
+			array( '1 - !0', '0' ),
+			array( '5 = !0', '0' ),
+			array( '1 = !0', '1' ),
+			array( '!0 IS TRUE', '1' ),
+			array( '!0 AND 0', '0' ),
+			array( 'NOT !0', '0' ),
+		);
+	}
+
+	public function testHighNotPrecedenceSqlMode(): void {
+		$query = 'SELECT NOT 1 + 1 AS a, NOT 1 = 0 AS b, NOT 0 BETWEEN 5 AND 6 AS c, NOT NULL IS NULL AS d, 1 = NOT 0 AS e';
+
+		$this->assertQuery( "SET sql_mode = ''" );
+		$result = $this->assertQuery( str_replace( ', 1 = NOT 0 AS e', '', $query ) );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '0',
+					'b' => '1',
+					'c' => '1',
+					'd' => '0',
+				),
+			),
+			$result
+		);
+
+		// With HIGH_NOT_PRECEDENCE, NOT binds as tightly as "!".
+		$this->assertQuery( "SET sql_mode = 'HIGH_NOT_PRECEDENCE'" );
+		$result = $this->assertQuery( $query );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '1',
+					'b' => '1',
+					'c' => '0',
+					'd' => '1',
+					'e' => '1',
+				),
+			),
+			$result
+		);
+
+		// This doesn't affect NOT in other operators.
+		$result = $this->assertQuery( "SELECT 2 IS NOT NULL AS a, 2 NOT IN (1) AS b, 'a' NOT LIKE 'b' AS c, 2 NOT BETWEEN 1 AND 3 AS d" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '1',
+					'b' => '1',
+					'c' => '1',
+					'd' => '0',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testLogicalNotOperatorWithPipesAsConcat(): void {
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+		$result = $this->assertQuery( 'SELECT !0 || 1 AS a, 1 || !0 AS b, !-0 || 1 AS c, !(0 || 1) AS d, NOT 0 || 1 AS e' );
+		$this->assertSame(
+			array(
+				'a' => '11',
+				'b' => '11',
+				'c' => '11',
+				'd' => '0',
+				'e' => '0',
+			),
+			(array) $result[0]
+		);
+
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT,HIGH_NOT_PRECEDENCE'" );
+		$result = $this->assertQuery( 'SELECT NOT 0 || 1 AS result' );
+		$this->assertSame( '11', $result[0]->result );
+	}
+
 	public function testSelectFromDual() {
 		$result = $this->assertQuery(
 			'SELECT 1 as output FROM DUAL'
 		);
 		$this->assertEquals( 1, $result[0]->output );
+	}
+
+	/**
+	 * @dataProvider nullSafeEqualExpressions
+	 */
+	public function testNullSafeEqualOperator( string $expression, string $expected ): void {
+		$result = $this->assertQuery( "SELECT $expression AS result" );
+		$this->assertSame( $expected, $result[0]->result );
+	}
+
+	public static function nullSafeEqualExpressions(): array {
+		return array(
+			array( '1 <=> 1', '1' ),
+			array( '1 <=> 2', '0' ),
+			array( '1<=>1', '1' ),
+			array( '1.0 <=> 1', '1' ),
+			array( "'a' <=> 'a'", '1' ),
+			array( "'a' <=> 'b'", '0' ),
+
+			// NULL values.
+			array( 'NULL <=> NULL', '1' ),
+			array( '1 <=> NULL', '0' ),
+			array( 'NULL <=> 1', '0' ),
+			array( '0 <=> NULL', '0' ),
+			array( "'' <=> NULL", '0' ),
+			array( '5 <=> (NULL)', '0' ),
+			array( '@undefined <=> NULL', '1' ),
+
+			// TRUE and FALSE are the numbers 1 and 0, unlike in IS TRUE and IS FALSE.
+			array( '5 <=> TRUE', '0' ),
+			array( '1 <=> TRUE', '1' ),
+			array( '0 <=> TRUE', '0' ),
+			array( 'NULL <=> TRUE', '0' ),
+			array( '0 <=> FALSE', '1' ),
+			array( 'NULL <=> FALSE', '0' ),
+			array( 'TRUE <=> 5', '0' ),
+			array( 'TRUE <=> TRUE', '1' ),
+			array( '5 <=> true', '0' ),
+			array( '5 <=> (TRUE)', '0' ),
+			array( '5 <=> ((TRUE))', '0' ),
+			array( '5 <=> BINARY TRUE', '0' ),
+			array( '5 <=> CONVERT(TRUE USING utf8mb4)', '0' ),
+			array( '5 <=> TRUE + 4', '1' ),
+			array( '5 <=> (SELECT TRUE)', '0' ),
+			array( '5 <=> IF(1, TRUE, 0)', '0' ),
+			array( '1 <=> COALESCE(NULL, TRUE)', '1' ),
+
+			// Negation, unlike in IS NOT.
+			array( '1 <=> !0', '1' ),
+			array( '5 <=> !0', '0' ),
+			array( '0 <=> !5', '1' ),
+			array( 'NULL <=> !NULL', '1' ),
+			array( 'NULL <=> !0', '0' ),
+			array( '0 <=> (NOT 5)', '1' ),
+			array( 'NULL <=> (NOT NULL)', '1' ),
+			array( '1 <=> (NOT NULL)', '0' ),
+			array( 'NULL <=> CONVERT(NOT NULL USING utf8mb4)', '1' ),
+			array( '5 <=> CONVERT(NOT 0 USING utf8mb4)', '0' ),
+
+			// Precedence and chaining.
+			array( 'NOT 1 <=> 1', '0' ),
+			array( 'NOT NULL <=> NULL', '0' ),
+			array( '3 <=> 1 + 2', '1' ),
+			array( '2 <=> 6 & 3', '1' ),
+			array( '1 <=> 1 AND 0', '0' ),
+			array( '1 <=> 2 OR 1', '1' ),
+			array( '2 <=> 2 = 2', '0' ),
+			array( '1 = 1 <=> 1', '1' ),
+			array( '5 <=> TRUE = 0', '1' ),
+			array( 'NULL <=> NULL <=> NULL', '0' ),
+			array( 'NULL <=> NULL <=> 1', '1' ),
+			array( 'NULL <=> NULL IS NULL', '0' ),
+			array( 'NULL <=> 1 IS FALSE', '1' ),
+			array( '5 <=> TRUE IS FALSE', '1' ),
+			array( '1 <=> 2 IS NOT NULL', '1' ),
+			array( '5 <=> 5 IS NOT TRUE', '0' ),
+
+			// Row values.
+			array( '(1, 2) <=> (1, 2)', '1' ),
+			array( '(1, 2) <=> (1, 3)', '0' ),
+			array( '(1, NULL) <=> (1, NULL)', '1' ),
+			array( '(1, NULL) <=> (1, 2)', '0' ),
+			array( '(5, 1) <=> (TRUE, 1)', '0' ),
+			array( '(1, 1) <=> (TRUE, !0)', '1' ),
+			array( '(1, NULL) <=> (SELECT 1, NULL)', '1' ),
+
+			// Subqueries.
+			array( '1 <=> (SELECT 1)', '1' ),
+			array( 'NULL <=> (SELECT NULL)', '1' ),
+			array( 'NULL <=> (SELECT 1 FROM DUAL WHERE 1 = 0)', '1' ),
+			array( '1 <=> EXISTS (SELECT 1)', '1' ),
+			array( '0 <=> EXISTS (SELECT 1)', '0' ),
+
+			// These use the IS operator, not "<=>".
+			array( '5 IS TRUE', '1' ),
+			array( 'TRUE IS TRUE', '1' ),
+			array( 'FALSE IS NOT FALSE', '0' ),
+		);
+	}
+
+	public function testNullSafeEqualOperatorWithHighNotPrecedenceSqlMode(): void {
+		$this->assertQuery( "SET sql_mode = 'HIGH_NOT_PRECEDENCE'" );
+		$result = $this->assertQuery( 'SELECT 5 <=> NOT 0 AS a, 1 <=> NOT 0 AS b, NULL <=> NOT NULL AS c, NOT 1 <=> 0 AS d' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '0',
+					'b' => '1',
+					'c' => '1',
+					'd' => '1',
+				),
+			),
+			$result
+		);
+	}
+
+	/**
+	 * @dataProvider nullSafeEqualConditions
+	 */
+	public function testNullSafeEqualOperatorOnColumns( string $condition, array $expected ): void {
+		$this->createNullSafeEqualTables();
+		$result = $this->assertQuery( "SELECT id FROM a WHERE $condition ORDER BY id" );
+		$this->assertSame( $expected, array_column( $result, 'id' ) );
+	}
+
+	public static function nullSafeEqualConditions(): array {
+		return array(
+			array( 'n <=> NULL', array( '3' ) ),
+			array( 'NULL <=> n', array( '3' ) ),
+			array( 'n <=> 5', array( '2' ) ),
+			array( 'NOT n <=> 5', array( '1', '3', '4' ) ),
+			array( 'b <=> n', array( '1', '3' ) ),
+			array( 'n <=> TRUE', array( '1' ) ),
+			array( 'n <=> FALSE', array( '4' ) ),
+			array( 'b <=> !n', array( '2', '3' ) ),
+
+			// Values of different types.
+			array( "n <=> '5'", array( '2' ) ),
+			array( "'5' <=> n", array( '2' ) ),
+
+			// The column collation applies on both sides.
+			array( "s <=> 'a'", array( '1', '2' ) ),
+			array( "'A' <=> s", array( '1', '2' ) ),
+			array( "s <=> BINARY 'a'", array( '1' ) ),
+
+			// Row values.
+			array( "(n, s) <=> (5, 'a')", array( '2' ) ),
+			array( '(n, s) <=> (NULL, NULL)', array( '3' ) ),
+			array( '(n, b) <=> (TRUE, TRUE)', array( '1' ) ),
+
+			// Subqueries.
+			array( 'n <=> (SELECT n FROM b WHERE id = 20)', array( '3' ) ),
+			array( 'EXISTS (SELECT 1 FROM b WHERE b.n <=> a.n)', array( '1', '3' ) ),
+		);
+	}
+
+	public function testNullSafeEqualOperatorInQueryClauses(): void {
+		$this->createNullSafeEqualTables();
+
+		// JOIN.
+		$result = $this->assertQuery( 'SELECT a.id, b.id AS b_id FROM a JOIN b ON a.n <=> b.n ORDER BY a.id' );
+		$this->assertSame(
+			array(
+				1 => '10',
+				3 => '20',
+			),
+			array_column( $result, 'b_id', 'id' )
+		);
+		$result = $this->assertQuery( 'SELECT a.id, b.id AS b_id FROM a LEFT JOIN b ON a.n <=> b.n ORDER BY a.id' );
+		$this->assertSame(
+			array(
+				1 => '10',
+				2 => null,
+				3 => '20',
+				4 => null,
+			),
+			array_column( $result, 'b_id', 'id' )
+		);
+		$result = $this->assertQuery( 'SELECT a.id FROM a LEFT JOIN b ON a.n = b.n WHERE b.id <=> NULL ORDER BY a.id' );
+		$this->assertSame( array( '2', '3', '4' ), array_column( $result, 'id' ) );
+
+		// HAVING.
+		$result = $this->assertQuery( 'SELECT n, COUNT(*) AS c FROM a GROUP BY n HAVING n <=> NULL' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'n' => null,
+					'c' => '1',
+				),
+			),
+			$result
+		);
+
+		// ORDER BY.
+		$result = $this->assertQuery( 'SELECT id FROM a ORDER BY n <=> NULL DESC, id' );
+		$this->assertSame( array( '3', '1', '2', '4' ), array_column( $result, 'id' ) );
+
+		// UPDATE.
+		$this->assertQuery( 'UPDATE a SET b = (n <=> NULL) WHERE s <=> NULL' );
+		$result = $this->assertQuery( 'SELECT id, b FROM a ORDER BY id' );
+		$this->assertSame(
+			array(
+				1 => '1',
+				2 => '0',
+				3 => '1',
+				4 => '5',
+			),
+			array_column( $result, 'b', 'id' )
+		);
+
+		// DELETE.
+		$this->assertQuery( 'DELETE FROM a WHERE n <=> NULL' );
+		$this->assertQuery( 'DELETE FROM a WHERE n <=> TRUE' );
+		$result = $this->assertQuery( 'SELECT id FROM a ORDER BY id' );
+		$this->assertSame( array( '2', '4' ), array_column( $result, 'id' ) );
+	}
+
+	public function testNullSafeEqualOperatorInCheckConstraint(): void {
+		$this->assertQuery( 'CREATE TABLE t (n INT, m INT, CHECK (n <=> m))' );
+
+		// Altering the table recreates the constraint from the information schema.
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN o INT' );
+		$this->assertQuery( 'INSERT INTO t (n, m) VALUES (NULL, NULL), (1, 1)' );
+		$this->assertQueryError(
+			'INSERT INTO t (n, m) VALUES (1, NULL)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: t_chk_1'
+		);
+	}
+
+	public function testBooleanLiterals(): void {
+		$result = $this->assertQuery( 'SELECT TRUE, FALSE, -TRUE, 1 + TRUE, NOT TRUE' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'TRUE'     => '1',
+					'FALSE'    => '0',
+					'-TRUE'    => '-1',
+					'1 + TRUE' => '2',
+					'NOT TRUE' => '0',
+				),
+			),
+			$result
+		);
+
+		// In ORDER BY and GROUP BY, TRUE is not a column position.
+		$this->createNullSafeEqualTables();
+		$result = $this->assertQuery( 'SELECT id FROM a ORDER BY TRUE, id DESC' );
+		$this->assertSame( array( '4', '3', '2', '1' ), array_column( $result, 'id' ) );
+		$result = $this->assertQuery( 'SELECT COUNT(*) AS c FROM a GROUP BY TRUE' );
+		$this->assertSame( array( '4' ), array_column( $result, 'c' ) );
+	}
+
+	public function testBooleanLiteralsWithMatchingColumnNames(): void {
+		$this->assertQuery( 'CREATE TABLE t (`true` INT, `false` INT, n INT)' );
+		$this->assertQuery( 'INSERT INTO t VALUES (5, 6, 1)' );
+
+		$result = $this->assertQuery( 'SELECT 5 <=> TRUE AS a, n <=> TRUE AS b, 0 <=> FALSE AS c, !FALSE AS d FROM t' );
+		$this->assertSame(
+			array(
+				'a' => '0',
+				'b' => '1',
+				'c' => '1',
+				'd' => '1',
+			),
+			(array) $result[0]
+		);
+	}
+
+	private function createNullSafeEqualTables(): void {
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, n INT, s VARCHAR(20), b TINYINT(1), KEY n (n))' );
+		$this->assertQuery( "INSERT INTO a VALUES (1, 1, 'a', 1), (2, 5, 'A', 0), (3, NULL, NULL, NULL), (4, 0, 'b', 5)" );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY, n INT)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (10, 1), (20, NULL), (30, 7)' );
 	}
 
 	public function testShowCreateTableNotFound() {

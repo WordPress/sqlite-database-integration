@@ -116,20 +116,25 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			"SELECT CONVERT('-10', SIGNED)"
 		);
 
-		// CONVERT(expr USING charset) → expr
+		// CONVERT(expr USING charset) → (expr)
 		$this->assertQuery(
-			"SELECT 'Customer' AS `CONVERT('Customer' USING utf8mb4)`",
+			"SELECT ('Customer') AS `CONVERT('Customer' USING utf8mb4)`",
 			"SELECT CONVERT('Customer' USING utf8mb4)"
 		);
 
 		$this->assertQuery(
-			"SELECT 'test' AS `CONVERT('test' USING utf8)`",
+			"SELECT ('test') AS `CONVERT('test' USING utf8)`",
 			"SELECT CONVERT('test' USING utf8)"
 		);
 
-		// CONVERT(expr USING charset) COLLATE collation → expr COLLATE collation
 		$this->assertQuery(
-			"SELECT 'Customer' COLLATE `utf8mb4_bin` AS `CONVERT('Customer' USING utf8mb4) COLLATE utf8mb4_bin`",
+			'SELECT 2 * (1 + 2) AS `result`',
+			'SELECT 2 * CONVERT(1 + 2 USING utf8mb4) AS result'
+		);
+
+		// CONVERT(expr USING charset) COLLATE collation → (expr) COLLATE collation
+		$this->assertQuery(
+			"SELECT ('Customer') COLLATE `utf8mb4_bin` AS `CONVERT('Customer' USING utf8mb4) COLLATE utf8mb4_bin`",
 			"SELECT CONVERT('Customer' USING utf8mb4) COLLATE utf8mb4_bin"
 		);
 	}
@@ -181,6 +186,31 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			"SELECT CAST('abc' AS TEXT) COLLATE BINARY = 'abc' AS `CAST('abc' AS BINARY) = 'abc'`",
 			"SELECT CAST('abc' AS BINARY) = 'abc'"
+		);
+	}
+
+	public function testNullSafeEqualOperator(): void {
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS `b`',
+			'SELECT * FROM t WHERE a <=> b'
+		);
+
+		// SQLite would evaluate "a IS TRUE" as a truth test.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS (1 + 0) OR `a` IS ( (0 + 0) )',
+			'SELECT * FROM t WHERE a <=> TRUE OR a <=> (FALSE)'
+		);
+
+		// SQLite would evaluate "a IS NOT b" as a negated comparison.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS (NOT `b`)',
+			'SELECT * FROM t WHERE a <=> !b'
+		);
+
+		// The IS TRUE and IS FALSE operators don't change.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS TRUE OR `a` IS NOT FALSE',
+			'SELECT * FROM t WHERE a IS TRUE OR a IS NOT FALSE'
 		);
 	}
 
