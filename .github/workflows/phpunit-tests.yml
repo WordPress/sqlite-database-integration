@@ -73,30 +73,22 @@ jobs:
           else
             TAG="version-${VERSION}"
           fi
-          SQLITE_SOURCE="https://sqlite.org/src/tarball/sqlite.tar.gz?r=${TAG}"
+          # sqlite.org can return a browser verification page with HTTP 200.
           SQLITE_MIRROR="https://github.com/sqlite/sqlite/archive/refs/tags/${TAG}.tar.gz"
-          DOWNLOADED=0
-          for url in "$SQLITE_SOURCE" "$SQLITE_MIRROR"; do
-            for attempt in 1 2 3 4 5; do
-              if wget -O sqlite.tar.gz "$url"; then
-                DOWNLOADED=1
-                break 2
-              fi
-              if [ "$attempt" -lt 5 ]; then
-                sleep $(( attempt * 10 ))
-              fi
-            done
-          done
-          if [ "$DOWNLOADED" -ne 1 ]; then
-            exit 1
-          fi
-          tar xzf sqlite.tar.gz
-          if [ ! -d sqlite ]; then
-            SQLITE_DIR=$(find . -maxdepth 1 -type d -name 'sqlite-*' | head -n 1)
-            if [ -z "$SQLITE_DIR" ]; then
-              exit 1
+          SQLITE_SOURCE="https://sqlite.org/src/tarball/sqlite.tar.gz?r=${TAG}"
+          for url in "$SQLITE_MIRROR" "$SQLITE_SOURCE"; do
+            dir=$(mktemp -d)
+            if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 120 -o sqlite.tar.gz "$url" &&
+               tar -xzf sqlite.tar.gz --strip-components=1 -C "$dir" &&
+               [ -x "$dir/configure" ] && [ -s "$dir/VERSION" ]; then
+              mv "$dir" sqlite
+              break
             fi
-            mv "$SQLITE_DIR" sqlite
+            echo "::warning::Could not get a usable SQLite source archive from $url"
+          done
+          if [ ! -d sqlite ]; then
+            echo "::error::Failed to download SQLite $TAG from either source"
+            exit 1
           fi
           cd sqlite
           ./configure --prefix=/usr/local CFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_FTS5 -DSQLITE_USE_URI -DSQLITE_ENABLE_JSON1" LDFLAGS="-lm"
