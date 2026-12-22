@@ -4468,6 +4468,11 @@ class WP_MySQL_On_SQLite extends PDO {
 					return $this->translate_like( $node );
 				}
 				return $this->translate_sequence( $node->get_children() );
+			case 'sumExpr':
+				if ( $node->has_child_token( WP_MySQL_Lexer::GROUP_CONCAT_SYMBOL ) ) {
+					return $this->translate_group_concat( $node );
+				}
+				return $this->translate_sequence( $node->get_children() );
 			case 'runtimeFunctionCall':
 				return $this->translate_runtime_function_call( $node );
 			case 'functionCall':
@@ -5538,6 +5543,154 @@ class WP_MySQL_On_SQLite extends PDO {
 			default:
 				return $this->translate_sequence( $node->get_children() );
 		}
+	}
+
+	/**
+	 * Translate MySQL GROUP_CONCAT() to SQLite.
+	 *
+	 *   MySQL:  GROUP_CONCAT([DISTINCT] expr [, expr ...] [ORDER BY ...] [SEPARATOR str])
+	 *   SQLite: GROUP_CONCAT([DISTINCT] expr [, separator] [ORDER BY ...])
+	 *
+	 * In MySQL, several expressions are concatenated per row; in SQLite, the
+	 * second argument is the separator. Each expression is parenthesized, as
+	 * "||" binds more tightly than most operators. As in MySQL, a row in which
+	 * one of the expressions is NULL is skipped, because "||" returns NULL then.
+	 *
+	 * ORDER BY in an aggregate function requires SQLite 3.44.0 or newer. SQLite
+	 * allows DISTINCT only with a single argument, so DISTINCT can't be combined
+	 * with a separator other than the default ",". Nor with several expressions:
+	 * MySQL compares their values separately, not their concatenation.
+	 *
+	 * An integer in ORDER BY refers to an expression of GROUP_CONCAT() itself, as
+	 * in MySQL ("ORDER BY 1" sorts by the first one). SQLite would take it as a
+	 * constant, so it is replaced with that expression.
+	 *
+	 * @param  WP_Parser_Node $node The "sumExpr" AST node.
+	 * @return string               The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_group_concat( WP_Parser_Node $node ): string {
+		$expr_nodes = $node->get_first_child_node( 'exprList' )->get_child_nodes( 'expr' );
+
+		// MySQL resolves ORDER BY positions before rejecting window functions.
+		$order       = $node->get_first_child_node( 'orderClause' );
+		$order_terms = array();
+		if ( null !== $order ) {
+			foreach ( $order->get_first_child_node( 'orderList' )->get_child_nodes( 'orderExpression' ) as $term ) {
+				$expr          = $term->get_first_child_node( 'expr' );
+				$position      = $this->get_order_position( $expr, count( $expr_nodes ) );
+				$order_terms[] = array( $expr, $position, $term->get_first_child_node( 'direction' ) );
+			}
+		}
+
+		if ( $node->has_child_node( 'windowingClause' ) ) {
+			$driver_message = "This version of MySQL doesn't yet support 'group_concat as window function'";
+			throw $this->new_driver_exception(
+				'SQLSTATE[42000]: Syntax error or access violation: 1235 ' . $driver_message,
+				'42000',
+				null,
+				array( '42000', 1235, $driver_message )
+			);
+		}
+
+		$expressions = array();
+		foreach ( $expr_nodes as $expr ) {
+			$expressions[] = $this->translate( $expr );
+		}
+
+		$is_distinct = $node->has_child_token( WP_MySQL_Lexer::DISTINCT_SYMBOL );
+		if ( 1 === count( $expressions ) ) {
+			$value = $expressions[0];
+		} elseif ( $is_distinct ) {
+			throw $this->new_not_supported_exception(
+				'GROUP_CONCAT() with DISTINCT and several expressions'
+			);
+		} else {
+			$value = '((' . implode( ') || (', $expressions ) . '))';
+		}
+		$args = $is_distinct ? 'DISTINCT ' . $value : $value;
+
+		$separator = $node->get_first_child_node( 'textString' );
+		if ( null !== $separator ) {
+			$separator_sql = $this->translate( $separator );
+			if ( $this->quote_sqlite_value( ',' ) !== $separator_sql ) {
+				if ( $is_distinct ) {
+					throw $this->new_not_supported_exception(
+						'GROUP_CONCAT() with DISTINCT and a SEPARATOR other than ","'
+					);
+				}
+				$args .= ', ' . $separator_sql;
+			}
+		}
+
+		if ( $order_terms ) {
+			if ( version_compare( $this->get_sqlite_version(), '3.44.0', '<' ) ) {
+				throw $this->new_not_supported_exception(
+					'GROUP_CONCAT() with ORDER BY requires SQLite 3.44.0 or newer'
+				);
+			}
+			$terms = array();
+			foreach ( $order_terms as list( $expr, $position, $direction ) ) {
+				$sql     = null === $position ? $this->translate( $expr ) : '(' . $expressions[ $position - 1 ] . ')';
+				$terms[] = null === $direction ? $sql : $sql . ' ' . $this->translate( $direction );
+			}
+			$args .= ' ORDER BY ' . implode( ', ', $terms );
+		}
+
+		return sprintf( 'GROUP_CONCAT(%s)', $args );
+	}
+
+	/**
+	 * Get the position an ORDER BY term refers to, if it is one.
+	 *
+	 * MySQL treats a single integer literal as a position, even with parentheses
+	 * or unary plus. Other expressions, such as "-1" and "1 + 1", are not positions.
+	 *
+	 * @param  WP_Parser_Node $expr             The "expr" AST node of the ORDER BY term.
+	 * @param  int            $expression_count The number of expressions available to order by.
+	 * @return int|null The position, or null when the term is not one.
+	 * @throws WP_MySQL_On_SQLite_Exception When the position is out of range.
+	 */
+	private function get_order_position( WP_Parser_Node $expr, int $expression_count ): ?int {
+		$literal = null;
+		foreach ( $expr->get_descendant_tokens() as $token ) {
+			switch ( $token->id ) {
+				case WP_MySQL_Lexer::OPEN_PAR_SYMBOL:
+				case WP_MySQL_Lexer::CLOSE_PAR_SYMBOL:
+				case WP_MySQL_Lexer::PLUS_OPERATOR:
+					break;
+				case WP_MySQL_Lexer::INT_NUMBER:
+				case WP_MySQL_Lexer::LONG_NUMBER:
+				case WP_MySQL_Lexer::ULONGLONG_NUMBER:
+					if ( null !== $literal ) {
+						return null;
+					}
+					$literal = $token->get_value();
+					break;
+				default:
+					return null;
+			}
+		}
+		if ( null === $literal ) {
+			return null;
+		}
+
+		// MySQL casts positions to uint32. The literal may exceed PHP_INT_MAX.
+		$position = 0;
+		for ( $i = 0; $i < strlen( $literal ); ++$i ) {
+			$position = ( $position * 10 + (int) $literal[ $i ] ) & 0xFFFFFFFF;
+		}
+
+		if ( $position < 1 || $position > $expression_count ) {
+			$driver_message = sprintf( "Unknown column '%s' in 'order clause'", $literal );
+			throw $this->new_driver_exception(
+				'SQLSTATE[42S22]: Column not found: 1054 ' . $driver_message,
+				'42S22',
+				null,
+				array( '42S22', 1054, $driver_message )
+			);
+		}
+		return $position;
 	}
 
 	/**
