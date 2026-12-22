@@ -4404,6 +4404,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $value;
 			case 'literal':
 				return $this->translate_literal( $node );
+			case 'boolLiteral':
+				/*
+				 * SQLite may resolve TRUE and FALSE as column names or as truth
+				 * tests after IS. An integer expression also avoids being treated
+				 * as a column position in ORDER BY or GROUP BY.
+				 */
+				return $node->has_child_token( WP_MySQL_Lexer::TRUE_SYMBOL ) ? '(1 + 0)' : '(0 + 0)';
 			case 'textLiteral':
 				return $this->translate_text_literal( $node );
 			case 'textStringLiteral':
@@ -4645,6 +4652,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_string_literal( $token->get_value() );
 			case WP_MySQL_Lexer::AUTO_INCREMENT_SYMBOL:
 				return 'AUTOINCREMENT';
+			case WP_MySQL_Lexer::NULL_SAFE_EQUAL_OPERATOR:
+				// In SQLite, IS compares any two values and treats NULLs as equal.
+				return 'IS';
 			case WP_MySQL_Lexer::BINARY_SYMBOL:
 				/*
 				 * "BINARY expr" is translated in "translate_simple_expr_body()".

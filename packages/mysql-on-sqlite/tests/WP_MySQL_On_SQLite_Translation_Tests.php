@@ -184,6 +184,31 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		);
 	}
 
+	public function testNullSafeEqualOperator(): void {
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS `b`',
+			'SELECT * FROM t WHERE a <=> b'
+		);
+
+		// SQLite would evaluate "a IS TRUE" as a truth test.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS (1 + 0) OR `a` IS ( (0 + 0) )',
+			'SELECT * FROM t WHERE a <=> TRUE OR a <=> (FALSE)'
+		);
+
+		// SQLite would evaluate "a IS NOT b" as a negated comparison.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS (NOT `b`)',
+			'SELECT * FROM t WHERE a <=> !b'
+		);
+
+		// The IS TRUE and IS FALSE operators don't change.
+		$this->assertQuery(
+			'SELECT * FROM `t` WHERE `a` IS TRUE OR `a` IS NOT FALSE',
+			'SELECT * FROM t WHERE a IS TRUE OR a IS NOT FALSE'
+		);
+	}
+
 	public function testInsert(): void {
 		$this->driver->query( 'CREATE TABLE t (c INT, c1 INT, c2 INT)' );
 		$this->driver->query( 'CREATE TABLE t1 (c1 INT, c2 INT)' );
