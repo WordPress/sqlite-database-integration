@@ -2967,6 +2967,9 @@ simpleExpr: %simpleExpr_collate (CONCAT_PIPES_SYMBOL %simpleExpr_collate)*;
 
 %simpleExpr_collate: simpleExprBody (COLLATE_SYMBOL textOrIdentifier)?;
 
+// Concatenation binds less tightly than unary operators.
+simpleExprUnaryOperand: %simpleExpr_collate;
+
 simpleExprBody:
     literal                                                                                              # simpleExprLiteral
     | sumExpr                                                                                            # simpleExprSum
@@ -2977,13 +2980,13 @@ simpleExprBody:
     | PARAM_MARKER                                                                                       # simpleExprParamMarker
     | {serverVersion >= 80000}? groupingOperation                                                        # simpleExprGroupingOperation
     | {serverVersion >= 80000}? windowFunctionCall                                                       # simpleExprWindowingFunction
-    | op = (PLUS_OPERATOR | MINUS_OPERATOR | BITWISE_NOT_OPERATOR) simpleExpr                            # simpleExprUnary
-    | not2Rule simpleExpr                                                                                # simpleExprNot
+    | op = (PLUS_OPERATOR | MINUS_OPERATOR | BITWISE_NOT_OPERATOR) simpleExprUnaryOperand                # simpleExprUnary
+    | not2Rule simpleExprUnaryOperand                                                                   # simpleExprNot
     | ROW_SYMBOL? OPEN_PAR_SYMBOL exprList CLOSE_PAR_SYMBOL                                              # simpleExprList
     | EXISTS_SYMBOL? subquery                                                                            # simpleExprSubQuery
     | OPEN_CURLY_SYMBOL identifier expr CLOSE_CURLY_SYMBOL                                               # simpleExprOdbc
     | MATCH_SYMBOL identListArg AGAINST_SYMBOL OPEN_PAR_SYMBOL bitExpr fulltextOptions? CLOSE_PAR_SYMBOL # simpleExprMatch
-    | BINARY_SYMBOL simpleExpr                                                                           # simpleExprBinary
+    | BINARY_SYMBOL simpleExprUnaryOperand                                                              # simpleExprBinary
     /* @CHANGED: Added support for CAST(... AT TIME ZONE ... AS DATETIME ...). */
     | ({serverVersion >= 80022}?
         CAST_SYMBOL OPEN_PAR_SYMBOL expr

@@ -2134,6 +2134,107 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertCount( 1, $result );
 	}
 
+	/**
+	 * @dataProvider logicalNotExpressions
+	 */
+	public function testLogicalNotOperator( string $expression, ?string $expected ): void {
+		$result = $this->assertQuery( "SELECT $expression AS result" );
+		$this->assertSame( $expected, $result[0]->result );
+	}
+
+	public static function logicalNotExpressions(): array {
+		return array(
+			array( '!0', '1' ),
+			array( '!1', '0' ),
+			array( '!5', '0' ),
+			array( '!NULL', null ),
+			array( '! !5', '1' ),
+			array( '!TRUE', '0' ),
+			array( '!(1 = 1)', '0' ),
+			array( '!(SELECT 1)', '0' ),
+
+			// Unlike NOT, "!" binds more tightly than other operators.
+			array( '!1 + 1', '1' ),
+			array( '!1 = 1', '0' ),
+			array( '!0 * 5', '5' ),
+			array( '!-1', '0' ),
+			array( '-!0', '-1' ),
+			array( '1 - !0', '0' ),
+			array( '5 = !0', '0' ),
+			array( '1 = !0', '1' ),
+			array( '!0 IS TRUE', '1' ),
+			array( '!0 AND 0', '0' ),
+			array( 'NOT !0', '0' ),
+		);
+	}
+
+	public function testHighNotPrecedenceSqlMode(): void {
+		$query = 'SELECT NOT 1 + 1 AS a, NOT 1 = 0 AS b, NOT 0 BETWEEN 5 AND 6 AS c, NOT NULL IS NULL AS d, 1 = NOT 0 AS e';
+
+		$this->assertQuery( "SET sql_mode = ''" );
+		$result = $this->assertQuery( str_replace( ', 1 = NOT 0 AS e', '', $query ) );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '0',
+					'b' => '1',
+					'c' => '1',
+					'd' => '0',
+				),
+			),
+			$result
+		);
+
+		// With HIGH_NOT_PRECEDENCE, NOT binds as tightly as "!".
+		$this->assertQuery( "SET sql_mode = 'HIGH_NOT_PRECEDENCE'" );
+		$result = $this->assertQuery( $query );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '1',
+					'b' => '1',
+					'c' => '0',
+					'd' => '1',
+					'e' => '1',
+				),
+			),
+			$result
+		);
+
+		// This doesn't affect NOT in other operators.
+		$result = $this->assertQuery( "SELECT 2 IS NOT NULL AS a, 2 NOT IN (1) AS b, 'a' NOT LIKE 'b' AS c, 2 NOT BETWEEN 1 AND 3 AS d" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'a' => '1',
+					'b' => '1',
+					'c' => '1',
+					'd' => '0',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testLogicalNotOperatorWithPipesAsConcat(): void {
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+		$result = $this->assertQuery( 'SELECT !0 || 1 AS a, 1 || !0 AS b, !-0 || 1 AS c, !(0 || 1) AS d, NOT 0 || 1 AS e' );
+		$this->assertSame(
+			array(
+				'a' => '11',
+				'b' => '11',
+				'c' => '11',
+				'd' => '0',
+				'e' => '0',
+			),
+			(array) $result[0]
+		);
+
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT,HIGH_NOT_PRECEDENCE'" );
+		$result = $this->assertQuery( 'SELECT NOT 0 || 1 AS result' );
+		$this->assertSame( '11', $result[0]->result );
+	}
+
 	public function testSelectFromDual() {
 		$result = $this->assertQuery(
 			'SELECT 1 as output FROM DUAL'

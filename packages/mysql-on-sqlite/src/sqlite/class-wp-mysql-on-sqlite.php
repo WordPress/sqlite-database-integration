@@ -5110,8 +5110,19 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * In SQLite, COLLATE BINARY is equivalent in comparison contexts.
 		 */
 		if ( null !== $token && WP_MySQL_Lexer::BINARY_SYMBOL === $token->id ) {
-			$expr = $node->get_first_child_node( 'simpleExpr' );
+			$expr = $node->get_first_child_node( 'simpleExprUnaryOperand' );
 			return sprintf( '%s COLLATE BINARY', $this->translate( $expr ) );
+		}
+
+		/*
+		 * Translate "!expr" to "(NOT expr)". With the HIGH_NOT_PRECEDENCE SQL mode,
+		 * this also applies to "NOT expr".
+		 *
+		 * SQLite has no "!" operator, and its NOT binds less tightly. The parentheses
+		 * also prevent SQLite from reading "a IS NOT b" as the IS NOT operator.
+		 */
+		if ( $node->has_child_node( 'not2Rule' ) ) {
+			return sprintf( '(NOT %s)', $this->translate( $node->get_first_child_node( 'simpleExprUnaryOperand' ) ) );
 		}
 
 		// Translate "CAST(expr AS type)" to its SQLite equivalent.
