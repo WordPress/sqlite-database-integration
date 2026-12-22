@@ -808,6 +808,15 @@ class WP_MySQL_On_SQLite extends PDO {
 	private $query_scopes = array();
 
 	/**
+	 * Column aliases of unquoted JSON values in the current statement.
+	 *
+	 * @see WP_MySQL_On_SQLite::get_unquoted_json_aliases()
+	 *
+	 * @var string[]|null
+	 */
+	private $unquoted_json_aliases;
+
+	/**
 	 * A name-to-value map of MySQL user variables.
 	 *
 	 * MySQL user variables are session-specific, so we can store them in-memory.
@@ -1936,8 +1945,9 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		// Process the "simpleStatement" AST node.
-		$node               = $children[0]->get_first_child_node();
-		$this->query_scopes = array( $node );
+		$node                        = $children[0]->get_first_child_node();
+		$this->query_scopes          = array( $node );
+		$this->unquoted_json_aliases = null;
 		switch ( $node->rule_name ) {
 			case 'transactionOrLockingStatement':
 				$this->execute_transaction_or_locking_statement( $node );
@@ -4524,10 +4534,18 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( $node->has_child_token( WP_MySQL_Lexer::MEMBER_SYMBOL ) ) {
 					return $this->translate_member_of( $node );
 				}
+
+				// For BETWEEN and IN, the first value determines the type of the comparison.
+				$value = null;
 				if ( null !== $token && WP_MySQL_Lexer::BETWEEN_SYMBOL === $token->id ) {
+					$value = $operations->get_first_child_node( 'bitExpr' );
+				} elseif ( null !== $token && WP_MySQL_Lexer::IN_SYMBOL === $token->id && $operations->has_child_node( 'exprList' ) ) {
+					$value = $operations->get_first_child_node( 'exprList' )->get_first_child_node();
+				}
+				if ( null !== $value ) {
 					return sprintf(
 						'%s %s',
-						$this->translate_comparison_operand( $node->get_first_child_node(), $operations->get_first_child_node( 'bitExpr' ) ),
+						$this->translate_comparison_operand( $node->get_first_child_node(), $value ),
 						$this->translate_sequence( array_slice( $node->get_children(), 1 ) )
 					);
 				}
@@ -5343,42 +5361,101 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_comparison_operand( WP_Parser_Node $node, WP_Parser_Node $other ): string {
-		$sql = $this->translate( $node );
-		if ( ! $this->is_unquoted_json( $node ) || $this->is_unquoted_json( $other ) ) {
+		$sql        = $this->translate( $node );
+		$other_type = $this->get_inner_expression( $other )->rule_name;
+		if (
+			in_array( $other_type, array( 'columnRef', 'textLiteral', 'textStringLiteral' ), true )
+			|| ! $this->is_unquoted_json( $node )
+			|| $this->is_unquoted_json( $other )
+		) {
 			return $sql;
 		}
 
-		switch ( $this->get_inner_expression( $other )->rule_name ) {
-			case 'columnRef':
-			case 'textLiteral':
-			case 'textStringLiteral':
-				return $sql;
-			case 'numLiteral':
-			case 'boolLiteral':
-				return sprintf( 'CAST(%s AS NUMERIC)', $sql );
-			default:
-				// The type of other expressions is known only when they are evaluated.
-				return sprintf(
-					"CASE WHEN typeof(%1\$s) IN ('integer', 'real') THEN CAST(%2\$s AS NUMERIC) ELSE %2\$s END",
-					$this->translate( $other ),
-					$sql
-				);
+		if ( 'numLiteral' === $other_type || 'boolLiteral' === $other_type ) {
+			return sprintf( 'CAST(%s AS NUMERIC)', $sql );
 		}
+
+		// The type of other expressions is known only when they are evaluated.
+		return sprintf(
+			"CASE WHEN typeof(%1\$s) IN ('integer', 'real') THEN CAST(%2\$s AS NUMERIC) ELSE %2\$s END",
+			$this->translate( $other ),
+			$sql
+		);
 	}
 
 	/**
 	 * Check if an expression returns an unquoted JSON value.
 	 *
 	 * @param  WP_Parser_Node $node The expression AST node.
-	 * @return bool                 True for "->>", JSON_UNQUOTE(), and JSON_VALUE().
+	 * @return bool                 True for "->>", JSON_UNQUOTE(), and JSON_VALUE(), and for
+	 *                              expressions and column aliases that return their value.
 	 */
 	private function is_unquoted_json( WP_Parser_Node $node ): bool {
 		$expr = $this->get_inner_expression( $node );
-		if ( 'simpleExprBody' === $expr->rule_name ) {
-			$operator = $expr->get_first_child_node( 'jsonOperator' );
-			return null !== $operator && $operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL );
+		switch ( $expr->rule_name ) {
+			case 'columnRef':
+				$names = $this->get_identifier_names( $expr );
+				return in_array( strtolower( end( $names ) ), $this->get_unquoted_json_aliases(), true );
+			case 'subquery':
+				$item = $expr->get_first_descendant_node( 'selectItem' );
+				return null !== $item && $item->has_child_node( 'expr' ) && $this->is_unquoted_json( $item->get_first_child_node( 'expr' ) );
+			case 'sumExpr':
+				return (
+					( $expr->has_child_token( WP_MySQL_Lexer::MIN_SYMBOL ) || $expr->has_child_token( WP_MySQL_Lexer::MAX_SYMBOL ) )
+					&& $this->is_unquoted_json( $expr->get_first_child_node( 'inSumExpr' ) )
+				);
+			case 'simpleExprBody':
+				$operator = $expr->get_first_child_node( 'jsonOperator' );
+				if ( null !== $operator ) {
+					return $operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL );
+				}
+				break;
+			case 'functionCall':
+				$name = $this->get_function_name( $expr );
+				if ( 'JSON_UNQUOTE' === $name || 'JSON_VALUE' === $name ) {
+					return true;
+				}
+				$args = $this->get_function_arguments( $expr );
+				if ( 'NULLIF' === $name && isset( $args[0] ) ) {
+					return $this->is_unquoted_json( $args[0] );
+				}
+				break;
 		}
-		return in_array( $this->get_function_name( $expr ), array( 'JSON_UNQUOTE', 'JSON_VALUE' ), true );
+
+		foreach ( $this->get_conditional_results( $expr ) as $result ) {
+			if ( $this->is_unquoted_json( $result ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Get column aliases of unquoted JSON values in the current statement.
+	 *
+	 * Converting another column with the same name wouldn't be a problem. It is
+	 * done only for comparisons with a number, where MySQL converts all strings.
+	 *
+	 * @return string[] The lowercase aliases.
+	 */
+	private function get_unquoted_json_aliases(): array {
+		if ( null === $this->unquoted_json_aliases ) {
+			$this->unquoted_json_aliases = array();
+
+			// Avoid searching the whole statement when there is no JSON.
+			if ( false === strpos( $this->last_mysql_query, '->>' ) && false === stripos( $this->last_mysql_query, 'JSON_' ) ) {
+				return array();
+			}
+
+			// An alias can be used by another one, so start with the innermost queries.
+			foreach ( array_reverse( $this->query_scopes[0]->get_descendant_nodes( 'selectItem' ) ) as $item ) {
+				$alias = $item->get_first_child_node( 'selectAlias' );
+				if ( null !== $alias && $this->is_unquoted_json( $item->get_first_child_node( 'expr' ) ) ) {
+					$this->unquoted_json_aliases[] = strtolower( $this->get_alias_name( $alias ) );
+				}
+			}
+		}
+		return $this->unquoted_json_aliases;
 	}
 
 	/**
@@ -5796,8 +5873,8 @@ class WP_MySQL_On_SQLite extends PDO {
 					)
 				);
 			case 'JSON_LENGTH':
-				if ( ! isset( $args[1] ) && 'jsonFunction' === $this->get_inner_expression( $args[0] )->rule_name ) {
-					// The result of JSON_ARRAYAGG(). It doesn't need json_each(), which can't be used with aggregate functions.
+				if ( ! isset( $args[1] ) && $this->get_inner_expression( $args[0] )->has_child_token( WP_MySQL_Lexer::JSON_ARRAYAGG_SYMBOL ) ) {
+					// An array doesn't need json_each(), which can't be used with aggregate functions.
 					return sprintf( 'json_array_length(%s)', $this->translate( $args[0] ) );
 				}
 
@@ -7782,8 +7859,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( in_array( $name, self::JSON_FUNCTIONS_RETURNING_JSON, true ) ) {
 					return true;
 				}
-				if ( 'NULLIF' === $name ) {
-					return $this->is_json_expression( $expr->get_first_descendant_node( 'udfExpr' ), $scopes );
+				$args = $this->get_function_arguments( $expr );
+				if ( 'NULLIF' === $name && isset( $args[0] ) ) {
+					return $this->is_json_expression( $args[0], $scopes );
 				}
 				break;
 		}
@@ -7938,8 +8016,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$expr  = $item->get_first_child_node( 'expr' );
 			$alias = $item->get_first_child_node( 'selectAlias' );
 			if ( null !== $alias ) {
-				$alias = $alias->get_first_child_node();
-				$name  = $this->get_text_literal_value( $alias ) ?? $this->get_identifier_names( $alias )[0];
+				$name = $this->get_alias_name( $alias );
 			} else {
 				$inner_expr = $this->get_inner_expression( $expr );
 				$names      = 'columnRef' === $inner_expr->rule_name ? $this->get_identifier_names( $inner_expr ) : array( '' );
@@ -7950,6 +8027,17 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Get the name from a column alias.
+	 *
+	 * @param  WP_Parser_Node $node The "selectAlias" AST node.
+	 * @return string               The alias, which can be written as an identifier or a string.
+	 */
+	private function get_alias_name( WP_Parser_Node $node ): string {
+		$alias = $node->get_first_child_node();
+		return $this->get_text_literal_value( $alias ) ?? $this->get_identifier_names( $alias )[0];
 	}
 
 	/**

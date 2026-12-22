@@ -207,6 +207,46 @@ SQL
 		);
 	}
 
+	public function testUnquotedJsonComparisonInComplexExpressions(): void {
+		$this->assertMatchingIds(
+			array(
+				"IFNULL(j->>'$.n', 0) > 7"                => array( 2 ),
+				"IFNULL(j->>'$.n', 0) = 5"                => array( 1 ),
+				"IFNULL(j->>'$.n', 0) IN (5, 7)"          => array( 1 ),
+				"IFNULL(j->>'$.n', 0) NOT IN (5, 7)"      => array( 2, 3 ),
+				"IFNULL(j->>'$.n', 0) BETWEEN 7 AND 20"   => array( 2 ),
+				"IFNULL(j->>'$.n', '') = '5'"             => array( 1 ),
+				"COALESCE(NULL, j->>'$.n') > 7"           => array( 2 ),
+				"NULLIF(j->>'$.n', '') > 7"               => array( 2 ),
+				"IF(id > 0, j->>'$.n', '') > 7"           => array( 2 ),
+				"CASE WHEN id > 0 THEN j->>'$.n' END > 7" => array( 2 ),
+				"(SELECT j->>'$.n') > 7"                  => array( 2 ),
+				"(SELECT MAX(t2.j->>'$.n') FROM t AS t2 WHERE t2.id = t.id) > 7" => array( 2 ),
+				"j->>'$.n' IN (5.0, 7)"                   => array( 1 ),
+			)
+		);
+
+		$queries = array(
+			"SELECT id, j->>'$.n' AS price FROM t HAVING price > 7",
+			"SELECT id, JSON_UNQUOTE(JSON_EXTRACT(j, '$.n')) AS price FROM t HAVING price > 7 AND price < 20",
+			"SELECT id, IFNULL(j->>'$.n', 0) price FROM t HAVING 7 < price",
+			"SELECT id FROM (SELECT id, j->>'$.n' AS price FROM t) q WHERE price > 7",
+			"SELECT id FROM (SELECT id, j->>'$.n' AS price FROM t) q WHERE q.price BETWEEN 7 AND 20",
+			"WITH q AS (SELECT id, j->>'$.n' AS price FROM t) SELECT id FROM q WHERE price > 7",
+			"SELECT id, MAX(j->>'$.n') FROM t GROUP BY id HAVING MAX(j->>'$.n') > 7",
+			"SELECT id, MAX(j->>'$.n') AS price FROM t GROUP BY id HAVING price > 7",
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( array( '2' ), $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+
+		// String comparison: '10' < '7'.
+		$this->assertSame(
+			array(),
+			$this->driver->query( "SELECT id, j->>'$.n' AS price FROM t HAVING price > '7'" )->fetchAll( PDO::FETCH_COLUMN )
+		);
+	}
+
 	public function testUnquotedJsonOrderingAndGrouping(): void {
 		// Strings: '10' < '5'.
 		$this->assertSame(
