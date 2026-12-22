@@ -349,6 +349,8 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * maximum number of their arguments.
 	 */
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
+		'JSON_QUOTE'   => array( 1, 1 ),
+		'JSON_TYPE'    => array( 1, 1 ),
 		'JSON_UNQUOTE' => array( 1, 1 ),
 		'JSON_VALUE'   => array( 2, 2 ),
 	);
@@ -5665,6 +5667,22 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		switch ( strtoupper( $name ) ) {
+			case 'JSON_QUOTE':
+				/*
+				 * SQLite returns the string "null" for NULL. A quoted string is never
+				 * equal to it. The concatenations drop SQLite's internal mark that
+				 * a value is JSON, as both the argument and the result are strings.
+				 */
+				return sprintf(
+					"(NULLIF(json_quote((%s) || ''), 'null') || '')",
+					$this->translate( $args[0] )
+				);
+			case 'JSON_TYPE':
+				return sprintf(
+					"CASE json_type(%s) WHEN 'null' THEN 'NULL' WHEN 'true' THEN 'BOOLEAN' WHEN 'false' THEN 'BOOLEAN' WHEN 'integer' THEN 'INTEGER'"
+						. " WHEN 'real' THEN 'DOUBLE' WHEN 'text' THEN 'STRING' WHEN 'array' THEN 'ARRAY' WHEN 'object' THEN 'OBJECT' END",
+					implode( ', ', $this->get_json_source( $args[0] ) )
+				);
 			case 'JSON_UNQUOTE':
 				// JSON_UNQUOTE(JSON_EXTRACT(document, path)) equals "document->>path".
 				$extraction = $this->get_json_extraction( $args[0] );

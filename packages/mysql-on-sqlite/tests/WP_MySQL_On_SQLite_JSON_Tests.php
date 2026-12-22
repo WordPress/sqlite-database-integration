@@ -270,6 +270,81 @@ SQL
 		);
 	}
 
+	public function testJsonTypeFunction(): void {
+		$this->assertValues(
+			array(
+				'JSON_TYPE(NULL)'                  => null,
+				"JSON_TYPE('null')"                => 'NULL',
+				"JSON_TYPE('true')"                => 'BOOLEAN',
+				"JSON_TYPE('false')"               => 'BOOLEAN',
+				"JSON_TYPE('-1')"                  => 'INTEGER',
+				"JSON_TYPE('1.5')"                 => 'DOUBLE',
+				"JSON_TYPE('1e2')"                 => 'DOUBLE',
+				"JSON_TYPE('\"a\"')"               => 'STRING',
+				"JSON_TYPE('[]')"                  => 'ARRAY',
+				"JSON_TYPE('{}')"                  => 'OBJECT',
+				'JSON_TYPE(JSON_ARRAY(1))'         => 'ARRAY',
+				"JSON_TYPE(CAST('\"a\"' AS JSON))" => 'STRING',
+				'JSON_TYPE(CAST(5 AS JSON))'       => 'INTEGER',
+				"JSON_TYPE((SELECT '[1]'))"        => 'ARRAY',
+				"JSON_ARRAY(JSON_TYPE('1'))"       => '["INTEGER"]',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_TYPE(j)'                             => array( 'OBJECT', 'OBJECT', null ),
+				'JSON_TYPE(value)'                         => array( 'ARRAY', 'OBJECT', null ),
+				"JSON_TYPE(j->'$.a')"                      => array( 'INTEGER', 'STRING', null ),
+				"JSON_TYPE(JSON_EXTRACT(j, '$.a'))"        => array( 'INTEGER', 'STRING', null ),
+				"JSON_TYPE(JSON_EXTRACT(j, '$.s'))"        => array( 'STRING', 'STRING', null ),
+				"JSON_TYPE(j->'$.t')"                      => array( 'BOOLEAN', null, null ),
+				"JSON_TYPE(j->'$.z')"                      => array( 'NULL', null, null ),
+				"JSON_TYPE(JSON_EXTRACT(j->'$.o', '$.k'))" => array( 'STRING', null, null ),
+				'JSON_TYPE(MAX(value))'                    => array( 'ARRAY' ),
+			),
+			array( 'JSON_TYPE(MAX(value))' => 'FROM t WHERE id = 1' )
+		);
+		$this->assertMatchingIds(
+			array(
+				"JSON_TYPE(j->'$.a') = 'INTEGER'" => array( 1 ),
+				"JSON_TYPE(j->'$.a') = 'integer'" => array(),
+				'JSON_TYPE(value) IS NULL'        => array( 3 ),
+			)
+		);
+		$this->assertSame(
+			array( array( null, '1' ), array( 'ARRAY', '1' ), array( 'OBJECT', '1' ) ),
+			$this->driver->query( 'SELECT JSON_TYPE(value) AS type, COUNT(*) FROM t GROUP BY JSON_TYPE(value) ORDER BY type' )->fetchAll( PDO::FETCH_NUM )
+		);
+	}
+
+	public function testJsonQuoteFunction(): void {
+		$this->assertValues(
+			array(
+				'JSON_QUOTE(NULL)'                   => null,
+				"JSON_QUOTE('')"                     => '""',
+				"JSON_QUOTE('abc')"                  => '"abc"',
+				"JSON_QUOTE('null')"                 => '"null"',
+				"JSON_QUOTE('\"null\"')"             => '"\"null\""',
+				"JSON_QUOTE('[1, 2]')"               => '"[1, 2]"',
+				"JSON_QUOTE('5')"                    => '"5"',
+				"JSON_QUOTE('a\\nb\\tc\\\\d/e\\'é')" => '"a\nb\tc\\\\d/e\'é"',
+				"JSON_QUOTE('\\Z')"                  => '"\u001a"',
+				"JSON_UNQUOTE(JSON_QUOTE('a\"b'))"   => 'a"b',
+				"JSON_QUOTE(CONCAT('a', 'b'))"       => '"ab"',
+				"JSON_QUOTE(JSON_UNQUOTE('\"5\"'))"  => '"5"',
+				// The result is a string, not JSON.
+				"JSON_ARRAY(JSON_QUOTE('a'))"        => '["\"a\""]',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_QUOTE(s)'         => array( '"a"', '"b\"c"', null ),
+				"JSON_QUOTE(j->>'$.n')" => array( '"5"', '"10"', null ),
+			)
+		);
+		$this->assertMatchingIds( array( "JSON_QUOTE(s) = '\"a\"'" => array( 1 ) ) );
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
@@ -287,6 +362,8 @@ SQL
 		$expressions = array(
 			"JSON_UNQUOTE('\"a\" b \"c\"')",
 			"JSON_UNQUOTE(JSON_EXTRACT('abc', '$.a'))",
+			"JSON_TYPE('abc')",
+			"JSON_TYPE('')",
 		);
 		foreach ( $expressions as $expression ) {
 			$this->assertQueryError( "SELECT $expression", 'SQLSTATE[HY000]: General error: 1 malformed JSON' );
@@ -309,6 +386,8 @@ SQL
 		$expressions = array(
 			'JSON_UNQUOTE()'         => 'JSON_UNQUOTE',
 			"json_unquote('a', 'b')" => 'json_unquote',
+			"JSON_TYPE('1', '$')"    => 'JSON_TYPE',
+			'JSON_QUOTE()'           => 'JSON_QUOTE',
 		);
 		foreach ( $expressions as $expression => $name ) {
 			$driver_message = "Incorrect parameter count in the call to native function '$name'";
