@@ -7169,8 +7169,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @return array<string, WP_Parser_Node>         The alias map (lowercase alias => "expr" AST node).
 	 */
 	private function create_having_alias_map( WP_Parser_Node $select_item_list, ?WP_Parser_Node $group_by ): array {
-		$alias_map = array();
-		$ambiguous = array();
+		$alias_exprs = array();
 		foreach ( $select_item_list->get_child_nodes( 'selectItem' ) as $select_item ) {
 			$select_alias = $select_item->get_first_child_node( 'selectAlias' );
 			if ( ! $select_alias ) {
@@ -7185,27 +7184,80 @@ class WP_MySQL_On_SQLite extends PDO {
 			$alias      = 'textStringLiteral' === $alias_node->rule_name
 				? $alias_node->get_first_child_token()->get_value()
 				: $this->unquote_sqlite_identifier( $this->translate( $alias_node ) );
-			$alias      = strtolower( $alias );
 
-			// Don't guess when the same alias is used for multiple SELECT items.
-			if ( isset( $alias_map[ $alias ] ) ) {
-				$ambiguous[ $alias ] = true;
-			}
-			$alias_map[ $alias ] = $select_item->get_first_child_node( 'expr' );
+			$alias_exprs[ strtolower( $alias ) ][] = $select_item->get_first_child_node( 'expr' );
 		}
-		$alias_map = array_diff_key( $alias_map, $ambiguous );
 
-		if ( $group_by && count( $alias_map ) > 0 ) {
-			foreach ( $group_by->get_first_child_node( 'orderList' )->get_child_nodes() as $group_by_item ) {
-				// Consider only simple and parenthesized column references (as per MySQL).
-				$expr       = $this->unnest_parenthesized_expression( $group_by_item->get_first_child_node( 'expr' ) );
-				$column_ref = $expr->get_first_descendant_node( 'columnRef' );
-				if ( $column_ref && $expr->get_length() === $column_ref->get_length() ) {
-					unset( $alias_map[ $this->get_column_ref_name( $column_ref ) ] );
+		// Don't guess when the same alias is used for multiple SELECT items.
+		$alias_map = array();
+		foreach ( $alias_exprs as $alias => $exprs ) {
+			if ( 1 === count( $exprs ) ) {
+				$alias_map[ $alias ] = $exprs[0];
+			}
+		}
+
+		if ( ! $group_by || 0 === count( $alias_map ) ) {
+			return $alias_map;
+		}
+
+		// Remove the names of GROUP BY columns.
+		$group_by_columns = array();
+		foreach ( $group_by->get_first_child_node( 'orderList' )->get_child_nodes() as $group_by_item ) {
+			$expr   = $this->unnest_parenthesized_expression( $group_by_item->get_first_child_node( 'expr' ) );
+			$tokens = $expr->get_descendant_tokens();
+
+			// A number is a position in the SELECT item list.
+			if ( 1 === count( $tokens ) && WP_MySQL_Lexer::INT_NUMBER === $tokens[0]->id ) {
+				$select_items = array();
+				foreach ( $select_item_list->get_children() as $child ) {
+					$is_node = $child instanceof WP_Parser_Node;
+					if ( $is_node ? $child->has_child_node( 'tableWild' ) : WP_MySQL_Lexer::MULT_OPERATOR === $child->id ) {
+						// A wildcard shifts the positions, so the column is not known.
+						return array();
+					}
+					if ( $is_node ) {
+						$select_items[] = $child;
+					}
+				}
+
+				$select_item = $select_items[ (int) $tokens[0]->get_value() - 1 ] ?? null;
+				if ( null === $select_item ) {
+					continue;
+				}
+				$expr = $select_item->get_first_child_node( 'expr' );
+			}
+
+			$column_ref = $this->get_simple_column_ref( $expr );
+			if ( null === $column_ref ) {
+				continue;
+			}
+			$name                      = $this->get_column_ref_name( $column_ref );
+			$group_by_columns[ $name ] = true;
+
+			// The name can also be an alias of the column.
+			if ( ! $column_ref->get_first_descendant_node( 'dotIdentifier' ) ) {
+				foreach ( $alias_exprs[ $name ] ?? array() as $alias_expr ) {
+					$column_ref = $this->get_simple_column_ref( $alias_expr );
+					if ( null !== $column_ref ) {
+						$group_by_columns[ $this->get_column_ref_name( $column_ref ) ] = true;
+					}
 				}
 			}
 		}
-		return $alias_map;
+		return array_diff_key( $alias_map, $group_by_columns );
+	}
+
+	/**
+	 * Get the column reference from an expression that is only a simple or
+	 * parenthesized column reference (as per MySQL).
+	 *
+	 * @param  WP_Parser_Node $expr The expression AST node.
+	 * @return WP_Parser_Node|null  The "columnRef" AST node; null for other expressions.
+	 */
+	private function get_simple_column_ref( WP_Parser_Node $expr ): ?WP_Parser_Node {
+		$expr       = $this->unnest_parenthesized_expression( $expr );
+		$column_ref = $expr->get_first_descendant_node( 'columnRef' );
+		return $column_ref && $expr->get_length() === $column_ref->get_length() ? $column_ref : null;
 	}
 
 	/**
