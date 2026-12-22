@@ -431,6 +431,45 @@ SQL
 		);
 	}
 
+	public function testJsonContainsPathFunction(): void {
+		$json = '\'{"a":1,"b":null}\'';
+		$this->assertValues(
+			array(
+				"JSON_CONTAINS_PATH($json, 'one', '$.a')" => '1',
+				"JSON_CONTAINS_PATH($json, 'one', '$.b')" => '1',
+				"JSON_CONTAINS_PATH($json, 'one', '$.c')" => '0',
+				"JSON_CONTAINS_PATH($json, 'one', '$.c', '$.a')" => '1',
+				"JSON_CONTAINS_PATH($json, 'one', '$.c', '$.d')" => '0',
+				"JSON_CONTAINS_PATH($json, 'all', '$.a', '$.b')" => '1',
+				"JSON_CONTAINS_PATH($json, 'all', '$.a', '$.c')" => '0',
+				"JSON_CONTAINS_PATH($json, 'ALL', '$.a')" => '1',
+				"JSON_CONTAINS_PATH(NULL, 'one', '$.a')"  => null,
+				"JSON_CONTAINS_PATH(NULL, 'all', '$.a')"  => null,
+				// MySQL checks the paths from left to right, until the result is known.
+				"JSON_CONTAINS_PATH($json, 'one', NULL, '$.a')" => null,
+				"JSON_CONTAINS_PATH($json, 'one', '$.a', NULL)" => '1',
+				"JSON_CONTAINS_PATH($json, 'one', '$.c', NULL)" => null,
+				"JSON_CONTAINS_PATH($json, 'all', '$.a', NULL)" => null,
+				"JSON_CONTAINS_PATH($json, 'all', '$.c', NULL)" => '0',
+				"JSON_CONTAINS_PATH($json, 'one', CONCAT('$.', 'a'))" => '1',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				"JSON_CONTAINS_PATH(j, 'one', '$.arr[1]')" => array( '1', '0', null ),
+				"JSON_CONTAINS_PATH(j->'$.o', 'all', '$.k')" => array( '1', '0', null ),
+				"JSON_CONTAINS_PATH(j->'$.t', 'all', '$')" => array( '1', null, null ),
+			)
+		);
+		$this->assertMatchingIds(
+			array(
+				"JSON_CONTAINS_PATH(j, 'one', '$.t')"     => array( 1 ),
+				"NOT JSON_CONTAINS_PATH(j, 'one', '$.t')" => array( 2 ),
+				"JSON_CONTAINS_PATH(j, 'all', '$.a', '$.arr') = 1" => array( 1, 2 ),
+			)
+		);
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
@@ -451,6 +490,7 @@ SQL
 			"JSON_TYPE('abc')",
 			"JSON_TYPE('')",
 			"JSON_LENGTH('abc')",
+			"JSON_CONTAINS_PATH('abc', 'one', '$.a')",
 			"JSON_KEYS('')",
 		);
 		foreach ( $expressions as $expression ) {
@@ -462,6 +502,9 @@ SQL
 		$errors = array(
 			"JSON_LENGTH(j, '$.*')"                        => "JSON path: '$.*'",
 			"JSON_KEYS(j, '$.*')"                          => "JSON path: '$.*'",
+			"JSON_CONTAINS_PATH(j, 'one', '$.*')"          => "JSON path: '$.*'",
+			"JSON_CONTAINS_PATH(j, 'both', '$.a')"         => "JSON_CONTAINS_PATH() with a second argument other than 'one' or 'all'",
+			"JSON_CONTAINS_PATH(j, s, '$.a')"              => "JSON_CONTAINS_PATH() with a second argument other than 'one' or 'all'",
 			'JSON_LENGTH(MAX(value))'                      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
 			'JSON_LENGTH(JSON_ARRAY(COUNT(*)))'            => 'JSON_LENGTH() with an aggregate or window function in its arguments',
 			'JSON_LENGTH(FIRST_VALUE(value) OVER ())'      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
@@ -478,12 +521,13 @@ SQL
 
 	public function testIncorrectArgumentCount(): void {
 		$expressions = array(
-			'JSON_UNQUOTE()'              => 'JSON_UNQUOTE',
-			"json_unquote('a', 'b')"      => 'json_unquote',
-			"JSON_TYPE('1', '$')"         => 'JSON_TYPE',
-			'JSON_QUOTE()'                => 'JSON_QUOTE',
-			"JSON_LENGTH('[]', '$', '$')" => 'JSON_LENGTH',
-			'JSON_KEYS()'                 => 'JSON_KEYS',
+			'JSON_UNQUOTE()'                  => 'JSON_UNQUOTE',
+			"json_unquote('a', 'b')"          => 'json_unquote',
+			"JSON_TYPE('1', '$')"             => 'JSON_TYPE',
+			'JSON_QUOTE()'                    => 'JSON_QUOTE',
+			"JSON_LENGTH('[]', '$', '$')"     => 'JSON_LENGTH',
+			'JSON_KEYS()'                     => 'JSON_KEYS',
+			"JSON_CONTAINS_PATH('{}', 'one')" => 'JSON_CONTAINS_PATH',
 		);
 		foreach ( $expressions as $expression => $name ) {
 			$driver_message = "Incorrect parameter count in the call to native function '$name'";

@@ -349,12 +349,13 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * maximum number of their arguments.
 	 */
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
-		'JSON_KEYS'    => array( 1, 2 ),
-		'JSON_LENGTH'  => array( 1, 2 ),
-		'JSON_QUOTE'   => array( 1, 1 ),
-		'JSON_TYPE'    => array( 1, 1 ),
-		'JSON_UNQUOTE' => array( 1, 1 ),
-		'JSON_VALUE'   => array( 2, 2 ),
+		'JSON_CONTAINS_PATH' => array( 3, PHP_INT_MAX ),
+		'JSON_KEYS'          => array( 1, 2 ),
+		'JSON_LENGTH'        => array( 1, 2 ),
+		'JSON_QUOTE'         => array( 1, 1 ),
+		'JSON_TYPE'          => array( 1, 1 ),
+		'JSON_UNQUOTE'       => array( 1, 1 ),
+		'JSON_VALUE'         => array( 2, 2 ),
 	);
 
 	/**
@@ -5669,6 +5670,30 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		switch ( strtoupper( $name ) ) {
+			case 'JSON_CONTAINS_PATH':
+				$one_or_all = strtolower( $this->get_text_literal_value( $args[1] ) ?? '' );
+				if ( 'one' !== $one_or_all && 'all' !== $one_or_all ) {
+					throw $this->new_not_supported_exception(
+						"JSON_CONTAINS_PATH() with a second argument other than 'one' or 'all'"
+					);
+				}
+
+				// As in MySQL, a NULL path matters only when it is reached.
+				$sql = sprintf(
+					'CASE WHEN json_type(%s) IS NULL THEN NULL',
+					implode( ', ', $this->get_json_source( $args[0] ) )
+				);
+				foreach ( array_slice( $args, 2 ) as $arg ) {
+					list( $document, $path ) = $this->get_json_source( $args[0], $arg );
+
+					$sql .= sprintf(
+						' WHEN %2$s IS NULL THEN NULL WHEN json_type(%1$s, %2$s) %3$s',
+						$document,
+						$path,
+						'one' === $one_or_all ? 'IS NOT NULL THEN 1' : 'IS NULL THEN 0'
+					);
+				}
+				return $sql . ( 'one' === $one_or_all ? ' ELSE 0 END' : ' ELSE 1 END' );
 			case 'JSON_KEYS':
 				// MySQL sorts the keys by their length in bytes, and then by their bytes.
 				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
@@ -5876,16 +5901,9 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the path is not supported.
 	 */
 	private function translate_json_path( WP_Parser_Node $node ): string {
-		$expr = $this->get_inner_expression( $node );
-		if ( 'textLiteral' !== $expr->rule_name && 'textStringLiteral' !== $expr->rule_name ) {
-			return sprintf( '(%s)', $this->translate( $expr ) );
-		}
-
-		$path = '';
-		foreach ( $expr->get_descendant_tokens() as $token ) {
-			if ( WP_MySQL_Lexer::UNDERSCORE_CHARSET !== $token->id ) {
-				$path .= $token->get_value();
-			}
+		$path = $this->get_text_literal_value( $node );
+		if ( null === $path ) {
+			return sprintf( '(%s)', $this->translate( $node ) );
 		}
 
 		$space     = '[ \t\r\n]*';
@@ -7504,6 +7522,27 @@ class WP_MySQL_On_SQLite extends PDO {
 			$node = $child;
 		}
 		return $node;
+	}
+
+	/**
+	 * Get the value of an expression that is a text literal.
+	 *
+	 * @param  WP_Parser_Node $node The expression AST node.
+	 * @return string|null          The value, or null when the expression isn't a text literal.
+	 */
+	private function get_text_literal_value( WP_Parser_Node $node ): ?string {
+		$expr = $this->get_inner_expression( $node );
+		if ( 'textLiteral' !== $expr->rule_name && 'textStringLiteral' !== $expr->rule_name ) {
+			return null;
+		}
+
+		$value = '';
+		foreach ( $expr->get_descendant_tokens() as $token ) {
+			if ( WP_MySQL_Lexer::UNDERSCORE_CHARSET !== $token->id ) {
+				$value .= $token->get_value();
+			}
+		}
+		return $value;
 	}
 
 	/**
