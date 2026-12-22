@@ -13720,6 +13720,76 @@ END;
 		$this->assertQuery( 'SELECT 1 FROM t1 JOIN t2 ON t2.id = t1.id HAVING name' );
 	}
 
+	/**
+	 * The expected results were verified with MySQL.
+	 *
+	 * @dataProvider getHavingSelectAliasData
+	 */
+	public function testSelectHavingAliasWithSameNameAsColumn( string $query, array $expected ): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, title VARCHAR(10), n INT)' );
+		$this->assertQuery( "INSERT INTO t VALUES (1, 'a', 5), (2, 'c', 0), (3, 'c', 0)" );
+		$this->assertQuery( 'CREATE TABLE u (uid INT)' );
+		$this->assertQuery( 'INSERT INTO u VALUES (2), (3)' );
+
+		$rows = array();
+		foreach ( $this->assertQuery( $query ) as $row ) {
+			$rows[] = array_values( (array) $row );
+		}
+		$this->assertSame( $expected, $rows );
+	}
+
+	public static function getHavingSelectAliasData(): array {
+		$group_a = array( 'a', '1' );
+		$group_c = array( 'c', '2' );
+		$select  = 'SELECT title, COUNT(*) AS n FROM t GROUP BY title';
+
+		return array(
+			// The alias is used instead of the column.
+			'comparison'                    => array( "$select HAVING n > 1", array( $group_c ) ),
+			'different case'                => array( "$select HAVING N > 1", array( $group_c ) ),
+			'quoted'                        => array( "$select HAVING `n` > 1", array( $group_c ) ),
+			'bare reference'                => array( "$select HAVING n", array( $group_a, $group_c ) ),
+			'parentheses'                   => array( "$select HAVING (n > 1)", array( $group_c ) ),
+			'NOT'                           => array( "$select HAVING NOT n > 1", array( $group_a ) ),
+			'AND'                           => array( "$select HAVING n > 1 AND title = 'c'", array( $group_c ) ),
+			'BETWEEN'                       => array( "$select HAVING n BETWEEN 2 AND 3", array( $group_c ) ),
+			'IN'                            => array( "$select HAVING n IN (2, 3)", array( $group_c ) ),
+			'function argument'             => array( "$select HAVING ABS(n) > 1", array( $group_c ) ),
+			'CASE'                          => array( "$select HAVING CASE WHEN n > 1 THEN 1 ELSE 0 END", array( $group_c ) ),
+			'string literal alias'          => array( "SELECT title, COUNT(*) AS 'n' FROM t GROUP BY title HAVING n > 1", array( $group_c ) ),
+			'LIKE'                          => array( "SELECT title, GROUP_CONCAT(id) AS n FROM t GROUP BY title HAVING n LIKE '%,%'", array( array( 'c', '2,3' ) ) ),
+			'operator precedence'           => array( 'SELECT title, 1 OR 0 AS n FROM t GROUP BY title HAVING n + 1 = 2', array( array( 'a', '1' ), array( 'c', '1' ) ) ),
+			'alias of another column'       => array( 'SELECT id AS n FROM t GROUP BY id HAVING n > 1', array( array( '2' ), array( '3' ) ) ),
+			'multiple aliases'              => array( "SELECT COUNT(*) AS n, title AS id FROM t GROUP BY title HAVING n > 1 AND id = 'c'", array( array( '2', 'c' ) ) ),
+			'column is selected as well'    => array( 'SELECT id, t.n, 3 AS n FROM t WHERE id = 2 GROUP BY id HAVING n > 1', array( array( '2', '3' ) ) ),
+			'without GROUP BY'              => array( 'SELECT id AS n FROM t HAVING n > 1', array( array( '2' ), array( '3' ) ) ),
+			'derived table'                 => array( 'SELECT title, COUNT(*) AS n FROM (SELECT * FROM t) d GROUP BY title HAVING n > 1', array( $group_c ) ),
+			'UNION'                         => array( "$select HAVING n > 1 UNION ALL SELECT title, MAX(id) AS n FROM t GROUP BY title HAVING n > 2", array( $group_c, array( 'c', '3' ) ) ),
+
+			// The column is used when it is listed in the GROUP BY clause.
+			'GROUP BY column'               => array( 'SELECT MAX(id) AS n FROM t GROUP BY n HAVING n > 3', array( array( '1' ) ) ),
+			'GROUP BY qualified column'     => array( 'SELECT MAX(id) AS n FROM t GROUP BY t.n HAVING n > 3', array( array( '1' ) ) ),
+			'GROUP BY parenthesized column' => array( 'SELECT MAX(id) AS n FROM t GROUP BY (n) HAVING n > 3', array( array( '1' ) ) ),
+			'GROUP BY position'             => array( 'SELECT n AS x, MAX(id) AS n FROM t GROUP BY 1 HAVING n > 3', array( array( '5', '1' ) ) ),
+			'GROUP BY second position'      => array( 'SELECT MAX(id) AS n, t.n AS x FROM t GROUP BY 2 HAVING n > 3', array( array( '1', '5' ) ) ),
+			'GROUP BY position, wildcard'   => array( 'SELECT *, MAX(id) AS n FROM t GROUP BY 3 HAVING n > 3', array( array( '1', 'a', '1' ) ) ),
+			'GROUP BY alias of the column'  => array( 'SELECT n AS x, MAX(id) AS n FROM t GROUP BY x HAVING n > 3', array( array( '5', '1' ) ) ),
+			'GROUP BY repeated alias'       => array( 'SELECT n AS x, MAX(id) AS n, t.n AS x FROM t GROUP BY x HAVING n > 3', array( array( '5', '1' ) ) ),
+			'GROUP BY position, name reuse' => array( 'SELECT id AS x, title AS id, MAX(id) AS title FROM t GROUP BY 1 HAVING title > 2', array( array( '3', 'c', '3' ) ) ),
+			'GROUP BY other position'       => array( 'SELECT title, MAX(id) AS n FROM t GROUP BY 1 HAVING n > 2', array( array( 'c', '3' ) ) ),
+			'GROUP BY other alias'          => array( 'SELECT title AS x, MAX(id) AS n FROM t GROUP BY x HAVING n > 2', array( array( 'c', '3' ) ) ),
+			'GROUP BY expression'           => array( 'SELECT id AS n FROM t GROUP BY id, n + 1 HAVING n > 2', array( array( '3' ) ) ),
+
+			// The column is used in aggregate functions.
+			'aggregate function'            => array( "$select HAVING SUM(n) > 1", array( $group_a ) ),
+			'aggregate function and alias'  => array( "$select HAVING SUM(n) > 1 OR n > 1", array( $group_a, $group_c ) ),
+
+			// The alias of an outer query doesn't leak to subqueries.
+			'subquery'                      => array( "$select HAVING n > (SELECT MIN(n) + 1 FROM t)", array( $group_c ) ),
+			'subquery with its own alias'   => array( "$select HAVING n > 1 AND EXISTS (SELECT uid AS n FROM u GROUP BY uid HAVING n > 2)", array( $group_c ) ),
+		);
+	}
+
 	public function testRollbackNonExistentTransactionSavepoint(): void {
 		$this->expectException( 'WP_MySQL_On_SQLite_Exception' );
 		$this->expectExceptionMessage( 'SAVEPOINT sp1 does not exist' );

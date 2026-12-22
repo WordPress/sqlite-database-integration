@@ -2258,23 +2258,15 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			'SELECT t1.name FROM t1 JOIN t2 ON t2.id = t1.id HAVING COUNT(name) > 1'
 		);
 
-		/*
-		 * The following edge case behaves differently than in MySQL.
-		 * This seems to be due to a quirk in SQLite, where the behavior of the
-		 * HAVING clause is different from the ORDER BY clause:
-		 *   - ORDER BY: SQLite will pick the first column or alias for sorting.
-		 *   - HAVING:   SQLite will fail with an "ambiguous column name" error.
-		 *
-		 * @TODO: We can consider fixing this more correctly.
-		 */
+		// When a SELECT item alias has the same name as a column, the alias is used (like in MySQL).
 		$this->assertQuery(
-			"SELECT `t1`.`name` , 'test' AS `name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `name`",
+			"SELECT `t1`.`name` , 'test' AS `name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING ('test')",
 			"SELECT t1.name, 'test' AS `name` FROM t1 JOIN t2 ON t2.id = t1.id HAVING name"
 		);
 
-		// When the HAVING item uses an alias, there is no ambiguity.
+		// When the HAVING item uses an alias, it is replaced by the SELECT item expression.
 		$this->assertQuery(
-			'SELECT `t1`.`name` AS `t1_name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `t1_name`',
+			'SELECT `t1`.`name` AS `t1_name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING (`t1`.`name`)',
 			'SELECT t1.name AS t1_name FROM t1 JOIN t2 ON t2.id = t1.id HAVING `t1_name`'
 		);
 

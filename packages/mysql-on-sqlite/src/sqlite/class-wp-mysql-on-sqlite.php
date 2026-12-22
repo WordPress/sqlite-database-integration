@@ -778,6 +778,18 @@ class WP_MySQL_On_SQLite extends PDO {
 	private $user_variables = array();
 
 	/**
+	 * SELECT item expressions that a HAVING clause can reference by their alias.
+	 *
+	 * This is set only while a HAVING clause is being translated. The keys are
+	 * lowercase alias names, and the values are the "expr" AST nodes.
+	 *
+	 * @see WP_MySQL_On_SQLite::create_having_alias_map()
+	 *
+	 * @var array<string, WP_Parser_Node>
+	 */
+	private $having_alias_map = array();
+
+	/**
 	 * PDO API: Constructor.
 	 *
 	 * Set up an SQLite connection and the MySQL-on-SQLite driver.
@@ -4360,6 +4372,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_query_specification( $node );
 			case 'tableRef':
 				return $this->translate_table_ref( $node );
+			case 'columnRef':
+				return $this->translate_column_ref( $node );
+			case 'sumExpr':
+			case 'subquery':
+				// Aggregate function arguments and subqueries can't use the SELECT
+				// item aliases of the HAVING clause that they are used in.
+				return $this->translate_without_having_aliases( $node );
 			case 'qualifiedIdentifier':
 			case 'tableRefWithWildcard':
 				$parts = $node->get_descendant_nodes( 'identifier' );
@@ -5044,13 +5063,20 @@ class WP_MySQL_On_SQLite extends PDO {
 				 */
 				$having_expr          = $having->get_first_child_node();
 				$having_expr_children = $having_expr->get_children();
-				foreach ( $having_expr_children as $having_item ) {
-					if ( $having_item instanceof WP_Parser_Node ) {
-						$disambiguated_item          = $this->disambiguate_item( $disambiguation_map, $having_item );
-						$disambiguated_having_list[] = $disambiguated_item ?? $this->translate( $having_item );
-					} else {
-						$disambiguated_having_list[] = $this->translate( $having_item );
+
+				// Make SELECT item aliases take precedence over table columns.
+				$this->having_alias_map = $this->create_having_alias_map( $select_item_list, $group_by );
+				try {
+					foreach ( $having_expr_children as $having_item ) {
+						if ( $having_item instanceof WP_Parser_Node ) {
+							$disambiguated_item          = $this->disambiguate_item( $disambiguation_map, $having_item );
+							$disambiguated_having_list[] = $disambiguated_item ?? $this->translate( $having_item );
+						} else {
+							$disambiguated_having_list[] = $this->translate( $having_item );
+						}
 					}
+				} finally {
+					$this->having_alias_map = array();
 				}
 				$having_clause = 'HAVING ' . implode( ' ', $disambiguated_having_list );
 			}
@@ -5078,6 +5104,53 @@ class WP_MySQL_On_SQLite extends PDO {
 			return implode( ' ', $parts );
 		}
 		return $this->translate_sequence( $node->get_children() );
+	}
+
+	/**
+	 * Translate a MySQL column reference to SQLite.
+	 *
+	 * In a HAVING clause, MySQL resolves an unqualified name to a SELECT item
+	 * alias before a table column, while SQLite prefers the column:
+	 *
+	 *   SELECT title, COUNT(*) AS n FROM t GROUP BY title HAVING n > 1
+	 *
+	 * When "t" has a column "n", the alias needs to be replaced by its expression:
+	 *
+	 *   SELECT title, COUNT(*) AS n FROM t GROUP BY title HAVING (COUNT(*)) > 1
+	 *
+	 * SQLite resolves aliases in the same way, by copying their expression, so
+	 * the replacement is also safe when there is no column with the same name.
+	 *
+	 * @param  WP_Parser_Node $node         The "columnRef" AST node.
+	 * @return string                       The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_column_ref( WP_Parser_Node $node ): string {
+		if ( count( $this->having_alias_map ) > 0 && ! $node->get_first_descendant_node( 'dotIdentifier' ) ) {
+			$name = $this->get_column_ref_name( $node );
+			if ( isset( $this->having_alias_map[ $name ] ) ) {
+				return '(' . $this->translate_without_having_aliases( $this->having_alias_map[ $name ] ) . ')';
+			}
+		}
+		return $this->translate_sequence( $node->get_children() );
+	}
+
+	/**
+	 * Translate a MySQL AST node to SQLite without using the SELECT item aliases
+	 * of the HAVING clause that is currently being translated.
+	 *
+	 * @param  WP_Parser_Node $node         The AST node to translate.
+	 * @return string|null                  The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_without_having_aliases( WP_Parser_Node $node ): ?string {
+		$having_alias_map       = $this->having_alias_map;
+		$this->having_alias_map = array();
+		try {
+			return $this->translate_sequence( $node->get_children() );
+		} finally {
+			$this->having_alias_map = $having_alias_map;
+		}
 	}
 
 	/**
@@ -7083,6 +7156,125 @@ class WP_MySQL_On_SQLite extends PDO {
 			$disambiguation_map[ $key ][] = $column_value;
 		}
 		return $disambiguation_map;
+	}
+
+	/**
+	 * Create a map of SELECT item aliases that a HAVING clause can reference.
+	 *
+	 * In MySQL, an unqualified name in a HAVING clause refers to a SELECT item
+	 * alias, unless there is a GROUP BY column with the same name.
+	 *
+	 * @param  WP_Parser_Node      $select_item_list The "selectItemList" AST node.
+	 * @param  WP_Parser_Node|null $group_by         The "groupByClause" AST node, if any.
+	 * @return array<string, WP_Parser_Node>         The alias map (lowercase alias => "expr" AST node).
+	 */
+	private function create_having_alias_map( WP_Parser_Node $select_item_list, ?WP_Parser_Node $group_by ): array {
+		$alias_exprs = array();
+		foreach ( $select_item_list->get_child_nodes( 'selectItem' ) as $select_item ) {
+			$select_alias = $select_item->get_first_child_node( 'selectAlias' );
+			if ( ! $select_alias ) {
+				continue;
+			}
+
+			/*
+			 * [GRAMMAR]
+			 * selectAlias: AS_SYMBOL? (identifier | textStringLiteral)
+			 */
+			$alias_node = $select_alias->get_first_child_node();
+			$alias      = 'textStringLiteral' === $alias_node->rule_name
+				? $alias_node->get_first_child_token()->get_value()
+				: $this->unquote_sqlite_identifier( $this->translate( $alias_node ) );
+
+			$alias_exprs[ strtolower( $alias ) ][] = $select_item->get_first_child_node( 'expr' );
+		}
+
+		// Don't guess when the same alias is used for multiple SELECT items.
+		$alias_map = array();
+		foreach ( $alias_exprs as $alias => $exprs ) {
+			if ( 1 === count( $exprs ) ) {
+				$alias_map[ $alias ] = $exprs[0];
+			}
+		}
+
+		if ( ! $group_by || 0 === count( $alias_map ) ) {
+			return $alias_map;
+		}
+
+		// Remove the names of GROUP BY columns.
+		$group_by_columns = array();
+		foreach ( $group_by->get_first_child_node( 'orderList' )->get_child_nodes() as $group_by_item ) {
+			$expr   = $this->unnest_parenthesized_expression( $group_by_item->get_first_child_node( 'expr' ) );
+			$tokens = $expr->get_descendant_tokens();
+
+			// A number is a position in the SELECT item list.
+			$is_position = 1 === count( $tokens ) && WP_MySQL_Lexer::INT_NUMBER === $tokens[0]->id;
+			if ( $is_position ) {
+				$select_items = array();
+				foreach ( $select_item_list->get_children() as $child ) {
+					$is_node = $child instanceof WP_Parser_Node;
+					if ( $is_node ? $child->has_child_node( 'tableWild' ) : WP_MySQL_Lexer::MULT_OPERATOR === $child->id ) {
+						// A wildcard shifts the positions, so the column is not known.
+						return array();
+					}
+					if ( $is_node ) {
+						$select_items[] = $child;
+					}
+				}
+
+				$select_item = $select_items[ (int) $tokens[0]->get_value() - 1 ] ?? null;
+				if ( null === $select_item ) {
+					continue;
+				}
+				$expr = $select_item->get_first_child_node( 'expr' );
+			}
+
+			$column_ref = $this->get_simple_column_ref( $expr );
+			if ( null === $column_ref ) {
+				continue;
+			}
+			$name                      = $this->get_column_ref_name( $column_ref );
+			$group_by_columns[ $name ] = true;
+
+			/*
+			 * An unqualified name can also be an alias of the column.
+			 *
+			 * @TODO: When a table column has the same name as the alias, MySQL groups
+			 *        by the table column. We don't know the table columns here.
+			 */
+			if ( ! $is_position && ! $column_ref->get_first_descendant_node( 'dotIdentifier' ) ) {
+				foreach ( $alias_exprs[ $name ] ?? array() as $alias_expr ) {
+					$column_ref = $this->get_simple_column_ref( $alias_expr );
+					if ( null !== $column_ref ) {
+						$group_by_columns[ $this->get_column_ref_name( $column_ref ) ] = true;
+					}
+				}
+			}
+		}
+		return array_diff_key( $alias_map, $group_by_columns );
+	}
+
+	/**
+	 * Get the column reference from an expression that is only a simple or
+	 * parenthesized column reference (as per MySQL).
+	 *
+	 * @param  WP_Parser_Node $expr The expression AST node.
+	 * @return WP_Parser_Node|null  The "columnRef" AST node; null for other expressions.
+	 */
+	private function get_simple_column_ref( WP_Parser_Node $expr ): ?WP_Parser_Node {
+		$expr       = $this->unnest_parenthesized_expression( $expr );
+		$column_ref = $expr->get_first_descendant_node( 'columnRef' );
+		return $column_ref && $expr->get_length() === $column_ref->get_length() ? $column_ref : null;
+	}
+
+	/**
+	 * Get the lowercase column name from a column reference, without qualifiers.
+	 *
+	 * @param  WP_Parser_Node $column_ref The "columnRef" AST node.
+	 * @return string                     The lowercase column name.
+	 */
+	private function get_column_ref_name( WP_Parser_Node $column_ref ): string {
+		$identifiers = $column_ref->get_descendant_nodes( 'identifier' );
+		return strtolower( $this->unquote_sqlite_identifier( $this->translate( end( $identifiers ) ) ) );
 	}
 
 	/**
