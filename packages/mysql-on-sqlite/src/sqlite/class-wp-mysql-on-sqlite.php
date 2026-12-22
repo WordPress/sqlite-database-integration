@@ -352,6 +352,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		'JSON_CONTAINS_PATH' => array( 3, PHP_INT_MAX ),
 		'JSON_KEYS'          => array( 1, 2 ),
 		'JSON_LENGTH'        => array( 1, 2 ),
+		'JSON_MERGE_PATCH'   => array( 2, PHP_INT_MAX ),
 		'JSON_QUOTE'         => array( 1, 1 ),
 		'JSON_TYPE'          => array( 1, 1 ),
 		'JSON_UNQUOTE'       => array( 1, 1 ),
@@ -5722,6 +5723,20 @@ class WP_MySQL_On_SQLite extends PDO {
 					$node,
 					'JSON_LENGTH()'
 				);
+			case 'JSON_MERGE_PATCH':
+				/*
+				 * In MySQL, a patch that isn't an object replaces any previous value,
+				 * including NULL. In SQLite, the result is always NULL for a NULL.
+				 */
+				$sql = $this->translate_json_argument( $args[0] );
+				foreach ( array_slice( $args, 1 ) as $arg ) {
+					$sql = sprintf(
+						"json_patch(COALESCE(%1\$s, CASE WHEN json_type(%2\$s) <> 'object' THEN '{}' END), %2\$s)",
+						$sql,
+						$this->translate_json_argument( $arg )
+					);
+				}
+				return $sql;
 			case 'JSON_QUOTE':
 				/*
 				 * SQLite returns the string "null" for NULL. A quoted string is never
@@ -5766,6 +5781,27 @@ class WP_MySQL_On_SQLite extends PDO {
 			default:
 				throw $this->new_invalid_input_exception();
 		}
+	}
+
+	/**
+	 * Translate a JSON argument to an SQLite expression that returns JSON.
+	 *
+	 * Use "get_json_source()" instead for functions that accept a path.
+	 *
+	 * @param  WP_Parser_Node $node       The AST node of the argument.
+	 * @return string                     The translated argument.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_json_argument( WP_Parser_Node $node ): string {
+		$extraction = $this->get_json_extraction( $node );
+		if ( null === $extraction ) {
+			return $this->translate( $node );
+		}
+		return vsprintf(
+			"json(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null'"
+				. " WHEN 'text' THEN json_quote(json_extract(%1\$s, %2\$s)) ELSE json_extract(%1\$s, %2\$s) END)",
+			$extraction
+		);
 	}
 
 	/**

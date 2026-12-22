@@ -470,6 +470,59 @@ SQL
 		);
 	}
 
+	public function testJsonMergePatchFunction(): void {
+		$this->assertValues(
+			array(
+				"JSON_MERGE_PATCH('{\"a\":1}', '{\"b\":2}')" => '{"a":1,"b":2}',
+				"JSON_MERGE_PATCH('{\"a\":1}', '{\"a\":2}')" => '{"a":2}',
+				"JSON_MERGE_PATCH('{\"a\":1}', '{\"a\":null}')" => '{}',
+				"JSON_MERGE_PATCH('{\"a\":1}', '{\"b\":2}', '{\"a\":null,\"c\":[1,null]}')" => '{"b":2,"c":[1,null]}',
+				"JSON_MERGE_PATCH('{\"b\":{\"x\":1,\"y\":2}}', '{\"b\":{\"x\":null,\"z\":3},\"c\":{\"q\":null}}')" => '{"b":{"y":2,"z":3},"c":{}}',
+				"JSON_MERGE_PATCH('5', '{\"a\":{\"b\":null,\"c\":1}}')" => '{"a":{"c":1}}',
+				"JSON_MERGE_PATCH('[1,2]', '[3]')"         => '[3]',
+				"JSON_MERGE_PATCH('{\"a\":1}', '\"x\"')"   => '"x"',
+				"JSON_MERGE_PATCH('{\"a\":1}', 'null')"    => 'null',
+				"JSON_MERGE_PATCH('{\"a\":1}', NULL)"      => null,
+				"JSON_MERGE_PATCH(NULL, '{\"a\":1}')"      => null,
+				'JSON_MERGE_PATCH(NULL, NULL)'             => null,
+				// The first value doesn't matter when the patch isn't an object.
+				"JSON_MERGE_PATCH(NULL, '5')"              => '5',
+				"JSON_MERGE_PATCH(NULL, '[1]', '{\"a\":1}')" => '{"a":1}',
+				"JSON_MERGE_PATCH('{\"a\":1}', NULL, '5')" => '5',
+				"JSON_MERGE_PATCH('{\"a\":1}', NULL, '{\"b\":1}')" => null,
+				"JSON_MERGE_PATCH(JSON_OBJECT('a', 1), JSON_OBJECT('b', JSON_ARRAY(2)))" => '{"a":1,"b":[2]}',
+				// The result is JSON.
+				"JSON_ARRAY(JSON_MERGE_PATCH('{}', '{\"a\":1}'))" => '[{"a":1}]',
+				"JSON_LENGTH(JSON_MERGE_PATCH('{\"a\":1}', '{\"b\":1}'))" => '2',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				"JSON_MERGE_PATCH(value, '{\"b\":2}')"    => array( '{"b":2}', '{"a":1,"b":2}', null ),
+				"JSON_MERGE_PATCH(j->'$.o', '{\"x\":1}')" => array( '{"k":"v","x":1}', '{"x":1}', null ),
+				"JSON_MERGE_PATCH('{\"x\":1}', j->'$.t')" => array( 'true', null, null ),
+				"JSON_MERGE_PATCH('{\"x\":1}', j->'$.s')" => array( '"5"', '"abc"', null ),
+				"JSON_MERGE_PATCH(j->'$.z', '{\"x\":1}')" => array( '{"x":1}', null, null ),
+			)
+		);
+
+		$this->driver->query( "UPDATE t SET value = JSON_MERGE_PATCH(value, '{\"b\":2}') WHERE id = 2" );
+		$this->assertRowValues( array( 'value' => array( '[1,2,3]', '{"a":1,"b":2}', null ) ) );
+	}
+
+	public function testJsonMergePatchFunctionWithManyPatches(): void {
+		$patches = array();
+		for ( $i = 1; $i <= 10; $i++ ) {
+			$patches[] = "'{\"p\":$i}'";
+		}
+		$this->assertValues( array( "JSON_MERGE_PATCH('{\"marker\":1}', " . implode( ', ', $patches ) . ')' => '{"marker":1,"p":10}' ) );
+
+		// The document is evaluated once.
+		$queries = $this->driver->get_last_sqlite_queries();
+		$sql     = preg_replace( '/ AS `.*`$/', '', end( $queries )['sql'] );
+		$this->assertSame( 1, substr_count( $sql, 'marker' ) );
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
@@ -491,6 +544,7 @@ SQL
 			"JSON_TYPE('')",
 			"JSON_LENGTH('abc')",
 			"JSON_CONTAINS_PATH('abc', 'one', '$.a')",
+			"JSON_MERGE_PATCH('{}', 'abc')",
 			"JSON_KEYS('')",
 		);
 		foreach ( $expressions as $expression ) {
@@ -527,6 +581,7 @@ SQL
 			'JSON_QUOTE()'                    => 'JSON_QUOTE',
 			"JSON_LENGTH('[]', '$', '$')"     => 'JSON_LENGTH',
 			'JSON_KEYS()'                     => 'JSON_KEYS',
+			"JSON_MERGE_PATCH('{}')"          => 'JSON_MERGE_PATCH',
 			"JSON_CONTAINS_PATH('{}', 'one')" => 'JSON_CONTAINS_PATH',
 		);
 		foreach ( $expressions as $expression => $name ) {
