@@ -351,29 +351,29 @@ class WP_MySQL_On_SQLite extends PDO {
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
 		'JSON_ARRAY'         => array( 0, PHP_INT_MAX ),
 		'JSON_CONTAINS_PATH' => array( 3, PHP_INT_MAX ),
+		'JSON_INSERT'        => array( 3, PHP_INT_MAX ),
 		'JSON_KEYS'          => array( 1, 2 ),
 		'JSON_LENGTH'        => array( 1, 2 ),
 		'JSON_MERGE_PATCH'   => array( 2, PHP_INT_MAX ),
 		'JSON_OBJECT'        => array( 0, PHP_INT_MAX ),
 		'JSON_QUOTE'         => array( 1, 1 ),
+		'JSON_REPLACE'       => array( 3, PHP_INT_MAX ),
+		'JSON_SET'           => array( 3, PHP_INT_MAX ),
 		'JSON_TYPE'          => array( 1, 1 ),
 		'JSON_UNQUOTE'       => array( 1, 1 ),
 		'JSON_VALUE'         => array( 2, 2 ),
 	);
 
 	/**
-	 * MySQL functions that return JSON.
+	 * MySQL functions that return JSON, unquoted JSON values, and booleans.
+	 *
+	 * @see WP_MySQL_On_SQLite::get_expression_type()
 	 */
-	private const JSON_FUNCTIONS_RETURNING_JSON = array(
-		'JSON_ARRAY',
-		'JSON_EXTRACT',
-		'JSON_INSERT',
-		'JSON_KEYS',
-		'JSON_MERGE_PATCH',
-		'JSON_OBJECT',
-		'JSON_REMOVE',
-		'JSON_REPLACE',
-		'JSON_SET',
+	private const FUNCTIONS_BY_RESULT_TYPE = array(
+		'array'    => array( 'JSON_ARRAY', 'JSON_KEYS' ),
+		'json'     => array( 'JSON_INSERT', 'JSON_MERGE_PATCH', 'JSON_OBJECT', 'JSON_REMOVE', 'JSON_REPLACE', 'JSON_SET' ),
+		'unquoted' => array( 'JSON_UNQUOTE', 'JSON_VALUE' ),
+		'boolean'  => array( 'ISNULL', 'JSON_CONTAINS_PATH', 'JSON_VALID', 'REGEXP_LIKE' ),
 	);
 
 	/**
@@ -808,13 +808,29 @@ class WP_MySQL_On_SQLite extends PDO {
 	private $query_scopes = array();
 
 	/**
-	 * Column aliases of unquoted JSON values in the current statement.
+	 * Whether the current statement can use JSON functions or operators.
 	 *
-	 * @see WP_MySQL_On_SQLite::get_unquoted_json_aliases()
-	 *
-	 * @var string[]|null
+	 * @var bool
 	 */
-	private $unquoted_json_aliases;
+	private $uses_json = false;
+
+	/**
+	 * IDs of AST nodes that provide the value of an argument of a JSON function.
+	 *
+	 * @see WP_MySQL_On_SQLite::translate_json_argument()
+	 *
+	 * @var array<int, true>
+	 */
+	private $json_argument_nodes = array();
+
+	/**
+	 * Names and types of columns in the tables and queries of the current statement.
+	 *
+	 * @see WP_MySQL_On_SQLite::get_column_type()
+	 *
+	 * @var array<string, array>
+	 */
+	private $column_types = array();
 
 	/**
 	 * A name-to-value map of MySQL user variables.
@@ -1945,9 +1961,14 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		// Process the "simpleStatement" AST node.
-		$node                        = $children[0]->get_first_child_node();
-		$this->query_scopes          = array( $node );
-		$this->unquoted_json_aliases = null;
+		$node                      = $children[0]->get_first_child_node();
+		$this->query_scopes        = array( $node );
+		$this->json_argument_nodes = array();
+		$this->column_types        = array();
+		$this->uses_json           = (
+			false !== strpos( $this->last_mysql_query, '->>' )
+			|| false !== stripos( $this->last_mysql_query, 'JSON_' )
+		);
 		switch ( $node->rule_name ) {
 			case 'transactionOrLockingStatement':
 				$this->execute_transaction_or_locking_statement( $node );
@@ -4516,7 +4537,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_simple_expr_body( $node );
 			case 'boolPri':
 				$children = $node->get_children();
-				if ( 3 === count( $children ) && $children[2] instanceof WP_Parser_Node && 'predicate' === $children[2]->rule_name ) {
+				if ( $this->uses_json && 3 === count( $children ) && $children[2] instanceof WP_Parser_Node ) {
 					return sprintf(
 						'%s %s %s',
 						$this->translate_comparison_operand( $children[0], $children[2] ),
@@ -4535,19 +4556,11 @@ class WP_MySQL_On_SQLite extends PDO {
 					return $this->translate_member_of( $node );
 				}
 
-				// For BETWEEN and IN, the first value determines the type of the comparison.
-				$value = null;
-				if ( null !== $token && WP_MySQL_Lexer::BETWEEN_SYMBOL === $token->id ) {
-					$value = $operations->get_first_child_node( 'bitExpr' );
-				} elseif ( null !== $token && WP_MySQL_Lexer::IN_SYMBOL === $token->id && $operations->has_child_node( 'exprList' ) ) {
-					$value = $operations->get_first_child_node( 'exprList' )->get_first_child_node();
-				}
-				if ( null !== $value ) {
-					return sprintf(
-						'%s %s',
-						$this->translate_comparison_operand( $node->get_first_child_node(), $value ),
-						$this->translate_sequence( array_slice( $node->get_children(), 1 ) )
-					);
+				if (
+					$this->uses_json && null !== $token
+					&& ( WP_MySQL_Lexer::BETWEEN_SYMBOL === $token->id || $operations->has_child_node( 'exprList' ) )
+				) {
+					return $this->translate_range_or_list_predicate( $node, $operations );
 				}
 				return $this->translate_sequence( $node->get_children() );
 			case 'predicateOperations':
@@ -5249,13 +5262,18 @@ class WP_MySQL_On_SQLite extends PDO {
 			);
 		}
 
-		// Translate "column->>path".
+		// Translate "column->path" and "column->>path".
 		$json_operator = $node->get_first_child_node( 'jsonOperator' );
-		if ( null !== $json_operator && $json_operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL ) ) {
-			return $this->get_unquoted_json_sql(
-				$this->translate( $node->get_first_child_node( 'columnRef' ) ),
-				$this->translate_json_path( $json_operator->get_first_child_node( 'textStringLiteral' ) )
-			);
+		if ( null !== $json_operator ) {
+			if ( $json_operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL ) ) {
+				return $this->get_unquoted_json_sql( ...$this->get_json_extraction( $node ) );
+			}
+			if (
+				isset( $this->json_argument_nodes[ spl_object_id( $node ) ] )
+				|| version_compare( $this->get_sqlite_version(), '3.38.0', '<' )
+			) {
+				return $this->translate_json_extraction( $node );
+			}
 		}
 
 		return $this->translate_sequence( $node->get_children() );
@@ -5347,115 +5365,75 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Translate MySQL "value BETWEEN min AND max" or "value IN (item, ...)" to SQLite.
+	 *
+	 * @param  WP_Parser_Node $node       The "predicate" AST node.
+	 * @param  WP_Parser_Node $operations The "predicateOperations" AST node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_range_or_list_predicate( WP_Parser_Node $node, WP_Parser_Node $operations ): string {
+		$value = $node->get_first_child_node( 'bitExpr' );
+		$list  = $operations->get_first_child_node( 'exprList' );
+		$not   = $node->has_child_node( 'notRule' ) ? 'NOT ' : '';
+		if ( null === $list ) {
+			list( $min, $max ) = $operations->get_child_nodes();
+			return sprintf(
+				'%s %sBETWEEN %s AND %s',
+				$this->translate_comparison_operand( $value, $min, $max ),
+				$not,
+				$this->translate_comparison_operand( $min, $value, $max ),
+				$this->translate_comparison_operand( $max, $value, $min )
+			);
+		}
+
+		// The items can have different types. MySQL compares the value with each of them separately.
+		$items = array();
+		foreach ( $list->get_child_nodes() as $item ) {
+			$items[ $this->translate_comparison_operand( $value, $item ) ][] = $this->translate_comparison_operand( $item, $value );
+		}
+		$matches = array();
+		foreach ( $items as $value_sql => $items_sql ) {
+			$matches[] = sprintf( '%s IN (%s)', $value_sql, implode( ', ', $items_sql ) );
+		}
+		return sprintf( '(%s(%s))', $not, implode( ' OR ', $matches ) );
+	}
+
+	/**
 	 * Translate an operand of a MySQL comparison to SQLite.
 	 *
 	 * An unquoted JSON value is a string. In MySQL, comparing a string with
-	 * a number compares them as numbers. SQLite does so only when the number is
-	 * a column. Otherwise, it would convert the number to a string.
+	 * a number compares them as numbers. SQLite would convert the number to
+	 * a string, or not convert a string that isn't a number to 0.
 	 *
 	 * TODO: This applies to all strings, not only to unquoted JSON values.
 	 *
 	 * @param  WP_Parser_Node $node       The AST node of the operand.
-	 * @param  WP_Parser_Node $other      The AST node of the operand that it is compared with.
+	 * @param  WP_Parser_Node ...$others  The AST nodes of the operands that it is compared with.
 	 * @return string                     The translated operand.
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
-	private function translate_comparison_operand( WP_Parser_Node $node, WP_Parser_Node $other ): string {
-		$sql        = $this->translate( $node );
-		$other_type = $this->get_inner_expression( $other )->rule_name;
-		if (
-			in_array( $other_type, array( 'columnRef', 'textLiteral', 'textStringLiteral' ), true )
-			|| ! $this->is_unquoted_json( $node )
-			|| $this->is_unquoted_json( $other )
-		) {
+	private function translate_comparison_operand( WP_Parser_Node $node, WP_Parser_Node ...$others ): string {
+		$sql = $this->translate( $node );
+		if ( 'unquoted' !== $this->get_expression_type( $node, $this->query_scopes ) ) {
 			return $sql;
 		}
 
-		if ( 'numLiteral' === $other_type || 'boolLiteral' === $other_type ) {
-			return sprintf( 'CAST(%s AS NUMERIC)', $sql );
-		}
-
-		// The type of other expressions is known only when they are evaluated.
-		return sprintf(
-			"CASE WHEN typeof(%1\$s) IN ('integer', 'real') THEN CAST(%2\$s AS NUMERIC) ELSE %2\$s END",
-			$this->translate( $other ),
-			$sql
-		);
-	}
-
-	/**
-	 * Check if an expression returns an unquoted JSON value.
-	 *
-	 * @param  WP_Parser_Node $node The expression AST node.
-	 * @return bool                 True for "->>", JSON_UNQUOTE(), and JSON_VALUE(), and for
-	 *                              expressions and column aliases that return their value.
-	 */
-	private function is_unquoted_json( WP_Parser_Node $node ): bool {
-		$expr = $this->get_inner_expression( $node );
-		switch ( $expr->rule_name ) {
-			case 'columnRef':
-				$names = $this->get_identifier_names( $expr );
-				return in_array( strtolower( end( $names ) ), $this->get_unquoted_json_aliases(), true );
-			case 'subquery':
-				$item = $expr->get_first_descendant_node( 'selectItem' );
-				return null !== $item && $item->has_child_node( 'expr' ) && $this->is_unquoted_json( $item->get_first_child_node( 'expr' ) );
-			case 'sumExpr':
-				return (
-					( $expr->has_child_token( WP_MySQL_Lexer::MIN_SYMBOL ) || $expr->has_child_token( WP_MySQL_Lexer::MAX_SYMBOL ) )
-					&& $this->is_unquoted_json( $expr->get_first_child_node( 'inSumExpr' ) )
-				);
-			case 'simpleExprBody':
-				$operator = $expr->get_first_child_node( 'jsonOperator' );
-				if ( null !== $operator ) {
-					return $operator->has_child_token( WP_MySQL_Lexer::JSON_UNQUOTED_SEPARATOR_SYMBOL );
-				}
-				break;
-			case 'functionCall':
-				$name = $this->get_function_name( $expr );
-				if ( 'JSON_UNQUOTE' === $name || 'JSON_VALUE' === $name ) {
-					return true;
-				}
-				$args = $this->get_function_arguments( $expr );
-				if ( 'NULLIF' === $name && isset( $args[0] ) ) {
-					return $this->is_unquoted_json( $args[0] );
-				}
-				break;
-		}
-
-		foreach ( $this->get_conditional_results( $expr ) as $result ) {
-			if ( $this->is_unquoted_json( $result ) ) {
-				return true;
+		$conditions = array();
+		foreach ( $others as $other ) {
+			$type = $this->get_expression_type( $other, $this->query_scopes );
+			if ( 'number' === $type || 'boolean' === $type ) {
+				return sprintf( 'CAST(%s AS NUMERIC)', $sql );
+			}
+			if ( null === $type || 'extracted' === $type ) {
+				// The type is known only when the value is evaluated.
+				$conditions[] = sprintf( "typeof(%s) IN ('integer', 'real')", $this->translate( $other ) );
 			}
 		}
-		return false;
-	}
-
-	/**
-	 * Get column aliases of unquoted JSON values in the current statement.
-	 *
-	 * Converting another column with the same name wouldn't be a problem. It is
-	 * done only for comparisons with a number, where MySQL converts all strings.
-	 *
-	 * @return string[] The lowercase aliases.
-	 */
-	private function get_unquoted_json_aliases(): array {
-		if ( null === $this->unquoted_json_aliases ) {
-			$this->unquoted_json_aliases = array();
-
-			// Avoid searching the whole statement when there is no JSON.
-			if ( false === strpos( $this->last_mysql_query, '->>' ) && false === stripos( $this->last_mysql_query, 'JSON_' ) ) {
-				return array();
-			}
-
-			// An alias can be used by another one, so start with the innermost queries.
-			foreach ( array_reverse( $this->query_scopes[0]->get_descendant_nodes( 'selectItem' ) ) as $item ) {
-				$alias = $item->get_first_child_node( 'selectAlias' );
-				if ( null !== $alias && $this->is_unquoted_json( $item->get_first_child_node( 'expr' ) ) ) {
-					$this->unquoted_json_aliases[] = strtolower( $this->get_alias_name( $alias ) );
-				}
-			}
+		if ( count( $conditions ) > 0 ) {
+			return sprintf( 'CASE WHEN %1$s THEN CAST(%2$s AS NUMERIC) ELSE %2$s END', implode( ' OR ', $conditions ), $sql );
 		}
-		return $this->unquoted_json_aliases;
+		return $sql;
 	}
 
 	/**
@@ -5602,27 +5580,25 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	private function translate_member_of( WP_Parser_Node $node ): string {
 		$value = $node->get_first_child_node( 'bitExpr' );
-		if ( $this->is_json_expression( $value, $this->query_scopes ) ) {
+		$type  = $this->get_expression_type( $value, $this->query_scopes );
+		if ( in_array( $type, array( 'array', 'json', 'extracted' ), true ) ) {
 			throw $this->new_not_supported_exception( 'MEMBER OF with a JSON value on the left side' );
 		}
 
-		if ( $this->is_boolean_expression( $value ) ) {
+		if ( 'boolean' === $type ) {
 			$condition = "type = CASE WHEN json_value THEN 'true' ELSE 'false' END";
 		} else {
 			$condition = "value = +json_value AND type IN ('integer', 'real', 'text')";
 		}
 
-		list( $document, $path ) = $this->get_json_source( $node->get_first_child_node( 'simpleExprWithParentheses' ) );
 		return $this->get_json_each_sql(
-			'CASE WHEN json_value IS NOT NULL AND json_type(json_document, json_path) IS NOT NULL THEN'
-				. " EXISTS (SELECT 1 FROM json_each(json_document, json_path) WHERE $condition AND TYPEOF(key) <> 'text') END",
-			array(
-				'json_value'    => $this->translate( $value ),
-				'json_document' => $document,
-				'json_path'     => $path,
-			),
 			$node,
-			'MEMBER OF'
+			'CASE WHEN json_value IS NOT NULL AND json_type(json_document) IS NOT NULL THEN'
+				. " EXISTS (SELECT 1 FROM json_each(json_document) WHERE $condition AND TYPEOF(key) <> 'text') END",
+			array(
+				'json_value'    => $value,
+				'json_document' => $node->get_first_child_node( 'simpleExprWithParentheses' ),
+			)
 		);
 	}
 
@@ -5790,6 +5766,11 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 			case 'VERSION':
 				return $this->quote_sqlite_value( $this->get_mysql_server_version_string() );
+			case 'JSON_EXTRACT':
+				if ( 2 === count( $args ) && isset( $this->json_argument_nodes[ spl_object_id( $node ) ] ) ) {
+					return $this->translate_json_extraction( $node );
+				}
+				return $this->translate_sequence( $node->get_children() );
 			case 'REGEXP_LIKE':
 			case 'REGEXP_SUBSTR':
 			case 'REGEXP_INSTR':
@@ -5840,73 +5821,65 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 
 				// As in MySQL, a NULL path matters only when it is reached.
-				$sql = sprintf(
-					'CASE WHEN json_type(%s) IS NULL THEN NULL',
-					implode( ', ', $this->get_json_source( $args[0] ) )
-				);
+				$document = $this->translate_json_argument( $args[0] );
+				$sql      = sprintf( 'CASE WHEN json_type(%s) IS NULL THEN NULL', $document );
 				foreach ( array_slice( $args, 2 ) as $arg ) {
-					list( $document, $path ) = $this->get_json_source( $args[0], $arg );
-
 					$sql .= sprintf(
 						' WHEN %2$s IS NULL THEN NULL WHEN json_type(%1$s, %2$s) %3$s',
 						$document,
-						$path,
+						$this->translate_json_path( $arg ),
 						'one' === $one_or_all ? 'IS NOT NULL THEN 1' : 'IS NULL THEN 0'
 					);
 				}
 				return $sql . ( 'one' === $one_or_all ? ' ELSE 0 END' : ' ELSE 1 END' );
+			case 'JSON_INSERT':
+			case 'JSON_REPLACE':
+			case 'JSON_SET':
+				// The arguments are a document, and pairs of a path and a value.
+				$values = array( $this->translate_json_argument( $args[0] ) );
+				foreach ( array_slice( $args, 1 ) as $i => $arg ) {
+					$values[] = 0 === $i % 2 ? $this->translate_json_path( $arg ) : $this->translate_json_value( $arg );
+				}
+				return sprintf( '%s(%s)', $name, implode( ', ', $values ) );
 			case 'JSON_KEYS':
 				// MySQL sorts the keys by their length in bytes, and then by their bytes.
-				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
-				return sprintf(
-					// The outer json() marks the result as JSON. SQLite drops the mark from a subquery result.
-					'json(%s)',
-					$this->get_json_each_sql(
-						"CASE WHEN json_type(json_document, json_path) = 'object' THEN (SELECT json_group_array(key)"
-							. ' FROM (SELECT key FROM json_each(json_document, json_path) ORDER BY LENGTH(CAST(key AS BLOB)), key)) END',
-						array(
-							'json_document' => $document,
-							'json_path'     => $path,
-						),
-						$node,
-						'JSON_KEYS()'
-					)
+				return $this->get_json_each_sql(
+					$node,
+					"CASE WHEN json_type(json_document, json_path) = 'object' THEN (SELECT json_group_array(key)"
+						. ' FROM (SELECT key FROM json_each(json_document, json_path) ORDER BY LENGTH(CAST(key AS BLOB)), key)) END',
+					array( 'json_document' => $args[0] ),
+					$args[1] ?? null
 				);
 			case 'JSON_LENGTH':
-				if ( ! isset( $args[1] ) && $this->get_inner_expression( $args[0] )->has_child_token( WP_MySQL_Lexer::JSON_ARRAYAGG_SYMBOL ) ) {
-					// An array doesn't need json_each(), which can't be used with aggregate functions.
-					return sprintf( 'json_array_length(%s)', $this->translate( $args[0] ) );
+				if ( ! isset( $args[1] ) && 'array' === $this->get_expression_type( $args[0], $this->query_scopes ) ) {
+					return sprintf( 'json_array_length(%s)', $this->translate_json_argument( $args[0] ) );
 				}
-
-				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] ?? null );
 				return $this->get_json_each_sql(
-					'CASE WHEN json_type(json_document, json_path) IS NOT NULL THEN (SELECT COUNT(*) FROM json_each(json_document, json_path)) END',
-					array(
-						'json_document' => $document,
-						'json_path'     => $path,
-					),
 					$node,
-					'JSON_LENGTH()'
+					"CASE WHEN json_type(json_document, json_path) = 'array' THEN json_array_length(json_document, json_path)"
+						. ' WHEN json_type(json_document, json_path) IS NOT NULL THEN (SELECT COUNT(*) FROM json_each(json_document, json_path)) END',
+					array( 'json_document' => $args[0] ),
+					$args[1] ?? null
 				);
 			case 'JSON_MERGE_PATCH':
 				/*
 				 * In MySQL, a patch that isn't an object replaces any previous value,
 				 * including NULL. In SQLite, the result is always NULL for a NULL.
 				 */
-				$sql = $this->translate_json_value( $args[0] );
+				$sql = $this->translate_json_argument( $args[0] );
 				foreach ( array_slice( $args, 1 ) as $arg ) {
 					$sql = sprintf(
 						"json_patch(COALESCE(%1\$s, CASE WHEN json_type(%2\$s) <> 'object' THEN '{}' END), %2\$s)",
 						$sql,
-						$this->translate_json_value( $arg )
+						$this->translate_json_argument( $arg )
 					);
 				}
 				return $sql;
 			case 'JSON_OBJECT':
-				// The arguments are pairs of a key and a value.
+				// The arguments are pairs of a key and a value. SQLite requires the key to be a string.
 				$values = array();
 				foreach ( $args as $i => $arg ) {
-					$values[] = 0 === $i % 2 ? $this->translate( $arg ) : $this->translate_json_value( $arg );
+					$values[] = 0 === $i % 2 ? sprintf( 'CAST(%s AS TEXT)', $this->translate( $arg ) ) : $this->translate_json_value( $arg );
 				}
 				return sprintf( 'json_object(%s)', implode( ', ', $values ) );
 			case 'JSON_QUOTE':
@@ -5923,13 +5896,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				return sprintf(
 					"CASE json_type(%s) WHEN 'null' THEN 'NULL' WHEN 'true' THEN 'BOOLEAN' WHEN 'false' THEN 'BOOLEAN' WHEN 'integer' THEN 'INTEGER'"
 						. " WHEN 'real' THEN 'DOUBLE' WHEN 'text' THEN 'STRING' WHEN 'array' THEN 'ARRAY' WHEN 'object' THEN 'OBJECT' END",
-					implode( ', ', $this->get_json_source( $args[0] ) )
+					$this->translate_json_argument( $args[0] )
 				);
 			case 'JSON_UNQUOTE':
 				// JSON_UNQUOTE(JSON_EXTRACT(document, path)) equals "document->>path".
-				$extraction = $this->get_json_extraction( $args[0] );
-				if ( null !== $extraction ) {
-					return $this->get_unquoted_json_sql( $extraction[0], $extraction[1] );
+				$extraction = $this->get_json_extraction( $this->get_inner_expression( $args[0] ) );
+				if ( null !== $extraction && 'unquoted' !== $this->get_expression_type( $args[0], $this->query_scopes ) ) {
+					return $this->get_unquoted_json_sql( ...$extraction );
 				}
 
 				/*
@@ -5940,14 +5913,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				 */
 				return sprintf(
 					"CAST(COALESCE(json_extract(CASE WHEN (%1\$s) LIKE '\"%%\"' THEN %1\$s END, '$'), %1\$s) || '' AS TEXT)",
-					$this->translate( $args[0] )
+					$this->translate_json_argument( $args[0] )
 				);
 			case 'JSON_VALUE':
 				// Similar to "->>", but invalid JSON and JSON null are returned as NULL.
-				list( $document, $path ) = $this->get_json_source( $args[0], $args[1] );
 				return $this->get_unquoted_json_sql(
-					sprintf( 'CASE WHEN json_valid(%1$s) THEN %1$s END', $document ),
-					$path,
+					sprintf( 'CASE WHEN json_valid(%1$s) THEN %1$s END', $this->translate_json_argument( $args[0] ) ),
+					$this->translate_json_path( $args[1] ),
 					'NULL'
 				);
 			default:
@@ -5979,60 +5951,96 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Translate an expression that is used as a value in a JSON document.
 	 *
-	 * SQLite functions insert a value as JSON only when it is a direct result of
-	 * another JSON function. Any other JSON would be inserted as a string, so it
-	 * needs to be passed to json().
+	 * SQLite functions insert a value as JSON only when it is marked as JSON. The
+	 * JSON functions mark their results, but a table column or a subquery drops the
+	 * mark. The value would be inserted as a string, so it is passed to json().
 	 *
 	 * @param  WP_Parser_Node $node       The expression AST node.
 	 * @return string                     The translated expression.
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_json_value( WP_Parser_Node $node ): string {
-		$extraction = $this->get_json_extraction( $node );
-		if ( null !== $extraction ) {
-			return vsprintf(
-				"json(CASE json_type(%1\$s, %2\$s) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null'"
-					. " WHEN 'text' THEN json_quote(json_extract(%1\$s, %2\$s)) ELSE json_extract(%1\$s, %2\$s) END)",
-				$extraction
-			);
-		}
-
-		if ( $this->is_boolean_expression( $node ) ) {
+		$sql  = $this->translate_json_argument( $node );
+		$type = $this->get_expression_type( $node, $this->query_scopes );
+		if ( 'boolean' === $type ) {
 			// The addition converts the result of a user-defined function to a number.
-			return sprintf( "CASE (%s) + 0 WHEN 1 THEN json('true') WHEN 0 THEN json('false') END", $this->translate( $node ) );
+			return sprintf( "CASE (%s) + 0 WHEN 1 THEN json('true') WHEN 0 THEN json('false') END", $sql );
 		}
 
-		if ( ! $this->is_json_expression( $node, $this->query_scopes ) ) {
-			return $this->translate( $node );
+		if ( 'array' === $type || 'json' === $type ) {
+			return 0 === stripos( $sql, 'json' ) ? $sql : sprintf( 'json(%s)', $sql );
 		}
+		if ( 'extracted' === $type ) {
+			// Only arrays and objects can be recognized. A string with the same content is handled as JSON as well.
+			return sprintf( "CASE WHEN json_valid(%1\$s) AND SUBSTR(%1\$s, 1, 1) IN ('[', '{') THEN json(%1\$s) ELSE %1\$s END", $sql );
+		}
+		if ( 'string' === $type && count( $this->get_result_expressions( $this->get_inner_expression( $node ) ) ) > 0 ) {
+			// MySQL returns a string when only some of the results are JSON. The concatenation drops their mark.
+			return sprintf( "((%s) || '')", $sql );
+		}
+		return $sql;
+	}
 
-		// Conditional expressions can return JSON extracted from a document, so handle each result separately.
-		$expr    = $this->get_inner_expression( $node );
-		$results = $this->get_conditional_results( $expr );
-		if ( 0 === count( $results ) ) {
-			return sprintf( 'json(%s)', $this->translate( $node ) );
-		}
+	/**
+	 * Translate an expression that is used as an argument of a JSON function.
+	 *
+	 * In MySQL, JSON_EXTRACT() returns JSON. In SQLite, it returns an SQL value:
+	 * a string without quotes, 1 for true, or NULL for null. When such a call
+	 * provides the value of the argument, it is translated to return JSON.
+	 *
+	 * @param  WP_Parser_Node $node       The expression AST node.
+	 * @return string                     The translated expression.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_json_argument( WP_Parser_Node $node ): string {
+		$results = array( $node );
+		while ( count( $results ) > 0 ) {
+			$expr    = $this->get_inner_expression( array_pop( $results ) );
+			$results = array_merge( $results, $this->get_result_expressions( $expr ) );
 
-		$values = array_map( array( $this, 'translate_json_value' ), $results );
-		if ( 'functionCall' === $expr->rule_name ) {
-			return sprintf( 'COALESCE(%s)', implode( ', ', $values ) );
+			$this->json_argument_nodes[ spl_object_id( $expr ) ] = true;
 		}
-		if ( 'runtimeFunctionCall' === $expr->rule_name ) {
-			return sprintf( 'CASE WHEN %s THEN %s ELSE %s END', $this->translate( $expr->get_first_child_node() ), $values[0], $values[1] );
-		}
+		return $this->translate( $node );
+	}
 
-		// CASE [value] WHEN ... THEN ... [ELSE ...] END.
-		$parts = array();
-		foreach ( $expr->get_children() as $child ) {
-			$rule_name = $child instanceof WP_Parser_Node ? $child->rule_name : null;
-			if ( 'thenExpression' === $rule_name || 'elseExpression' === $rule_name ) {
-				$parts[] = $this->translate( $child->get_first_child_token() );
-				$parts[] = array_shift( $values );
-			} else {
-				$parts[] = $this->translate( $child );
-			}
+	/**
+	 * Translate "JSON_EXTRACT(document, path)" or "column->path" to SQL that returns JSON.
+	 *
+	 * @param  WP_Parser_Node $node       The "functionCall" or "simpleExprBody" AST node.
+	 * @return string                     The translated value.
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function translate_json_extraction( WP_Parser_Node $node ): string {
+		if ( version_compare( $this->get_sqlite_version(), '3.38.0', '>=' ) ) {
+			return vsprintf( '((%s) -> %s)', $this->get_json_extraction( $node ) );
 		}
-		return implode( ' ', $parts );
+		return vsprintf(
+			"CASE WHEN json_type(%1\$s, %2\$s) IN ('true', 'false', 'null') THEN json_type(%1\$s, %2\$s)"
+				. " ELSE NULLIF(json_quote(json_extract(%1\$s, %2\$s)), 'null') END",
+			$this->get_json_extraction( $node )
+		);
+	}
+
+	/**
+	 * Get the document and the path of an expression that extracts a JSON value.
+	 *
+	 * @param  WP_Parser_Node $expr The innermost AST node of the expression.
+	 * @return string[]|null        The SQL of the document and of the path, or null when the
+	 *                              expression isn't JSON_EXTRACT() with one path, "->", or "->>".
+	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
+	 */
+	private function get_json_extraction( WP_Parser_Node $expr ): ?array {
+		$nodes    = array();
+		$operator = $expr->get_first_child_node( 'jsonOperator' );
+		if ( null !== $operator ) {
+			$nodes = array( $expr->get_first_child_node( 'columnRef' ), $operator->get_first_child_node( 'textStringLiteral' ) );
+		} elseif ( 'JSON_EXTRACT' === $this->get_function_name( $expr ) ) {
+			$nodes = $this->get_function_arguments( $expr );
+		}
+		if ( 2 !== count( $nodes ) ) {
+			return null;
+		}
+		return array( $this->translate_json_argument( $nodes[0] ), $this->translate_json_path( $nodes[1] ) );
 	}
 
 	/**
@@ -6070,87 +6078,28 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * In that subquery, aggregate and window functions would be evaluated for its
 	 * single row, and not for the rows of the query, so they can't be supported.
 	 *
-	 * @param  string         $expression The SQL expression using the arguments.
-	 * @param  string[]       $arguments  A map of argument names to their SQL.
-	 * @param  WP_Parser_Node $node       The AST node of the translated MySQL expression.
-	 * @param  string         $name       The name of the MySQL function or operator.
-	 * @return string                     The SQL that evaluates the expression.
+	 * @param  WP_Parser_Node      $node       The AST node of the MySQL function call or operator.
+	 * @param  string              $expression The SQL expression that uses the arguments and "json_path".
+	 * @param  WP_Parser_Node[]    $arguments  A map of argument names to their AST nodes.
+	 * @param  WP_Parser_Node|null $path       Optional. The AST node of the path.
+	 * @return string                          The SQL that evaluates the expression.
 	 * @throws WP_MySQL_On_SQLite_Exception When there is an aggregate or window function.
 	 */
-	private function get_json_each_sql( string $expression, array $arguments, WP_Parser_Node $node, string $name ): string {
+	private function get_json_each_sql( WP_Parser_Node $node, string $expression, array $arguments, ?WP_Parser_Node $path = null ): string {
 		if ( count( $this->get_nodes_outside_subqueries( $node, array( 'sumExpr', 'windowFunctionCall' ) ) ) > 0 ) {
 			throw $this->new_not_supported_exception(
-				sprintf( '%s with an aggregate or window function in its arguments', $name )
+				sprintf(
+					'%s with an aggregate or window function in its arguments',
+					'predicate' === $node->rule_name ? 'MEMBER OF' : $this->get_function_name( $node ) . '()'
+				)
 			);
 		}
 
-		$columns = array();
-		foreach ( $arguments as $column => $sql ) {
-			$columns[] = sprintf( '%s AS %s', $sql, $column );
+		$columns = array( $this->translate_json_path( $path ) . ' AS json_path' );
+		foreach ( $arguments as $name => $argument ) {
+			$columns[] = sprintf( '%s AS %s', $this->translate_json_argument( $argument ), $name );
 		}
 		return sprintf( '(SELECT %s FROM (SELECT %s))', $expression, implode( ', ', $columns ) );
-	}
-
-	/**
-	 * Get the document and the path to read the value of a JSON argument from.
-	 *
-	 * @param  WP_Parser_Node      $document The AST node of the JSON argument.
-	 * @param  WP_Parser_Node|null $path     The AST node of the path in the argument, if any.
-	 * @return string[]                      The SQL of the document and of the path.
-	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
-	 */
-	private function get_json_source( WP_Parser_Node $document, ?WP_Parser_Node $path = null ): array {
-		$path_sql   = null === $path ? "'$'" : $this->translate_json_path( $path );
-		$extraction = $this->get_json_extraction( $document );
-		if ( null === $extraction ) {
-			return array( $this->translate( $document ), $path_sql );
-		}
-		if ( null === $path ) {
-			return $extraction;
-		}
-
-		// Join the paths of nested extractions: "$.a" and "$.b" become "$.a.b".
-		return array( $extraction[0], sprintf( '%s || SUBSTR(%s, 2)', $extraction[1], $path_sql ) );
-	}
-
-	/**
-	 * Get the document and the path of an expression that extracts a JSON value.
-	 *
-	 * In MySQL, the expression returns JSON. In SQLite, json_extract() returns an
-	 * SQL value: a string without quotes, 1 for true, or NULL for null. Functions
-	 * with a JSON argument must therefore read it from the original document.
-	 *
-	 * @param  WP_Parser_Node $node The expression AST node.
-	 * @return string[]|null        The SQL of the document and of the path, or null when
-	 *                              the expression is neither JSON_EXTRACT() nor "->".
-	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
-	 */
-	private function get_json_extraction( WP_Parser_Node $node ): ?array {
-		$expr = $this->get_inner_expression( $node );
-
-		if ( 'simpleExprBody' === $expr->rule_name ) {
-			$operator = $expr->get_first_child_node( 'jsonOperator' );
-			if ( null === $operator || ! $operator->has_child_token( WP_MySQL_Lexer::JSON_SEPARATOR_SYMBOL ) ) {
-				return null;
-			}
-			return array(
-				$this->translate( $expr->get_first_child_node( 'columnRef' ) ),
-				$this->translate_json_path( $operator->get_first_child_node( 'textStringLiteral' ) ),
-			);
-		}
-
-		if ( 'JSON_EXTRACT' !== $this->get_function_name( $expr ) ) {
-			return null;
-		}
-
-		$args = $this->get_function_arguments( $expr );
-		if ( 2 !== count( $args ) ) {
-			throw $this->new_not_supported_exception(
-				'JSON_EXTRACT() must have exactly one path when it is used in another JSON function'
-			);
-		}
-
-		return $this->get_json_source( $args[0], $args[1] );
 	}
 
 	/**
@@ -6162,11 +6111,15 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Only a path literal can be checked and translated. The value of any other
 	 * expression is passed to SQLite unchanged.
 	 *
-	 * @param  WP_Parser_Node $node       The AST node of the path expression.
-	 * @return string                     The translated path.
+	 * @param  WP_Parser_Node|null $node  The AST node of the path expression, if any.
+	 * @return string                     The translated path. By default, "$".
 	 * @throws WP_MySQL_On_SQLite_Exception When the path is not supported.
 	 */
-	private function translate_json_path( WP_Parser_Node $node ): string {
+	private function translate_json_path( ?WP_Parser_Node $node ): string {
+		if ( null === $node ) {
+			return "'$'";
+		}
+
 		$path = $this->get_text_literal_value( $node );
 		if ( null === $path ) {
 			return sprintf( '(%s)', $this->translate( $node ) );
@@ -7791,253 +7744,329 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
-	 * Check if an expression has a boolean value in JSON.
+	 * Get the type of the value that an expression returns in MySQL.
 	 *
-	 * MySQL has no boolean type, but it converts the results of logical and
-	 * comparison operators, and of some functions, to JSON booleans.
+	 * SQLite has no JSON and boolean types, and it converts types differently in
+	 * comparisons. This covers only the types that matter for JSON:
+	 *   - array:     A JSON array.
+	 *   - json:      Any other JSON, or JSON of an unknown type.
+	 *   - extracted: The result of JSON_EXTRACT(). It is JSON in MySQL, but an SQL
+	 *                value in SQLite, see "translate_json_argument()".
+	 *   - unquoted:  A string from "->>", JSON_UNQUOTE(), or JSON_VALUE().
+	 *   - boolean:   A number that MySQL converts to a JSON boolean. It is the direct
+	 *                result of a logical or comparison operator, or of some functions.
+	 *   - number
+	 *   - string
+	 *   - null:      NULL, or a column that wasn't found.
 	 *
-	 * @param  WP_Parser_Node $node The expression AST node.
-	 * @return bool                 Whether the value is a JSON boolean.
+	 * @param  WP_Parser_Node   $node   The expression AST node.
+	 * @param  WP_Parser_Node[] $scopes The AST nodes of the enclosing queries, see "$query_scopes".
+	 * @return string|null              The type, or null when it is not known.
 	 */
-	private function is_boolean_expression( WP_Parser_Node $node ): bool {
+	private function get_expression_type( WP_Parser_Node $node, array $scopes ): ?string {
 		$expr = $this->get_inner_expression( $node );
 		switch ( $expr->rule_name ) {
+			case 'nullLiteral':
+				return 'null';
+			case 'numLiteral':
+				return 'number';
+			case 'textLiteral':
+			case 'textStringLiteral':
+				return 'string';
 			case 'boolLiteral':
 			case 'expr':      // AND, OR, XOR, NOT, IS TRUE, IS FALSE.
 			case 'boolPri':   // Comparisons and IS NULL.
 			case 'predicate': // IN, BETWEEN, LIKE, REGEXP, MEMBER OF.
-				return true;
-			case 'simpleExprBody':
-				return $expr->has_child_token( WP_MySQL_Lexer::EXISTS_SYMBOL );
-			default:
-				return in_array(
-					$this->get_function_name( $expr ),
-					array( 'ISNULL', 'JSON_CONTAINS_PATH', 'JSON_VALID', 'REGEXP_LIKE' ),
-					true
-				);
-		}
-	}
-
-	/**
-	 * Check if an expression returns JSON in MySQL.
-	 *
-	 * SQLite has no JSON type. It handles JSON from a table column as a string.
-	 *
-	 * @param  WP_Parser_Node   $node   The expression AST node.
-	 * @param  WP_Parser_Node[] $scopes The AST nodes of the enclosing queries, see "$query_scopes".
-	 * @return bool                     Whether the expression returns JSON.
-	 */
-	private function is_json_expression( WP_Parser_Node $node, array $scopes ): bool {
-		$expr = $this->get_inner_expression( $node );
-		switch ( $expr->rule_name ) {
+				return 'boolean';
 			case 'columnRef':
 				$names = $this->get_identifier_names( $expr );
-				return $this->is_json_column( array_pop( $names ), array_pop( $names ), $scopes ) ?? false;
+				return $this->get_column_type( array_pop( $names ), array_pop( $names ), $scopes );
 			case 'subquery':
-				return $this->is_json_query_column( $expr, null, $scopes ) ?? false;
-			case 'jsonFunction': // JSON_ARRAYAGG() and JSON_OBJECTAGG().
-				return true;
-			case 'sumExpr':
-				return (
-					( $expr->has_child_token( WP_MySQL_Lexer::MIN_SYMBOL ) || $expr->has_child_token( WP_MySQL_Lexer::MAX_SYMBOL ) )
-					&& $this->is_json_expression( $expr->get_first_child_node( 'inSumExpr' ), $scopes )
-				);
+				return $this->get_result_columns( $expr->get_first_descendant_node( 'queryExpression' ), $scopes )[0][1] ?? 'null';
+			case 'jsonFunction':
+				return $expr->has_child_token( WP_MySQL_Lexer::JSON_ARRAYAGG_SYMBOL ) ? 'array' : 'json';
 			case 'simpleExprBody':
+				if ( $expr->has_child_token( WP_MySQL_Lexer::EXISTS_SYMBOL ) ) {
+					return 'boolean';
+				}
 				$operator = $expr->get_first_child_node( 'jsonOperator' );
 				if ( null !== $operator ) {
-					return $operator->has_child_token( WP_MySQL_Lexer::JSON_SEPARATOR_SYMBOL );
+					return $operator->has_child_token( WP_MySQL_Lexer::JSON_SEPARATOR_SYMBOL ) ? 'json' : 'unquoted';
 				}
-
-				// CAST() and CONVERT().
 				$cast_type = $expr->get_first_child_node( 'castType' );
-				if ( null !== $cast_type ) {
-					return $cast_type->has_child_token( WP_MySQL_Lexer::JSON_SYMBOL );
-				}
-				break;
-			case 'functionCall':
-				$name = $this->get_function_name( $expr );
-				if ( in_array( $name, self::JSON_FUNCTIONS_RETURNING_JSON, true ) ) {
-					return true;
-				}
-				$args = $this->get_function_arguments( $expr );
-				if ( 'NULLIF' === $name && isset( $args[0] ) ) {
-					return $this->is_json_expression( $args[0], $scopes );
+				if ( null !== $cast_type && $cast_type->has_child_token( WP_MySQL_Lexer::JSON_SYMBOL ) ) {
+					return 'json';
 				}
 				break;
 		}
 
-		// A conditional expression returns JSON when all its results are JSON or NULL.
-		$is_json = false;
-		foreach ( $this->get_conditional_results( $expr ) as $result ) {
-			if ( $this->is_json_expression( $result, $scopes ) ) {
-				$is_json = true;
-			} elseif ( 'nullLiteral' !== $this->get_inner_expression( $result )->rule_name ) {
-				return false;
+		$name = $this->get_function_name( $expr );
+		foreach ( self::FUNCTIONS_BY_RESULT_TYPE as $type => $names ) {
+			if ( in_array( $name, $names, true ) ) {
+				return $type;
 			}
 		}
-		return $is_json;
+		if ( 'JSON_EXTRACT' === $name ) {
+			$has_single_path = 2 === count( $this->get_function_arguments( $expr ) );
+			$is_argument     = isset( $this->json_argument_nodes[ spl_object_id( $expr ) ] );
+			return $has_single_path && ! $is_argument ? 'extracted' : 'json';
+		}
+
+		// Expressions that return the value of another expression.
+		$results = $this->get_result_expressions( $expr );
+		if ( 'NULLIF' === $name ) {
+			$results = array_slice( $this->get_function_arguments( $expr ), 0, 1 );
+		} elseif ( $expr->has_child_token( WP_MySQL_Lexer::MIN_SYMBOL ) || $expr->has_child_token( WP_MySQL_Lexer::MAX_SYMBOL ) ) {
+			$results = array( $expr->get_first_child_node( 'inSumExpr' )->get_first_child_node( 'expr' ) );
+		}
+		if ( 0 === count( $results ) ) {
+			return null;
+		}
+		$types = array();
+		foreach ( $results as $result ) {
+			$types[] = $this->get_expression_type( $result, $scopes );
+		}
+		return $this->merge_types( $types );
 	}
 
 	/**
-	 * Get the possible results of a conditional expression.
+	 * Get the type of a value that comes from one of several expressions.
+	 *
+	 * @param  array<string|null> $types The types of the expressions.
+	 * @return string|null               The type, or null when it is not known.
+	 */
+	private function merge_types( array $types ): ?string {
+		$merged = 'null';
+		foreach ( $types as $type ) {
+			// Only the direct result of an operator or a function is a boolean.
+			if ( 'boolean' === $type ) {
+				$type = 'number';
+			}
+
+			if ( 'null' === $merged ) {
+				$merged = $type;
+			} elseif ( 'unquoted' === $type ) {
+				$merged = 'unquoted';
+			} elseif ( 'null' !== $type && 'unquoted' !== $merged && $type !== $merged ) {
+				// With JSON and another type, the result is a string.
+				$json_types = array_intersect( array( $type, $merged ), array( 'array', 'json' ) );
+				$merged     = array( null, 'string', 'json' )[ count( $json_types ) ];
+			}
+		}
+		return $merged;
+	}
+
+	/**
+	 * Get the AST nodes that provide the value of a conditional expression or a subquery.
 	 *
 	 * @param  WP_Parser_Node $expr The innermost AST node of the expression.
-	 * @return WP_Parser_Node[]     The AST nodes of the possible results of CASE, IF(), IFNULL(),
-	 *                              and COALESCE(). An empty array for other expressions.
+	 * @return WP_Parser_Node[]     The possible results of CASE, IF(), IFNULL(), COALESCE(), and
+	 *                              a subquery. An empty array for other expressions.
 	 */
-	private function get_conditional_results( WP_Parser_Node $expr ): array {
+	private function get_result_expressions( WP_Parser_Node $expr ): array {
 		if ( 'runtimeFunctionCall' === $expr->rule_name && $expr->has_child_token( WP_MySQL_Lexer::IF_SYMBOL ) ) {
 			return array_slice( $expr->get_child_nodes(), 1 );
 		}
-
 		if ( in_array( $this->get_function_name( $expr ), array( 'COALESCE', 'IFNULL' ), true ) ) {
 			return $this->get_function_arguments( $expr );
 		}
 
-		$results = array();
-		foreach ( $expr->get_child_nodes() as $child ) {
-			if ( 'thenExpression' === $child->rule_name || 'elseExpression' === $child->rule_name ) {
-				$results[] = $child->get_first_child_node( 'expr' );
+		$parents = array_merge( $expr->get_child_nodes( 'thenExpression' ), $expr->get_child_nodes( 'elseExpression' ) );
+		if ( 'subquery' === $expr->rule_name ) {
+			foreach ( $this->get_nodes_outside_subqueries( $expr, array( 'selectItemList' ) ) as $list ) {
+				$parents[] = $list->get_first_child_node( 'selectItem' );
 			}
 		}
-		return $results;
+		$results = array();
+		foreach ( array_filter( $parents ) as $parent ) {
+			$results[] = $parent->get_first_child_node( 'expr' );
+		}
+		return array_filter( $results ); // There is no expression in "table.*".
 	}
 
 	/**
-	 * Check if a column that is used in a query contains JSON.
+	 * Get the type of a column that is used in a query.
 	 *
 	 * @param  string           $column The column name.
 	 * @param  string|null      $table  The table name or alias, when the column is qualified.
 	 * @param  WP_Parser_Node[] $scopes The AST nodes of the enclosing queries, see "$query_scopes".
-	 * @return bool|null                Whether the column contains JSON; null when it wasn't found.
+	 * @return string|null              The type, or null when it is not known. For a column
+	 *                                  that wasn't found, the "null" type.
 	 */
-	private function is_json_column( string $column, ?string $table, array $scopes ): ?bool {
-		// Search from the innermost query.
-		for ( ; count( $scopes ) > 0; array_pop( $scopes ) ) {
-			$scope = end( $scopes );
-			if ( 'queryExpression' === $scope->rule_name || 'commonTableExpression' === $scope->rule_name ) {
-				continue;
+	private function get_column_type( string $column, ?string $table, array $scopes ): ?string {
+		// Search from the innermost query. As in SQLite, a table column precedes an alias.
+		while ( count( $scopes ) > 0 ) {
+			$columns = $this->get_source_columns( $scopes, $table );
+			$scope   = array_pop( $scopes );
+			if ( null === $table ) {
+				$columns = array_merge( $columns, $this->get_result_columns( $scope, $scopes ) );
 			}
-
-			$sources = $this->get_nodes_outside_subqueries( $scope, array( 'singleTable', 'derivedTable', 'tableRef' ) );
-			foreach ( $sources as $source ) {
-				$table_ref   = 'tableRef' === $source->rule_name ? $source : $source->get_first_child_node( 'tableRef' );
-				$table_names = null === $table_ref ? array() : $this->get_identifier_names( $table_ref );
-				$alias       = $source->get_first_child_node( 'tableAlias' );
-				$source_name = null === $alias ? end( $table_names ) : $this->get_identifier_names( $alias )[0];
-				if ( null !== $table && 0 !== strcasecmp( $table, $source_name ) ) {
-					continue;
-				}
-
-				if ( null === $table_ref ) {
-					$is_json = $this->is_json_query_column( $source->get_first_child_node( 'subquery' ), $column, $scopes );
-				} else {
-					$is_json = $this->is_json_table_column( $table_names, $column, $scopes );
-				}
-				if ( null !== $is_json ) {
-					return $is_json;
+			foreach ( $columns as $candidate ) {
+				if ( 0 === strcasecmp( $column, $candidate[0] ) ) {
+					return $candidate[1];
 				}
 			}
 		}
-		return null;
+		return 'null';
 	}
 
 	/**
-	 * Check if a column of a table or a common table expression contains JSON.
+	 * Get names and types of columns in the tables of a query.
 	 *
-	 * @param  string[]         $table_names The table name, optionally preceded by the database name.
-	 * @param  string           $column      The column name.
-	 * @param  WP_Parser_Node[] $scopes      The AST nodes of the enclosing queries, see "$query_scopes".
-	 * @return bool|null                     Whether the column contains JSON; null when it wasn't found.
+	 * @param  WP_Parser_Node[] $scopes The AST nodes of the query and the queries that enclose it.
+	 * @param  string|null      $table  Optional. A table name or alias to get the columns of.
+	 * @return array[]                  The columns, as arrays with a name, a type, and a table.
 	 */
-	private function is_json_table_column( array $table_names, string $column, array $scopes ): ?bool {
-		$table_name = end( $table_names );
+	private function get_source_columns( array $scopes, ?string $table = null ): array {
+		$scope = end( $scopes );
+		$key   = 'sources-' . spl_object_id( $scope );
+		if ( ! isset( $this->column_types[ $key ] ) ) {
+			// Without this, a derived table with an unknown column would search itself.
+			$this->column_types[ $key ] = array();
 
-		// Look for a common table expression. It can't refer to itself, but it can have the name of a table.
-		for ( $cte_scopes = $scopes; 1 === count( $table_names ) && count( $cte_scopes ) > 0; array_pop( $cte_scopes ) ) {
-			$with_clause = end( $cte_scopes )->get_first_child_node( 'withClause' );
-			$ctes        = null === $with_clause ? array() : $with_clause->get_child_nodes( 'commonTableExpression' );
-			foreach ( $ctes as $cte ) {
-				if (
-					0 === strcasecmp( $table_name, $this->get_identifier_names( $cte->get_first_child_node( 'identifier' ) )[0] )
-					&& ! in_array( $cte, $scopes, true )
-				) {
-					$cte_scopes[] = $cte;
-					return $this->is_json_query_column( $cte->get_first_child_node( 'subquery' ), $column, $cte_scopes );
+			$columns = array();
+			foreach ( $this->get_nodes_outside_subqueries( $scope, array( 'singleTable', 'derivedTable', 'tableRef' ) ) as $source ) {
+				$table_ref = 'tableRef' === $source->rule_name ? $source : $source->get_first_child_node( 'tableRef' );
+				$alias     = $source->get_first_child_node( 'tableAlias' );
+				$names     = $this->get_identifier_names( $alias ?? $table_ref ?? $source );
+				$name      = end( $names );
+				foreach ( $this->get_table_columns( $table_ref ?? $source, $scopes ) as $column ) {
+					$columns[] = array( $column[0], $column[1], $name );
+				}
+			}
+			$this->column_types[ $key ] = $columns;
+		}
+
+		$columns = array();
+		foreach ( $this->column_types[ $key ] as $column ) {
+			if ( null === $table || 0 === strcasecmp( $table, $column[2] ) ) {
+				$columns[] = $column;
+			}
+		}
+		return $columns;
+	}
+
+	/**
+	 * Get names and types of columns of a table, a common table expression, or a derived table.
+	 *
+	 * @param  WP_Parser_Node   $table  The "tableRef", "commonTableExpression", or "derivedTable" AST node.
+	 * @param  WP_Parser_Node[] $scopes The AST nodes of the enclosing queries, see "$query_scopes".
+	 * @return array[]                  The columns, as arrays with a name and a type.
+	 */
+	private function get_table_columns( WP_Parser_Node $table, array $scopes ): array {
+		if ( 'tableRef' !== $table->rule_name ) {
+			$columns = $this->get_result_columns( $table->get_first_descendant_node( 'queryExpression' ), $scopes );
+
+			// The columns can be renamed: "WITH cte (column, ...) AS (...)".
+			$column_list = $table->get_first_child_node( 'columnInternalRefList' );
+			foreach ( null === $column_list ? array() : $this->get_identifier_names( $column_list ) as $i => $name ) {
+				$columns[ $i ] = array( $name, $columns[ $i ][1] ?? 'null' );
+			}
+			return $columns;
+		}
+
+		$names = $this->get_identifier_names( $table );
+		$name  = end( $names );
+		for ( ; 1 === count( $names ) && count( $scopes ) > 0; array_pop( $scopes ) ) {
+			$with_clause = end( $scopes )->get_first_child_node( 'withClause' );
+			foreach ( null === $with_clause ? array() : $with_clause->get_child_nodes() as $cte ) {
+				if ( 0 === strcasecmp( $name, $this->get_identifier_names( $cte->get_first_child_node( 'identifier' ) )[0] ) ) {
+					return $this->get_table_columns( $cte, $scopes );
 				}
 			}
 		}
 
-		$is_temporary = $this->information_schema_builder->temporary_table_exists( $table_name );
-		$data_type    = $this->execute_sqlite_query(
-			sprintf(
-				'SELECT DATA_TYPE FROM %s WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?',
-				$this->quote_sqlite_identifier( $this->information_schema_builder->get_table_name( $is_temporary, 'columns' ) )
-			),
-			array( $this->get_saved_db_name(), $table_name, $column )
-		)->fetchColumn();
-		return false === $data_type ? null : 'json' === $data_type;
+		$key = 'table-' . strtolower( $name );
+		if ( ! isset( $this->column_types[ $key ] ) ) {
+			$is_temporary = $this->information_schema_builder->temporary_table_exists( $name );
+			$columns      = $this->execute_sqlite_query(
+				sprintf(
+					'SELECT COLUMN_NAME, DATA_TYPE FROM %s WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION',
+					$this->quote_sqlite_identifier( $this->information_schema_builder->get_table_name( $is_temporary, 'columns' ) )
+				),
+				array( $this->get_saved_db_name(), $name )
+			)->fetchAll( PDO::FETCH_NUM );
+			foreach ( $columns as $i => list( , $data_type ) ) {
+				if ( 'json' !== $data_type ) {
+					$sqlite_type      = self::DATA_TYPE_STRING_MAP[ $data_type ] ?? null;
+					$columns[ $i ][1] = in_array( $sqlite_type, array( 'INTEGER', 'REAL' ), true ) ? 'number' : 'string';
+				}
+			}
+			$this->column_types[ $key ] = $columns;
+		}
+		return $this->column_types[ $key ];
 	}
 
 	/**
-	 * Check if a result column of a subquery contains JSON.
+	 * Get names and types of columns in the result of a query.
 	 *
-	 * @param  WP_Parser_Node   $subquery The "subquery" AST node.
-	 * @param  string|null      $column   The column name, or null for the first column.
-	 * @param  WP_Parser_Node[] $scopes   The AST nodes of the enclosing queries, see "$query_scopes".
-	 * @return bool|null                  Whether the column contains JSON; null when it wasn't found.
+	 * @param  WP_Parser_Node   $query  The AST node of the query.
+	 * @param  WP_Parser_Node[] $scopes The AST nodes of the enclosing queries, see "$query_scopes".
+	 * @return array[]                  The columns, as arrays with a name and a type.
 	 */
-	private function is_json_query_column( WP_Parser_Node $subquery, ?string $column, array $scopes ): ?bool {
-		$query_expr = $subquery->get_first_descendant_node( 'queryExpression' );
-		$query_body = $query_expr->get_first_child_node( 'queryExpressionBody' ) ?? $query_expr->get_first_child_node( 'queryExpressionParens' );
-		$query_spec = $query_body->get_first_descendant_node( 'querySpecification' );
-		if ( null === $query_spec ) {
-			return null;
+	private function get_result_columns( WP_Parser_Node $query, array $scopes ): array {
+		$key = 'result-' . spl_object_id( $query );
+		if ( isset( $this->column_types[ $key ] ) ) {
+			return $this->column_types[ $key ];
 		}
-		$scopes[] = $query_expr;
-		$scopes[] = $query_spec;
 
+		// A recursive common table expression refers to its own columns. Their types
+		// come from the first query, as the others can't be resolved at that point.
+		$this->column_types[ $key ] = array();
+
+		$scopes[]    = $query;
+		$query_specs = $this->get_nodes_outside_subqueries( $query, array( 'querySpecification' ) );
+		if ( 'querySpecification' === $query->rule_name ) {
+			$query_specs = array( $query );
+		}
+		foreach ( $query_specs as $query_spec ) {
+			$columns = $this->get_select_columns( $query_spec, array_merge( $scopes, array( $query_spec ) ) );
+
+			// UNION, INTERSECT, and EXCEPT use the names from the first query.
+			foreach ( $this->column_types[ $key ] as $i => list( $name, $type ) ) {
+				$columns[ $i ] = array( $name, $this->merge_types( array( $type, $columns[ $i ][1] ?? 'null' ) ) );
+			}
+			$this->column_types[ $key ] = $columns;
+		}
+		return $this->column_types[ $key ];
+	}
+
+	/**
+	 * Get names and types of columns in a SELECT list.
+	 *
+	 * @param  WP_Parser_Node   $query_spec The "querySpecification" AST node.
+	 * @param  WP_Parser_Node[] $scopes     The AST nodes of the query and the queries that enclose it.
+	 * @return array[]                      The columns, as arrays with a name and a type.
+	 */
+	private function get_select_columns( WP_Parser_Node $query_spec, array $scopes ): array {
+		$columns = array();
 		foreach ( $query_spec->get_first_child_node( 'selectItemList' )->get_children() as $item ) {
-			if ( $item instanceof WP_MySQL_Token && WP_MySQL_Lexer::COMMA_SYMBOL === $item->id ) {
-				continue;
-			}
-
-			// "*" is a token, while "table.*" is a node.
-			$wildcard = $item instanceof WP_Parser_Node ? $item->get_first_child_node( 'tableWild' ) : $item;
-			if ( null !== $wildcard ) {
-				$table_names = $wildcard instanceof WP_Parser_Node ? $this->get_identifier_names( $wildcard ) : array();
-				$is_json     = null === $column ? null : $this->is_json_column( $column, array_pop( $table_names ), $scopes );
-				if ( null !== $is_json ) {
-					return $is_json;
+			if ( $item instanceof WP_MySQL_Token ) {
+				if ( WP_MySQL_Lexer::MULT_OPERATOR === $item->id ) {
+					$columns = $this->get_source_columns( $scopes );
 				}
 				continue;
 			}
 
-			$expr  = $item->get_first_child_node( 'expr' );
-			$alias = $item->get_first_child_node( 'selectAlias' );
-			if ( null !== $alias ) {
-				$name = $this->get_alias_name( $alias );
-			} else {
-				$inner_expr = $this->get_inner_expression( $expr );
-				$names      = 'columnRef' === $inner_expr->rule_name ? $this->get_identifier_names( $inner_expr ) : array( '' );
-				$name       = end( $names );
+			$wildcard = $item->get_first_child_node( 'tableWild' );
+			if ( null !== $wildcard ) {
+				$names   = $this->get_identifier_names( $wildcard );
+				$columns = array_merge( $columns, $this->get_source_columns( $scopes, end( $names ) ) );
+				continue;
 			}
-			if ( null === $column || 0 === strcasecmp( $column, $name ) ) {
-				return $this->is_json_expression( $expr, $scopes );
-			}
-		}
-		return null;
-	}
 
-	/**
-	 * Get the name from a column alias.
-	 *
-	 * @param  WP_Parser_Node $node The "selectAlias" AST node.
-	 * @return string               The alias, which can be written as an identifier or a string.
-	 */
-	private function get_alias_name( WP_Parser_Node $node ): string {
-		$alias = $node->get_first_child_node();
-		return $this->get_text_literal_value( $alias ) ?? $this->get_identifier_names( $alias )[0];
+			$expr  = $this->get_inner_expression( $item->get_first_child_node( 'expr' ) );
+			$alias = $item->get_first_child_node( 'selectAlias' );
+			$names = array( '' );
+			if ( null !== $alias ) {
+				$alias = $alias->get_first_child_node();
+				$names = array( $this->get_text_literal_value( $alias ) ?? $this->get_identifier_names( $alias )[0] );
+			} elseif ( 'columnRef' === $expr->rule_name ) {
+				$names = $this->get_identifier_names( $expr );
+			}
+			$columns[] = array( end( $names ), $this->merge_types( array( $this->get_expression_type( $expr, $scopes ) ) ) );
+		}
+		return $columns;
 	}
 
 	/**
@@ -8099,11 +8128,11 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Get the uppercase name of a called function.
 	 *
 	 * @param  WP_Parser_Node $node The AST node.
-	 * @return string|null          The function name, or null when the node isn't a "functionCall".
+	 * @return string               The name, or an empty string when the node isn't a "functionCall".
 	 */
-	private function get_function_name( WP_Parser_Node $node ): ?string {
+	private function get_function_name( WP_Parser_Node $node ): string {
 		if ( 'functionCall' !== $node->rule_name ) {
-			return null;
+			return '';
 		}
 		return strtoupper( $this->unquote_sqlite_identifier( $this->translate( $node->get_first_child_node() ) ) );
 	}

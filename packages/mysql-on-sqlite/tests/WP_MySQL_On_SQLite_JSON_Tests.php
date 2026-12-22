@@ -5,8 +5,9 @@ use PHPUnit\Framework\TestCase;
 /**
  * Tests for MySQL JSON functions and operators.
  *
- * The expected values come from MySQL 8.4. The only difference is that MySQL
- * adds a space after "," and ":" in JSON arrays and objects, and SQLite doesn't.
+ * The expected values come from MySQL 8.4. The only differences are that MySQL
+ * adds a space after "," and ":" in JSON arrays and objects, and that it sorts
+ * the keys of objects. SQLite doesn't do so.
  */
 class WP_MySQL_On_SQLite_JSON_Tests extends TestCase {
 	/** @var WP_MySQL_On_SQLite */
@@ -105,6 +106,134 @@ SQL
 				'JSON_UNQUOTE(JSON_EXTRACT(j, NULL))' => array( null, null, null ),
 			)
 		);
+	}
+
+	public function testConditionalExpressionsWithExtraction(): void {
+		$this->assertRowValues(
+			array(
+				"JSON_UNQUOTE(IFNULL(JSON_EXTRACT(j, '$.t'), 'x'))" => array( 'true', 'x', 'x' ),
+				"JSON_UNQUOTE(IFNULL(JSON_EXTRACT(j, '$.z'), ''))" => array( 'null', '', '' ),
+				"JSON_UNQUOTE(COALESCE(j->'$.missing', j->'$.q', '-'))" => array( '"hi"', '-', '-' ),
+				"JSON_UNQUOTE(IF(id = 1, JSON_EXTRACT(j, '$.f'), s))" => array( 'false', 'b"c', null ),
+				"JSON_UNQUOTE(CASE WHEN id = 1 THEN j->'$.s' ELSE 'x' END)" => array( '5', 'x', 'x' ),
+				'JSON_UNQUOTE(IF(id = 1, TRUE, s))'       => array( '1', 'b"c', null ),
+				"JSON_UNQUOTE(IFNULL(IFNULL(JSON_EXTRACT(j, '$.t'), s), 'x'))" => array( 'true', 'b"c', 'x' ),
+				"JSON_TYPE(COALESCE(JSON_EXTRACT(j, '$.s'), JSON_ARRAY()))" => array( 'STRING', 'STRING', 'ARRAY' ),
+				"JSON_LENGTH(IFNULL(j->'$.arr', '[]'))"   => array( '4', '0', '0' ),
+				"JSON_KEYS(IF(id = 1, j->'$.o', value))"  => array( '["k"]', '["a"]', null ),
+				"JSON_VALUE(IFNULL(JSON_EXTRACT(j, '$.t'), '1'), '$')" => array( 'true', '1', '1' ),
+				"'x' MEMBER OF(IFNULL(j->'$.arr', '[]'))" => array( '1', '0', '0' ),
+			)
+		);
+	}
+
+	public function testConditionalExpressionsWithJsonAndOtherTypes(): void {
+		// MySQL converts the JSON to a string.
+		$this->assertRowValues(
+			array(
+				"JSON_ARRAY(IFNULL(JSON_EXTRACT(j, '$.s'), 'x'))" => array( '["\"5\""]', '["\"abc\""]', '["x"]' ),
+				"JSON_ARRAY(IFNULL(j->'$.t', 'x'))" => array( '["true"]', '["x"]', '["x"]' ),
+				"JSON_ARRAY(IFNULL(JSON_EXTRACT(j, '$.z'), 'x'))" => array( '["null"]', '["x"]', '["x"]' ),
+				"JSON_ARRAY(IF(id = 1, JSON_ARRAY(1), 'x'))" => array( '["[1]"]', '["x"]', '["x"]' ),
+			)
+		);
+	}
+
+	public function testJsonExtractionOperator(): void {
+		$this->assertRowValues(
+			array(
+				"j->'$.a'"      => array( '1', '"x"', null ),
+				"j->'$.t'"      => array( 'true', null, null ),
+				"j->'$.z'"      => array( 'null', null, null ),
+				"j->'$.o'"      => array( '{"k":"v"}', '{}', null ),
+				"JSON_ARRAY(j->'$.a', JSON_EXTRACT(j, '$.a'))" => array( '[1,1]', '["x","x"]', '[null,null]' ),
+				"MIN(j->'$.t')" => array( 'true' ),
+			),
+			array( "MIN(j->'$.t')" => 'FROM t WHERE id = 1' )
+		);
+	}
+
+	public function testExtractionWithSeveralPaths(): void {
+		$this->assertRowValues(
+			array(
+				"JSON_ARRAY(JSON_EXTRACT(j, '$.a', '$.n'))"    => array( '[[1,5]]', '[["x",10]]', '[null]' ),
+				"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))"  => array( '[1,5]', '["x",10]', null ),
+				"JSON_LENGTH(JSON_EXTRACT(j, '$.a', '$.n'))"   => array( '2', '2', null ),
+			)
+		);
+	}
+
+	public function testExtractedValuesFromSubqueries(): void {
+		$tests = array(
+			// Strings and numbers.
+			"SELECT JSON_ARRAY(x) FROM (SELECT JSON_EXTRACT(j, '$.s') AS x FROM t WHERE id < 3) q" => array( '["5"]', '["abc"]' ),
+			"WITH q AS (SELECT JSON_EXTRACT(j, '$.s') AS x FROM t WHERE id < 3) SELECT JSON_ARRAY(x) FROM q" => array( '["5"]', '["abc"]' ),
+			"SELECT JSON_ARRAY(x) FROM (SELECT JSON_EXTRACT(j, '$.n') AS x FROM t WHERE id < 3) q" => array( '[5]', '[10]' ),
+			"SELECT JSON_ARRAY(MAX(JSON_EXTRACT(j, '$.s')), MAX(JSON_EXTRACT(j, '$.n'))) FROM t" => array( '["abc",10]' ),
+			"SELECT JSON_ARRAY(NULLIF(JSON_EXTRACT(j, '$.s'), 'abc')) FROM t ORDER BY id" => array( '["5"]', '[null]', '[null]' ),
+			// Arrays and objects.
+			"SELECT JSON_ARRAY(x) FROM (SELECT JSON_EXTRACT(j, '$.o') AS x FROM t WHERE id < 3) q" => array( '[{"k":"v"}]', '[{}]' ),
+			"SELECT JSON_LENGTH(x) FROM (SELECT JSON_EXTRACT(j, '$.arr') AS x FROM t WHERE id < 3) q" => array( '4', '0' ),
+			// The "->" operator returns JSON also in SQLite.
+			"SELECT JSON_ARRAY(x) FROM (SELECT j->'$.s' AS x FROM t WHERE id < 3) q" => array( '["5"]', '["abc"]' ),
+			"SELECT JSON_ARRAY(x) FROM (SELECT j->'$.t' AS x FROM t WHERE id < 3) q" => array( '[true]', '[null]' ),
+			"SELECT JSON_ARRAY(NULLIF(j->'$.s', 'x')) FROM t ORDER BY id" => array( '["5"]', '["abc"]', '[null]' ),
+			// Scalar subqueries.
+			"SELECT JSON_ARRAY((SELECT JSON_EXTRACT(j, '$.s') FROM t WHERE id = 1))" => array( '["5"]' ),
+			"SELECT JSON_ARRAY((SELECT JSON_EXTRACT(j, '$.t') FROM t WHERE id = 1))" => array( '[true]' ),
+			"SELECT JSON_ARRAY((SELECT JSON_EXTRACT(j, '$.z') FROM t WHERE id = 1))" => array( '[null]' ),
+			"SELECT JSON_TYPE((SELECT JSON_EXTRACT(j, '$.s') FROM t WHERE id = 1))" => array( 'STRING' ),
+		);
+		foreach ( $tests as $query => $expected ) {
+			$this->assertSame( $expected, $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+	}
+
+	public function testJsonColumnsFromSubqueries(): void {
+		$tests = array(
+			// UNION returns JSON only when all of its queries do.
+			'SELECT JSON_ARRAY(x) FROM (SELECT value AS x FROM t WHERE id = 2 UNION ALL SELECT s FROM t WHERE id = 1) q' => array( '["{\"a\":1}"]', '["a"]' ),
+			'SELECT JSON_ARRAY(x) FROM (SELECT s AS x FROM t WHERE id = 1 UNION ALL SELECT value FROM t WHERE id = 2) q' => array( '["a"]', '["{\"a\":1}"]' ),
+			'SELECT JSON_ARRAY(x) FROM (SELECT value AS x FROM t WHERE id = 1 UNION ALL SELECT JSON_ARRAY(1)) q' => array( '[[1,2,3]]', '[[1]]' ),
+			'SELECT JSON_ARRAY(x) FROM (SELECT NULL AS x UNION ALL SELECT value FROM t WHERE id = 1) q' => array( '[null]', '[[1,2,3]]' ),
+			// The position of a column.
+			'WITH q (a, b) AS (SELECT * FROM (SELECT s, value FROM t WHERE id = 1) p) SELECT JSON_ARRAY(a, b) FROM q' => array( '["a",[1,2,3]]' ),
+			'WITH q (a, b, c, d, e) AS (SELECT * FROM t WHERE id = 1) SELECT JSON_ARRAY(a, b, c, e) FROM q' => array( '[1,5,"a",[1,2,3]]' ),
+			'SELECT JSON_ARRAY(q.value) FROM (SELECT t2.s AS s2, t.* FROM t JOIN t AS t2 ON t2.id = t.id WHERE t.id = 1) q' => array( '[[1,2,3]]' ),
+			"SELECT JSON_ARRAY(x) FROM (SELECT value AS 'x' FROM t WHERE id = 1) q" => array( '[[1,2,3]]' ),
+			// Nested WITH clauses and recursion.
+			'WITH a AS (WITH b AS (SELECT value AS v FROM t WHERE id = 1) SELECT v FROM b) SELECT JSON_ARRAY(v) FROM a' => array( '[[1,2,3]]' ),
+			'WITH RECURSIVE r AS (SELECT * FROM t WHERE id = 1 UNION ALL SELECT t.* FROM t JOIN r ON t.id = r.id + 1) SELECT JSON_ARRAYAGG(value) FROM r' => array( '[[1,2,3],{"a":1},null]' ),
+			'WITH RECURSIVE r AS (SELECT 1 AS i, value FROM t WHERE id = 1 UNION ALL SELECT i + 1, value FROM r WHERE i < 2) SELECT JSON_ARRAY(i, value) FROM r' => array( '[1,[1,2,3]]', '[2,[1,2,3]]' ),
+			// ORDER BY of a nested query, and a column of an outer query.
+			'SELECT x FROM (SELECT t.id AS x FROM t ORDER BY JSON_LENGTH(JSON_ARRAY(value, id)), id LIMIT 1) q' => array( '1' ),
+			'SELECT (SELECT JSON_ARRAY(t.value, q.i) FROM (SELECT 1 AS i) q) FROM t WHERE id = 1' => array( '[[1,2,3],1]' ),
+		);
+		foreach ( $tests as $query => $expected ) {
+			$this->assertSame( $expected, $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+	}
+
+	public function testUnknownColumnsOfSubqueriesWithWildcards(): void {
+		// The type of "x" must not be searched in "a" again and again.
+		$tests = array(
+			'SELECT JSON_ARRAY(x) FROM (SELECT * FROM t) a CROSS JOIN (SELECT 1 AS x) b WHERE a.id = 1' => '[1]',
+			"SELECT JSON_ARRAY(TABLE_NAME) FROM (SELECT * FROM information_schema.TABLES) a WHERE TABLE_NAME = 't'" => '["t"]',
+		);
+		foreach ( $tests as $query => $expected ) {
+			$this->assertSame( $expected, $this->driver->query( $query )->fetchColumn(), $query );
+		}
+
+		foreach ( array( 'SELECT JSON_ARRAY(a.x) FROM (SELECT * FROM t) a', 'SELECT JSON_ARRAY(x) FROM (SELECT * FROM t) a JOIN t b ON a.id = b.id' ) as $query ) {
+			$exception = null;
+			try {
+				$this->driver->query( $query );
+			} catch ( WP_MySQL_On_SQLite_Exception $e ) {
+				$exception = $e;
+			}
+			$this->assertNotNull( $exception, $query );
+			$this->assertRegExp( '/column/i', $exception->getMessage() );
+		}
 	}
 
 	public function testJsonPaths(): void {
@@ -245,6 +374,106 @@ SQL
 			array(),
 			$this->driver->query( "SELECT id, j->>'$.n' AS price FROM t HAVING price > '7'" )->fetchAll( PDO::FETCH_COLUMN )
 		);
+	}
+
+	public function testUnquotedJsonComparisonWithSeveralValues(): void {
+		$this->assertMatchingIds(
+			array(
+				// IN compares each item separately.
+				"j->>'$.n' IN ('x', 5.0)"               => array( 1 ),
+				"j->>'$.n' IN (10, '5')"                => array( 1, 2 ),
+				"j->>'$.n' NOT IN ('x', 5.0)"           => array( 2 ),
+				"j->>'$.n' IN (NULL, 5)"                => array( 1 ),
+				"1 = (j->>'$.n' IN (5.0, 'x'))"         => array( 1 ),
+				"5 IN (j->>'$.n', 7)"                   => array( 1 ),
+				"5 NOT IN (j->>'$.n', 7)"               => array( 2 ),
+				"n IN (j->>'$.n')"                      => array( 1, 2 ),
+				// BETWEEN compares all values as numbers when one of them is a number.
+				"j->>'$.n' BETWEEN '1' AND 6"           => array( 1 ),
+				"j->>'$.n' BETWEEN 7 AND n"             => array( 2 ),
+				"j->>'$.n' BETWEEN n AND 20"            => array( 1, 2 ),
+				"j->>'$.n' BETWEEN ABS(-7) AND 10 + 10" => array( 2 ),
+				"7 BETWEEN 1 AND j->>'$.n'"             => array( 2 ),
+				"7 BETWEEN j->>'$.n' AND 20"            => array( 1 ),
+				"7 NOT BETWEEN 1 AND j->>'$.n'"         => array( 1 ),
+			)
+		);
+	}
+
+	public function testUnquotedJsonComparisonWithNumericColumns(): void {
+		$this->driver->query( 'CREATE TABLE numbers (id INT PRIMARY KEY, d DECIMAL(10,2), f DOUBLE, v VARCHAR(20), j JSON)' );
+		$this->driver->query( "INSERT INTO numbers VALUES (1, 1.5, 1.5, 'x', '{\"n\":\"x\"}'), (2, 7, 7, '7', '{\"n\":\"10\"}'), (3, 10, 10, '10', '{\"n\":\"10.0\"}')" );
+		$tests = array(
+			"j->>'$.n' = d"  => array( '3' ),
+			"f = j->>'$.n'"  => array( '3' ),
+			// A string that isn't a number is converted to 0.
+			"j->>'$.n' < d"  => array( '1' ),
+			"id > j->>'$.n'" => array( '1' ),
+			// A string column.
+			"j->>'$.n' = v"  => array( '1' ),
+		);
+		foreach ( $tests as $condition => $expected ) {
+			$this->assertSame(
+				$expected,
+				$this->driver->query( "SELECT id FROM numbers WHERE $condition ORDER BY id" )->fetchAll( PDO::FETCH_COLUMN ),
+				$condition
+			);
+		}
+	}
+
+	public function testUnquotedJsonComparisonWithColumnAliases(): void {
+		$queries = array(
+			"WITH q (price) AS (SELECT j->>'$.n' FROM t) SELECT price FROM q WHERE price > 7",
+			"WITH q AS (SELECT j->>'$.n' AS a FROM t), r AS (SELECT a AS b FROM q) SELECT b FROM r WHERE b > 7",
+			"SELECT x FROM (SELECT * FROM (SELECT j->>'$.n' AS x FROM t) a) b WHERE x > 7",
+			"SELECT x FROM (SELECT '7' AS x UNION SELECT j->>'$.n' FROM t) q WHERE x > 7",
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( array( '10' ), $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+
+		// In WHERE, "n" is the table column.
+		$this->assertSame(
+			array( '5' ),
+			$this->driver->query( "SELECT j->>'$.s' AS n FROM t WHERE n = 5" )->fetchAll( PDO::FETCH_COLUMN )
+		);
+	}
+
+	public function testUnquotedJsonComparisonUsesIndexes(): void {
+		$this->driver->query( 'CREATE INDEX n ON t (n)' );
+		$queries = array(
+			"SELECT j->>'$.id' AS id FROM t WHERE id = 5",
+			"SELECT id FROM t WHERE n = 5 AND j->>'$.n' = 5",
+			"SELECT id FROM t WHERE n IN (5, 7) AND j->>'$.n' IN (5, 'x')",
+			"SELECT a.id FROM t AS a JOIN t AS b ON a.n = b.j->>'$.n' WHERE b.id = 1",
+			"SELECT a.id FROM t AS a JOIN (SELECT j->>'$.n' AS n FROM t WHERE id = 1) AS b ON a.n = b.n",
+		);
+		foreach ( $queries as $query ) {
+			$plan = $this->get_query_plan( $query );
+			$this->assertRegExp( '/SEARCH/', $plan, $query );
+			$this->assertSame( 0, preg_match( '/SCAN (TABLE )?t\b/', $plan ), $query );
+		}
+	}
+
+	public function testComparisonWithoutJsonIsNotChanged(): void {
+		$this->driver->query( "SELECT id FROM t WHERE n = 5 AND s IN ('a', 'b') AND id NOT BETWEEN 2 AND 3" );
+		$queries = $this->driver->get_last_sqlite_queries();
+		$this->assertCount( 1, $queries );
+		$this->assertSame(
+			"SELECT `id` FROM `t` WHERE `n` = 5 AND `s` IN ( 'a' , 'b' ) AND `id` NOT BETWEEN 2 AND 3",
+			$queries[0]['sql']
+		);
+	}
+
+	public function testColumnTypesAreLoadedOncePerTable(): void {
+		$this->driver->query( "SELECT JSON_OBJECT('a', t.id, 'b', t.n, 'c', t.s, 'd', t.j, 'e', t.value, 'f', x.value) FROM t JOIN t AS x ON x.id = t.id" );
+		$queries = array_filter(
+			array_column( $this->driver->get_last_sqlite_queries(), 'sql' ),
+			function ( string $sql ): bool {
+				return false !== strpos( $sql, 'DATA_TYPE' );
+			}
+		);
+		$this->assertCount( 1, $queries );
 	}
 
 	public function testUnquotedJsonOrderingAndGrouping(): void {
@@ -437,6 +666,22 @@ SQL
 			array( array( '2', '1' ), array( '1', '3' ) ),
 			$this->driver->query( 'SELECT id, JSON_LENGTH(value) AS length FROM t HAVING length > 0 ORDER BY length' )->fetchAll( PDO::FETCH_NUM )
 		);
+	}
+
+	public function testJsonLengthFunctionWithArraysOfAggregates(): void {
+		$this->assertAggregates(
+			array(
+				'JSON_LENGTH(JSON_ARRAY(COUNT(*), MAX(id)))' => '2',
+				'JSON_LENGTH(IFNULL(JSON_ARRAYAGG(id), JSON_ARRAY()))' => '3',
+			)
+		);
+		$queries = array(
+			'SELECT JSON_ARRAYAGG(id) AS ids FROM t GROUP BY id > 2 HAVING JSON_LENGTH(ids) > 1',
+			'SELECT JSON_ARRAYAGG(id) AS ids FROM t GROUP BY id > 2 ORDER BY JSON_LENGTH(ids) DESC LIMIT 1',
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( array( '[1,2]' ), $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
 	}
 
 	public function testJsonKeysFunction(): void {
@@ -748,15 +993,19 @@ SQL
 			'SELECT JSON_ARRAYAGG(q.value) FROM (SELECT * FROM t WHERE id < 3) q',
 			'SELECT JSON_ARRAYAGG(q.x) FROM t JOIN (SELECT id, value AS x FROM t WHERE id < 3) q ON q.id = t.id',
 			'WITH q AS (SELECT value AS x FROM t WHERE id < 3) SELECT JSON_ARRAYAGG(x) FROM q',
+			'WITH q (y, x) AS (SELECT id, value FROM t WHERE id < 3) SELECT JSON_ARRAYAGG(x) FROM q',
 			'SELECT JSON_ARRAYAGG(x) FROM (SELECT id, MAX(value) AS x FROM t WHERE id < 3 GROUP BY id) q',
 		);
 		foreach ( $queries as $query ) {
 			$this->assertSame( '[[1,2,3],{"a":1}]', $this->driver->query( $query )->fetchColumn(), $query );
 		}
-		$this->assertSame(
-			'["a","b\"c"]',
-			$this->driver->query( 'SELECT JSON_ARRAYAGG(q.value) FROM (SELECT s AS value FROM t WHERE id < 3) q' )->fetchColumn()
+		$queries = array(
+			'SELECT JSON_ARRAYAGG(q.value) FROM (SELECT s AS value FROM t WHERE id < 3) q',
+			'WITH q (x, value) AS (SELECT value, s FROM t WHERE id < 3) SELECT JSON_ARRAYAGG(value) FROM q',
 		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( '["a","b\"c"]', $this->driver->query( $query )->fetchColumn(), $query );
+		}
 	}
 
 	public function testJsonArrayaggFunctionWithGroups(): void {
@@ -831,6 +1080,7 @@ SQL
 				'JSON_ARRAY(TRUE, FALSE, 1 = 1, NOT 1)' => '[true,false,true,false]',
 				"JSON_ARRAY('a' REGEXP 'A', REGEXP_LIKE('a', 'b'), ISNULL(NULL), NULL = 1, NULL IS NOT TRUE, 1 AND 0)" => '[true,false,true,null,true,false]',
 				'JSON_OBJECT()'                         => '{}',
+				'JSON_OBJECT(5, 1)'                     => '{"5":1}',
 				"JSON_OBJECT('a', 1, 'b', JSON_ARRAY(TRUE))" => '{"a":1,"b":[true]}',
 				"JSON_OBJECT(CONCAT('a', 'b'), 1 > 2)"  => '{"ab":false}',
 				"JSON_OBJECT('a', (SELECT JSON_ARRAYAGG(n) FROM t))" => '{"a":[5,10,null]}',
@@ -856,6 +1106,30 @@ SQL
 		$this->driver->query( "INSERT INTO t (id, value) VALUES (4, JSON_ARRAY(TRUE)), (5, JSON_OBJECT('a', 1))" );
 		$this->driver->query( 'INSERT INTO t (id, value) VALUES (5, NULL) ON DUPLICATE KEY UPDATE value = JSON_ARRAY(value)' );
 		$this->assertRowValues( array( 'value' => array( '{"old":[1,2,3]}', '{"a":1}', null, '[true]', '[{"a":1}]' ) ) );
+	}
+
+	public function testJsonModificationFunctions(): void {
+		$this->assertValues(
+			array(
+				"JSON_SET('{\"a\":1}', '$.a', TRUE, '$.b', NULL, '$.c', 1.5, '$.d', '[1]')" => '{"a":true,"b":null,"c":1.5,"d":"[1]"}',
+				"JSON_SET('{}', '$.a', JSON_ARRAY(1), '$.b', (SELECT JSON_ARRAYAGG(id) FROM t))" => '{"a":[1],"b":[1,2,3]}',
+				"JSON_INSERT('{\"a\":1}', '$.a', 2, '$.b', 1 = 2)" => '{"a":1,"b":false}',
+				"JSON_REPLACE('{\"a\":1}', '$.a', 1 = 1, '$.b', 2)" => '{"a":true}',
+				"JSON_SET('[1,2]', '$ [ 1 ]', FALSE)"  => '[1,false]',
+				"JSON_SET(JSON_SET('{}', '$.a', TRUE), '$.b', FALSE)" => '{"a":true,"b":false}',
+				"JSON_SET(NULL, '$.a', 1)"             => null,
+				"JSON_ARRAY(JSON_SET('{}', '$.a', 1))" => '[{"a":1}]',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				"JSON_SET(j->'$.o', '$.k', value)" => array( '{"k":[1,2,3]}', '{"k":{"a":1}}', null ),
+				"JSON_SET('{}', '$.a', JSON_EXTRACT(j, '$.t'), '$.b', j->'$.a')" => array( '{"a":true,"b":1}', '{"a":null,"b":"x"}', '{"a":null,"b":null}' ),
+			)
+		);
+
+		$this->driver->query( "UPDATE t SET value = JSON_SET(value, '$.t', TRUE, '$.j', j->'$.o') WHERE id = 2" );
+		$this->assertRowValues( array( 'value' => array( '[1,2,3]', '{"a":1,"t":true,"j":{}}', null ) ) );
 	}
 
 	public function testJsonFunctionsWithColumnAliases(): void {
@@ -939,10 +1213,10 @@ SQL
 			"JSON_CONTAINS_PATH(j, 'both', '$.a')"         => "JSON_CONTAINS_PATH() with a second argument other than 'one' or 'all'",
 			"JSON_CONTAINS_PATH(j, s, '$.a')"              => "JSON_CONTAINS_PATH() with a second argument other than 'one' or 'all'",
 			'JSON_LENGTH(MAX(value))'                      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
-			'JSON_LENGTH(JSON_ARRAY(COUNT(*)))'            => 'JSON_LENGTH() with an aggregate or window function in its arguments',
+			"JSON_LENGTH(JSON_ARRAY(COUNT(*)), '$[0]')"    => 'JSON_LENGTH() with an aggregate or window function in its arguments',
 			'JSON_LENGTH(FIRST_VALUE(value) OVER ())'      => 'JSON_LENGTH() with an aggregate or window function in its arguments',
 			"JSON_KEYS(value, CONCAT('$[', MAX(id), ']'))" => 'JSON_KEYS() with an aggregate or window function in its arguments',
-			"JSON_UNQUOTE(JSON_EXTRACT(j, '$.a', '$.n'))"  => 'JSON_EXTRACT() must have exactly one path when it is used in another JSON function',
+			"JSON_SET(j, '$.*', 1)"                        => "JSON path: '$.*'",
 		);
 		foreach ( array( 'RETURNING SIGNED', 'NULL ON EMPTY', "DEFAULT 'a' ON ERROR", 'RETURNING CHAR ERROR ON EMPTY ERROR ON ERROR' ) as $clause ) {
 			$errors[ "JSON_VALUE(j, '$.a' $clause)" ] = 'JSON_VALUE() with RETURNING, ON EMPTY, or ON ERROR';
@@ -962,6 +1236,7 @@ SQL
 			'JSON_KEYS()'                     => 'JSON_KEYS',
 			"JSON_MERGE_PATCH('{}')"          => 'JSON_MERGE_PATCH',
 			"JSON_CONTAINS_PATH('{}', 'one')" => 'JSON_CONTAINS_PATH',
+			"JSON_SET('{}', '$.a')"           => 'JSON_SET',
 		);
 		foreach ( $expressions as $expression => $name ) {
 			$driver_message = "Incorrect parameter count in the call to native function '$name'";
@@ -1021,6 +1296,19 @@ SQL
 			$ids = $this->driver->query( "SELECT id FROM t WHERE $condition ORDER BY id" )->fetchAll( PDO::FETCH_COLUMN );
 			$this->assertSame( $expected, array_map( 'intval', $ids ), $condition );
 		}
+	}
+
+	/**
+	 * Get the plan of the SQLite query that a MySQL query is translated to.
+	 *
+	 * @param  string $query The MySQL query.
+	 * @return string        The steps of the plan.
+	 */
+	private function get_query_plan( string $query ): string {
+		$this->driver->query( $query );
+		$queries = $this->driver->get_last_sqlite_queries();
+		$plan    = $this->driver->get_connection()->query( 'EXPLAIN QUERY PLAN ' . end( $queries )['sql'] );
+		return implode( "\n", array_column( $plan->fetchAll( PDO::FETCH_ASSOC ), 'detail' ) );
 	}
 
 	private function assertQueryError( string $query, string $message ): WP_MySQL_On_SQLite_Exception {
