@@ -349,10 +349,12 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * maximum number of their arguments.
 	 */
 	private const JSON_FUNCTION_ARGUMENT_COUNTS = array(
+		'JSON_ARRAY'         => array( 0, PHP_INT_MAX ),
 		'JSON_CONTAINS_PATH' => array( 3, PHP_INT_MAX ),
 		'JSON_KEYS'          => array( 1, 2 ),
 		'JSON_LENGTH'        => array( 1, 2 ),
 		'JSON_MERGE_PATCH'   => array( 2, PHP_INT_MAX ),
+		'JSON_OBJECT'        => array( 0, PHP_INT_MAX ),
 		'JSON_QUOTE'         => array( 1, 1 ),
 		'JSON_TYPE'          => array( 1, 1 ),
 		'JSON_UNQUOTE'       => array( 1, 1 ),
@@ -5750,6 +5752,8 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		switch ( strtoupper( $name ) ) {
+			case 'JSON_ARRAY':
+				return sprintf( 'json_array(%s)', implode( ', ', array_map( array( $this, 'translate_json_value' ), $args ) ) );
 			case 'JSON_CONTAINS_PATH':
 				$one_or_all = strtolower( $this->get_text_literal_value( $args[1] ) ?? '' );
 				if ( 'one' !== $one_or_all && 'all' !== $one_or_all ) {
@@ -5821,6 +5825,13 @@ class WP_MySQL_On_SQLite extends PDO {
 					);
 				}
 				return $sql;
+			case 'JSON_OBJECT':
+				// The arguments are pairs of a key and a value.
+				$values = array();
+				foreach ( $args as $i => $arg ) {
+					$values[] = 0 === $i % 2 ? $this->translate( $arg ) : $this->translate_json_value( $arg );
+				}
+				return sprintf( 'json_object(%s)', implode( ', ', $values ) );
 			case 'JSON_QUOTE':
 				/*
 				 * SQLite returns the string "null" for NULL. A quoted string is never

@@ -783,6 +783,40 @@ SQL
 		}
 	}
 
+	public function testJsonObjectAndJsonArrayFunctions(): void {
+		$this->assertValues(
+			array(
+				'JSON_ARRAY()'                          => '[]',
+				"JSON_ARRAY(1, 1.5, 'a', NULL, '[1]')"  => '[1,1.5,"a",null,"[1]"]',
+				'JSON_ARRAY(TRUE, FALSE, 1 = 1, NOT 1)' => '[true,false,true,false]',
+				'JSON_OBJECT()'                         => '{}',
+				"JSON_OBJECT('a', 1, 'b', JSON_ARRAY(TRUE))" => '{"a":1,"b":[true]}',
+				"JSON_OBJECT(CONCAT('a', 'b'), 1 > 2)"  => '{"ab":false}',
+				"JSON_OBJECT('a', (SELECT JSON_ARRAYAGG(n) FROM t))" => '{"a":[5,10,null]}',
+				"JSON_OBJECT('a', COALESCE((SELECT JSON_ARRAYAGG(n) FROM t WHERE id > 3), JSON_ARRAY()))" => '{"a":[]}',
+				"JSON_ARRAY((SELECT JSON_OBJECT('a', JSON_ARRAY(1))))" => '[{"a":[1]}]',
+			)
+		);
+		$this->assertRowValues(
+			array(
+				'JSON_ARRAY(id, n, s)'              => array( '[1,5,"a"]', '[2,10,"b\"c"]', '[3,null,null]' ),
+				"JSON_OBJECT('v', value, 'id', id)" => array( '{"v":[1,2,3],"id":1}', '{"v":{"a":1},"id":2}', '{"v":null,"id":3}' ),
+				"JSON_OBJECT('o', j->>'$.o', 't', j->'$.t')" => array( '{"o":"{\"k\":\"v\"}","t":true}', '{"o":"{}","t":null}', '{"o":null,"t":null}' ),
+			)
+		);
+		$this->assertAggregates(
+			array(
+				"JSON_ARRAYAGG(JSON_OBJECT('v', value, 'id', id))" => '[{"v":[1,2,3],"id":1},{"v":{"a":1},"id":2},{"v":null,"id":3}]',
+				"JSON_OBJECT('ids', JSON_ARRAYAGG(id), 'count', COUNT(*))" => '{"ids":[1,2,3],"count":3}',
+			)
+		);
+
+		$this->driver->query( "UPDATE t SET value = JSON_OBJECT('old', value) WHERE id = 1" );
+		$this->driver->query( "INSERT INTO t (id, value) VALUES (4, JSON_ARRAY(TRUE)), (5, JSON_OBJECT('a', 1))" );
+		$this->driver->query( 'INSERT INTO t (id, value) VALUES (5, NULL) ON DUPLICATE KEY UPDATE value = JSON_ARRAY(value)' );
+		$this->assertRowValues( array( 'value' => array( '{"old":[1,2,3]}', '{"a":1}', null, '[true]', '[{"a":1}]' ) ) );
+	}
+
 	public function testColumnNames(): void {
 		$expressions = array(
 			"j->>'$.a'",
