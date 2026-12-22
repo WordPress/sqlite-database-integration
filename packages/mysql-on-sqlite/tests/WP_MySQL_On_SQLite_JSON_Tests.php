@@ -829,6 +829,7 @@ SQL
 				'JSON_ARRAY()'                          => '[]',
 				"JSON_ARRAY(1, 1.5, 'a', NULL, '[1]')"  => '[1,1.5,"a",null,"[1]"]',
 				'JSON_ARRAY(TRUE, FALSE, 1 = 1, NOT 1)' => '[true,false,true,false]',
+				"JSON_ARRAY('a' REGEXP 'A', REGEXP_LIKE('a', 'b'), ISNULL(NULL), NULL = 1, NULL IS NOT TRUE, 1 AND 0)" => '[true,false,true,null,true,false]',
 				'JSON_OBJECT()'                         => '{}',
 				"JSON_OBJECT('a', 1, 'b', JSON_ARRAY(TRUE))" => '{"a":1,"b":[true]}',
 				"JSON_OBJECT(CONCAT('a', 'b'), 1 > 2)"  => '{"ab":false}',
@@ -855,6 +856,44 @@ SQL
 		$this->driver->query( "INSERT INTO t (id, value) VALUES (4, JSON_ARRAY(TRUE)), (5, JSON_OBJECT('a', 1))" );
 		$this->driver->query( 'INSERT INTO t (id, value) VALUES (5, NULL) ON DUPLICATE KEY UPDATE value = JSON_ARRAY(value)' );
 		$this->assertRowValues( array( 'value' => array( '{"old":[1,2,3]}', '{"a":1}', null, '[true]', '[{"a":1}]' ) ) );
+	}
+
+	public function testJsonFunctionsWithColumnAliases(): void {
+		$queries = array(
+			'SELECT id, value AS v FROM t HAVING JSON_LENGTH(v) = 3',
+			"SELECT id, value AS v FROM t HAVING JSON_TYPE(v) = 'ARRAY'",
+			'SELECT id, value AS v FROM t HAVING 3 MEMBER OF(v)',
+			'SELECT id, value AS v FROM t ORDER BY JSON_LENGTH(v) DESC LIMIT 1',
+			'SELECT MIN(id), JSON_LENGTH(value) AS length FROM t GROUP BY length HAVING length = 3',
+			'SELECT a.id FROM t AS a JOIN t AS b ON JSON_LENGTH(a.value) = 3 AND a.id = b.id',
+			'SELECT a.id FROM t AS a LEFT JOIN t AS b ON b.id MEMBER OF(a.value) WHERE b.id = 3',
+		);
+		foreach ( $queries as $query ) {
+			$this->assertSame( array( '1' ), $this->driver->query( $query )->fetchAll( PDO::FETCH_COLUMN ), $query );
+		}
+	}
+
+	public function testJsonFunctionsInDataManipulation(): void {
+		$this->driver->query( 'UPDATE t SET n = JSON_LENGTH(value), s = JSON_TYPE(value)' );
+		$this->assertRowValues(
+			array(
+				'n' => array( '3', '1', null ),
+				's' => array( 'ARRAY', 'OBJECT', null ),
+			)
+		);
+
+		$this->driver->query( "INSERT INTO t (id, n, value) VALUES (4, JSON_LENGTH('[1,2]'), JSON_KEYS('{\"a\":1}'))" );
+		$this->driver->query( "INSERT INTO t (id, value) VALUES (4, '[1,2,3,4]') ON DUPLICATE KEY UPDATE n = JSON_LENGTH(value) + JSON_LENGTH(VALUES(value))" );
+		$this->driver->query( 'INSERT INTO t (id, n, value) SELECT id + 4, JSON_LENGTH(value), JSON_ARRAY(value) FROM t WHERE id = 1' );
+		$this->assertRowValues(
+			array(
+				'n'     => array( '3', '1', null, '5', '3' ),
+				'value' => array( '[1,2,3]', '{"a":1}', null, '["a"]', '[[1,2,3]]' ),
+			)
+		);
+
+		$this->driver->query( 'DELETE FROM t WHERE JSON_LENGTH(value) = 1 OR 3 MEMBER OF(value)' );
+		$this->assertRowValues( array( 'id' => array( '3' ) ) );
 	}
 
 	public function testColumnNames(): void {
