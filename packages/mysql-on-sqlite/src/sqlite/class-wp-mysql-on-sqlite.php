@@ -2777,20 +2777,27 @@ class WP_MySQL_On_SQLite extends PDO {
 		// Translate WHERE, ORDER BY, and LIMIT clauses.
 		if ( $where_subquery ) {
 			// When using a subquery, skip the original WHERE, ORDER BY, and LIMIT.
-			$where_clause = ' WHERE rowid IN ( ' . $where_subquery . ' )';
+			$conditions   = array( 'rowid IN ( ' . $where_subquery . ' )' );
 			$order_clause = null;
 			$limit_clause = null;
 		} else {
-			$where_clause = $this->translate( $node->get_first_child_node( 'whereClause' ) );
+			$where_node   = $node->get_first_child_node( 'whereClause' );
+			$conditions   = $where_node
+				? array( $this->translate( $where_node->get_first_child_node( 'expr' ) ) )
+				: array();
 			$order_clause = $this->translate( $node->get_first_child_node( 'orderClause' ) );
 			$limit_clause = $this->translate( $node->get_first_child_node( 'simpleLimitClause' ) );
 		}
 
 		// With JOINs, we need to use the JOIN expressions in the WHERE clause.
 		$join_exprs = array_filter( array_column( $table_alias_map, 'join_expr' ) );
-		if ( count( $join_exprs ) > 0 ) {
-			$where_clause .= $where_clause ? ' AND ' : ' WHERE ';
-			$where_clause .= implode( ' AND ', $join_exprs );
+		$conditions = array_merge( $conditions, array_values( $join_exprs ) );
+
+		// Any of the conditions can contain a top-level OR, which binds looser than AND.
+		if ( count( $conditions ) > 1 ) {
+			$where_clause = 'WHERE (' . implode( ') AND (', $conditions ) . ')';
+		} else {
+			$where_clause = $conditions ? 'WHERE ' . $conditions[0] : null;
 		}
 
 		// Compose the UPDATE query.
@@ -3559,7 +3566,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		$where = $node->get_first_child_node( 'whereClause' );
 		if ( null !== $where ) {
 			$value     = $this->translate( $where->get_first_child_node( 'expr' ) );
-			$condition = sprintf( 'AND %s', $value );
+			$condition = sprintf( 'AND (%s)', $value );
 		} else {
 			$condition = '';
 		}
@@ -6312,7 +6319,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$value = $this->translate(
 				$where_clause->get_first_child_node( 'expr' )
 			);
-			return sprintf( 'AND %s', $value );
+			return sprintf( 'AND (%s)', $value );
 		}
 
 		return '';

@@ -1285,6 +1285,33 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 		);
 	}
 
+	public function testShowWhereWithOrReturnsOnlyRequestedTable(): void {
+		$this->assertQuery( 'CREATE TABLE t1 (a INT PRIMARY KEY, c INT)' );
+		$this->assertQuery( 'CREATE TABLE t2 (b INT PRIMARY KEY)' );
+
+		$result = $this->assertQuery( "SHOW COLUMNS FROM t1 WHERE Field = 'a' OR Field = 'b'" );
+		$this->assertSame( array( 'a' ), array_column( $result, 'Field' ) );
+
+		$result = $this->assertQuery( "SHOW FULL COLUMNS FROM t1 WHERE Field = 'a' OR Field = 'b'" );
+		$this->assertSame( array( 'a' ), array_column( $result, 'Field' ) );
+
+		$result = $this->assertQuery( "SHOW INDEX FROM t1 WHERE Column_name = 'a' OR Column_name = 'b'" );
+		$this->assertSame( array( 't1' ), array_column( $result, 'Table' ) );
+	}
+
+	public function testShowTablesWhereWithOrReturnsOnlyRequestedDatabase(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT)' );
+
+		$result = $this->assertQuery( "SHOW TABLES WHERE Tables_in_wp = 't' OR Tables_in_wp = 'other'" );
+		$this->assertSame( array( 't' ), array_column( $result, 'Tables_in_wp' ) );
+
+		$result = $this->assertQuery(
+			"SHOW TABLES FROM information_schema
+			WHERE Tables_in_information_schema = 'other' OR Tables_in_information_schema = 't'"
+		);
+		$this->assertSame( array(), $result );
+	}
+
 	private function assertTableEmpty( $table_name, $empty_var ) {
 
 		$this->assertQuery(
