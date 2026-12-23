@@ -2586,9 +2586,14 @@ class WP_MySQL_On_SQLite extends PDO {
 	 *  - A multi-row statement generates several IDs. PDO MySQL returns the first.
 	 *
 	 * When the statement doesn't assign values to the AUTO_INCREMENT column, every
-	 * written row gets a generated ID that is higher than all previous ones. The
-	 * rows written by the statement are therefore the ones with the highest IDs,
-	 * and the first generated ID is the lowest of them.
+	 * written row gets a generated ID that is higher than all previous ones:
+	 *
+	 *  - Normally, these IDs are consecutive, so the first one is derived from the
+	 *    last row ID and the number of written rows. This includes REPLACE, where a
+	 *    later row can delete an earlier row of the same statement.
+	 *  - With INSERT IGNORE, an ignored row still uses up an ID, so the written rows
+	 *    can have gaps between their IDs. The written rows are the ones with the
+	 *    highest IDs, and the first generated ID is the lowest of them.
 	 *
 	 * This isn't possible for a multi-row statement that assigns values to the
 	 * AUTO_INCREMENT column, or that uses ON DUPLICATE KEY UPDATE, because some of
@@ -2613,9 +2618,15 @@ class WP_MySQL_On_SQLite extends PDO {
 			&& ! $auto_increment_column['is_listed']
 			&& ! $node->has_child_node( 'insertUpdateList' )
 		) {
-			$first_row_id = $this->execute_sqlite_query(
+			if ( ! $node->has_child_token( WP_MySQL_Lexer::IGNORE_SYMBOL ) ) {
+				return (string) ( (int) $last_row_id - $written_rows + 1 );
+			}
+
+			$quoted_column = $this->quote_sqlite_identifier( $auto_increment_column['column'] );
+			$first_row_id  = $this->execute_sqlite_query(
 				sprintf(
-					'SELECT MIN(rowid) FROM (SELECT rowid FROM %s ORDER BY rowid DESC LIMIT %d)',
+					'SELECT MIN(%1$s) FROM (SELECT %1$s FROM %2$s ORDER BY %1$s DESC LIMIT %3$d)',
+					$quoted_column,
 					$this->quote_sqlite_identifier( $table_name ),
 					$written_rows
 				)

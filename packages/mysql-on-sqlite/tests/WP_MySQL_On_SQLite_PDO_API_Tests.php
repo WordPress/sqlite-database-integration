@@ -920,6 +920,11 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		$last_insert_id = $this->driver->lastInsertId();
 		$this->assertSame( $this->driver->query( 'SELECT id FROM t WHERE u = 2' )->fetchColumn(), $last_insert_id );
 		$this->assertSame( '2', $this->driver->query( 'SELECT COUNT(*) - 1 FROM t' )->fetchColumn() );
+
+		// An ignored row in the middle leaves a gap between the written rows.
+		$this->driver->query( 'INSERT IGNORE INTO t (u) VALUES (4), (2), (5)' );
+		$last_insert_id = $this->driver->lastInsertId();
+		$this->assertSame( $this->driver->query( 'SELECT id FROM t WHERE u = 4' )->fetchColumn(), $last_insert_id );
 	}
 
 	public function test_last_insert_id_of_replace(): void {
@@ -933,6 +938,25 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 
 		$this->driver->query( 'REPLACE INTO t (u) VALUES (6), (7)' );
 		$this->assertSame( '2', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_of_replace_that_replaces_a_row_of_the_same_statement(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, u INT, UNIQUE KEY u (u))' );
+		$this->driver->query( 'INSERT INTO t (id, u) VALUES (10, 10)' );
+
+		// The second row replaces the first one, which got ID 11.
+		$this->driver->query( 'REPLACE INTO t (u) VALUES (1), (1)' );
+		$this->assertSame( '11', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_with_a_column_named_rowid(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, `rowid` TEXT, v INT)' );
+
+		$this->driver->query( 'INSERT INTO t (v) VALUES (1), (2)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT IGNORE INTO t (v) VALUES (3), (4)' );
+		$this->assertSame( '3', $this->driver->lastInsertId() );
 	}
 
 	public function test_last_insert_id_of_insert_on_duplicate_key_update(): void {
