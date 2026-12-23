@@ -859,6 +859,103 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		$this->assertSame( '0', $this->driver->lastInsertId() );
 	}
 
+	public function test_last_insert_id_of_multi_row_insert_is_first_generated_id(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)' );
+
+		$this->driver->query( 'INSERT INTO t (v) VALUES (1), (2), (3)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO t (v) VALUES (4), (5)' );
+		$this->assertSame( '4', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO t (v) SELECT v FROM t WHERE v < 3' );
+		$this->assertSame( '6', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO t SET v = 9' );
+		$this->assertSame( '8', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_of_insert_with_explicit_ids(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)' );
+
+		$this->driver->query( 'INSERT INTO t (id, v) VALUES (100, 1)' );
+		$this->assertSame( '100', $this->driver->lastInsertId() );
+
+		// For explicit IDs, PDO MySQL returns the last one.
+		$this->driver->query( 'INSERT INTO t (id, v) VALUES (110, 2), (120, 3)' );
+		$this->assertSame( '120', $this->driver->lastInsertId() );
+
+		// A zero or NULL ID is generated.
+		$this->driver->query( 'INSERT INTO t (id, v) VALUES (0, 4)' );
+		$this->assertSame( '121', $this->driver->lastInsertId() );
+		$this->driver->query( 'INSERT INTO t (id, v) VALUES (NULL, 5)' );
+		$this->assertSame( '122', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_without_auto_increment_column_is_zero(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT PRIMARY KEY, v INT)' );
+		$this->driver->query( 'CREATE TABLE u (v INT)' );
+
+		$this->driver->query( 'INSERT INTO t (id, v) VALUES (7, 1)' );
+		$this->assertSame( '0', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO u (v) VALUES (1), (2)' );
+		$this->assertSame( '0', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'REPLACE INTO t (id, v) VALUES (7, 2)' );
+		$this->assertSame( '0', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_of_ignored_insert(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, u INT, UNIQUE KEY u (u))' );
+		$this->driver->query( 'INSERT INTO t (u) VALUES (1)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		// Nothing is inserted.
+		$this->driver->query( 'INSERT IGNORE INTO t (u) VALUES (1)' );
+		$this->assertSame( '0', $this->driver->lastInsertId() );
+
+		// Only the rows that are not ignored are inserted, and the first of them counts.
+		$this->driver->query( 'INSERT IGNORE INTO t (u) VALUES (1), (2), (1), (3)' );
+		$last_insert_id = $this->driver->lastInsertId();
+		$this->assertSame( $this->driver->query( 'SELECT id FROM t WHERE u = 2' )->fetchColumn(), $last_insert_id );
+		$this->assertSame( '2', $this->driver->query( 'SELECT COUNT(*) - 1 FROM t' )->fetchColumn() );
+	}
+
+	public function test_last_insert_id_of_replace(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, u INT, UNIQUE KEY u (u))' );
+
+		$this->driver->query( 'REPLACE INTO t (u) VALUES (1)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'REPLACE INTO t (id, u) VALUES (1, 5)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'REPLACE INTO t (u) VALUES (6), (7)' );
+		$this->assertSame( '2', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_of_insert_on_duplicate_key_update(): void {
+		$this->driver->query( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, u INT, v INT, UNIQUE KEY u (u))' );
+
+		$this->driver->query( 'INSERT INTO t (u, v) VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 2' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO t (u, v) VALUES (2, 1) ON DUPLICATE KEY UPDATE v = 2' );
+		$this->assertSame( '2', $this->driver->lastInsertId() );
+	}
+
+	public function test_last_insert_id_of_insert_into_temporary_table(): void {
+		$this->driver->query( 'CREATE TEMPORARY TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)' );
+		$this->driver->query( 'CREATE TEMPORARY TABLE u (v INT)' );
+
+		$this->driver->query( 'INSERT INTO t (v) VALUES (1), (2)' );
+		$this->assertSame( '1', $this->driver->lastInsertId() );
+
+		$this->driver->query( 'INSERT INTO u (v) VALUES (1)' );
+		$this->assertSame( '0', $this->driver->lastInsertId() );
+	}
+
 	public function test_last_insert_id_rejects_invalid_sequence_name(): void {
 		if ( PHP_VERSION_ID < 80000 ) {
 			$result = @$this->driver->lastInsertId( array() ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
