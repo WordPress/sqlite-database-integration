@@ -14157,6 +14157,67 @@ END;
 		);
 	}
 
+	/**
+	 * @dataProvider updateWithJoinAndOrConditions
+	 */
+	public function testUpdateWithJoinAndOrConditions( string $query, array $expected_updated_ids ): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped(
+				sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version )
+			);
+			return;
+		}
+
+		$this->assertQuery( 'CREATE TABLE items (id INT PRIMARY KEY, grp INT, val VARCHAR(20))' );
+		$this->assertQuery( 'CREATE TABLE allowed (id INT PRIMARY KEY, grp INT)' );
+		$this->assertQuery( 'CREATE TABLE extra (id INT PRIMARY KEY, item_id INT)' );
+		$this->assertQuery( "INSERT INTO items VALUES (1, 1, 'old'), (2, 1, 'old'), (3, 2, 'old'), (4, 3, 'old')" );
+		$this->assertQuery( 'INSERT INTO allowed VALUES (1, 1), (3, 9)' );
+		$this->assertQuery( 'INSERT INTO extra VALUES (10, 1), (11, 4)' );
+
+		$this->assertQuery( $query );
+
+		$result = $this->assertQuery( "SELECT id FROM items WHERE val = 'new' ORDER BY id" );
+		$this->assertSame( $expected_updated_ids, array_column( $result, 'id' ) );
+	}
+
+	/**
+	 * The expected IDs were verified against MySQL.
+	 */
+	public static function updateWithJoinAndOrConditions(): array {
+		return array(
+			'OR in WHERE'                       => array(
+				"UPDATE items JOIN allowed ON items.id = allowed.id SET items.val = 'new' WHERE items.grp = 1 OR items.id = 999",
+				array( '1' ),
+			),
+			'OR in WHERE with a derived table'  => array(
+				"UPDATE items i JOIN (SELECT id FROM allowed) a ON i.id = a.id SET i.val = 'new' WHERE i.grp = 1 OR i.id = 999",
+				array( '1' ),
+			),
+			'OR in WHERE with a comma join'     => array(
+				"UPDATE items, allowed SET items.val = 'new' WHERE items.id = allowed.id OR items.id = 4",
+				array( '1', '3', '4' ),
+			),
+			'OR in ON'                          => array(
+				"UPDATE items JOIN allowed ON items.id = allowed.id OR items.grp = allowed.grp SET items.val = 'new'",
+				array( '1', '2', '3' ),
+			),
+			'OR in ON with WHERE'               => array(
+				"UPDATE items JOIN allowed ON items.id = allowed.id OR items.grp = allowed.grp SET items.val = 'new' WHERE items.id = 2",
+				array( '2' ),
+			),
+			'OR in the first of two ON clauses' => array(
+				"UPDATE items JOIN allowed ON items.id = allowed.id OR items.grp = allowed.grp JOIN extra ON extra.item_id = items.id SET items.val = 'new'",
+				array( '1' ),
+			),
+			'OR in ON and in WHERE'             => array(
+				"UPDATE items JOIN allowed ON items.id = allowed.id JOIN extra ON extra.item_id = items.id OR extra.id = 10 SET items.val = 'new' WHERE items.grp = 1 OR items.grp = 2",
+				array( '1', '3' ),
+			),
+		);
+	}
+
 	public function testBinaryLiterals(): void {
 		$result = $this->assertQuery( 'SELECT 0b0100000101111010' );
 		$this->assertEquals( array( (object) array( '0b0100000101111010' => 'Az' ) ), $result );
