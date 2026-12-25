@@ -10363,15 +10363,24 @@ QUERY
 		$this->assertQuery( 'INSERT INTO parent (id) VALUES (1), (2)' );
 		$this->assertQuery( 'INSERT INTO child (id, pid) VALUES (10, 1), (20, 2)' );
 
-		$this->assertQueryError(
+		$exception = $this->assertQueryError(
 			'DROP TABLE parent',
-			"Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
+			"SQLSTATE[HY000]: General error: 3730 Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
+		);
+		$this->assertSame( 'HY000', $exception->getCode() );
+		$this->assertSame(
+			array(
+				'HY000',
+				3730,
+				"Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'.",
+			),
+			$exception->errorInfo
 		);
 
 		// Dropping the child in the same statement does not help either, as in MySQL.
 		$this->assertQueryError(
 			'DROP TABLE child, parent',
-			"Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
+			"SQLSTATE[HY000]: General error: 3730 Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
 		);
 
 		// Nothing was dropped.
@@ -10391,9 +10400,18 @@ QUERY
 		$this->assertQuery( 'INSERT INTO parent (id) VALUES (1), (2)' );
 		$this->assertQuery( 'INSERT INTO child (id, pid) VALUES (10, 1), (20, 2)' );
 
-		$this->assertQueryError(
+		$exception = $this->assertQueryError(
 			'TRUNCATE TABLE parent',
-			'Cannot truncate a table referenced in a foreign key constraint (`child`)'
+			'SQLSTATE[42000]: Syntax error or access violation: 1701 Cannot truncate a table referenced in a foreign key constraint (`child`)'
+		);
+		$this->assertSame( '42000', $exception->getCode() );
+		$this->assertSame(
+			array(
+				'42000',
+				1701,
+				'Cannot truncate a table referenced in a foreign key constraint (`child`)',
+			),
+			$exception->errorInfo
 		);
 
 		// Nothing was truncated.
@@ -10408,12 +10426,141 @@ QUERY
 		// MySQL rejects the statement because of the constraint itself.
 		$this->assertQueryError(
 			'TRUNCATE TABLE parent',
-			'Cannot truncate a table referenced in a foreign key constraint (`child`)'
+			'SQLSTATE[42000]: Syntax error or access violation: 1701 Cannot truncate a table referenced in a foreign key constraint (`child`)'
 		);
 
 		// Dropping the referencing table makes the parent truncatable.
 		$this->assertQuery( 'DROP TABLE child' );
 		$this->assertQuery( 'TRUNCATE TABLE parent' );
+	}
+
+	public function testDropTableReferencedByForeignKeyHonorsDisabledForeignKeyChecks(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, FOREIGN KEY (pid) REFERENCES parent (id) ON DELETE CASCADE)' );
+		$this->assertQuery( 'INSERT INTO parent (id) VALUES (1), (2)' );
+		$this->assertQuery( 'INSERT INTO child (id, pid) VALUES (10, 1), (20, 2)' );
+
+		$this->assertQuery( 'SET FOREIGN_KEY_CHECKS = 0' );
+		$this->assertQuery( 'DROP TABLE parent' );
+		$this->assertQuery( 'SET FOREIGN_KEY_CHECKS = 1' );
+
+		// The drop succeeded and no ON DELETE CASCADE actions were run.
+		$this->assertQuery( 'SELECT COUNT(*) AS count FROM child' );
+		$this->assertSame( '2', $this->last_result[0]->count );
+		$this->assertSame( 1, (int) $this->sqlite->query( 'PRAGMA foreign_keys' )->fetchColumn() );
+	}
+
+	public function testFailedAlterTableRestoresEnabledForeignKeys(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, FOREIGN KEY (pid) REFERENCES parent (id))' );
+		$this->assertQuery( 'INSERT INTO parent (id) VALUES (1)' );
+		$this->assertQuery( 'INSERT INTO child (id, pid) VALUES (10, 1)' );
+		$this->assertSame( 1, (int) $this->sqlite->query( 'PRAGMA foreign_keys' )->fetchColumn() );
+
+		$this->assertQueryError(
+			'ALTER TABLE missing ADD COLUMN name TEXT',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'wp.missing' doesn't exist"
+		);
+
+		// The failed statement must not leave foreign key enforcement disabled.
+		$this->assertSame( 1, (int) $this->sqlite->query( 'PRAGMA foreign_keys' )->fetchColumn() );
+		$this->assertQueryError(
+			'INSERT INTO child (id, pid) VALUES (20, 99)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 FOREIGN KEY constraint failed'
+		);
+	}
+
+	public function testDropTableDropsTemporaryTableShadowingReferencedMainTable(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, FOREIGN KEY (pid) REFERENCES parent (id))' );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE parent (id INT)' );
+
+		// DROP TABLE without TEMPORARY resolves the unqualified name to the
+		// temporary table first, so the main table's foreign keys must not block it.
+		$this->assertQuery( 'DROP TABLE parent' );
+
+		$this->assertSame(
+			0,
+			(int) $this->sqlite->query( "SELECT COUNT(*) FROM sqlite_temp_master WHERE name = 'parent'" )->fetchColumn()
+		);
+		$this->assertSame(
+			1,
+			(int) $this->sqlite->query( "SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'parent'" )->fetchColumn()
+		);
+
+		// The main table is still protected by the referencing table.
+		$this->assertQueryError(
+			'DROP TABLE parent',
+			"SQLSTATE[HY000]: General error: 3730 Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
+		);
+	}
+
+	public function testDropTableChecksMainSchemaForeignKeysWhenChildTableIsShadowed(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, FOREIGN KEY (pid) REFERENCES parent (id))' );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE child (id INT)' );
+
+		// An unqualified PRAGMA foreign_key_list(child) would inspect the
+		// temporary table, which has no foreign keys, and miss the main table.
+		$this->assertQueryError(
+			'DROP TABLE parent',
+			"SQLSTATE[HY000]: General error: 3730 Cannot drop table 'parent' referenced by a foreign key constraint on table 'child'."
+		);
+	}
+
+	public function testDropTableIfExistsSkipsMissingReferencedTable(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, FOREIGN KEY (pid) REFERENCES parent (id))' );
+
+		// Simulate a child table left behind after its parent was dropped with
+		// foreign keys disabled.
+		$this->sqlite->exec( 'PRAGMA foreign_keys = OFF' );
+		$this->sqlite->exec( 'DROP TABLE parent' );
+		$this->sqlite->exec( 'PRAGMA foreign_keys = ON' );
+
+		$this->assertQuery( 'DROP TABLE IF EXISTS parent' );
+
+		$this->assertSame(
+			1,
+			(int) $this->sqlite->query( "SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'child'" )->fetchColumn()
+		);
+	}
+
+	public function testAlterTableComparesForeignKeyViolationsByConstraintColumns(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery(
+			'CREATE TABLE child (
+				old_pid INT,
+				new_pid INT,
+				CONSTRAINT old_fk FOREIGN KEY (old_pid) REFERENCES parent (id)
+			)'
+		);
+
+		$this->sqlite->exec( 'PRAGMA foreign_keys = OFF' );
+		$this->assertQuery( 'INSERT INTO child (old_pid, new_pid) VALUES (99, 98)' );
+		$this->sqlite->exec( 'PRAGMA foreign_keys = ON' );
+
+		// The replacement constraint reuses the same fkid (0). The violated
+		// column changes, so this is a newly introduced violation.
+		$this->assertQueryError(
+			'ALTER TABLE child DROP FOREIGN KEY old_fk, ADD CONSTRAINT new_fk FOREIGN KEY (new_pid) REFERENCES parent (id)',
+			'Recreating the table introduced a foreign key constraint violation in table "child", row "1".'
+		);
+	}
+
+	public function testAlterTableRejectsNewForeignKeyViolationInTemporaryTable(): void {
+		$this->assertQuery( 'CREATE TEMPORARY TABLE tmp_parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE tmp_child (id INT, pid INT)' );
+		$this->assertQuery( 'INSERT INTO tmp_child (id, pid) VALUES (1, 99)' );
+
+		$this->assertQueryError(
+			'ALTER TABLE tmp_child ADD FOREIGN KEY (pid) REFERENCES tmp_parent (id)',
+			'Recreating the table introduced a foreign key constraint violation in table "tmp_child", row "1".'
+		);
+
+		// The failed rebuild was rolled back.
+		$this->assertQuery( 'SELECT COUNT(*) AS count FROM tmp_child' );
+		$this->assertSame( '1', $this->last_result[0]->count );
 	}
 
 	public function testConfigurationNormalizesTemporalZeroDefaultsOfReconstructedTable(): void {

@@ -1210,10 +1210,24 @@ class WP_MySQL_On_SQLite extends PDO {
 			 * are disabled here, before the statement's wrapper transaction
 			 * begins, and enabled again below, after it has ended.
 			 *
+			 * Also honor the session FOREIGN_KEY_CHECKS=0 setting for DROP TABLE
+			 * and TRUNCATE TABLE: MySQL permits those operations then and does
+			 * not run any foreign key actions.
+			 *
 			 * See: https://www.sqlite.org/lang_altertable.html#otheralter
 			 */
-			$disables_foreign_keys = null !== $statement_node
-				&& $this->statement_disables_foreign_keys( $statement_node );
+			$foreign_key_checks_disabled = null !== $statement_node
+				&& ! $this->are_foreign_key_checks_enabled()
+				&& in_array(
+					$statement_node->rule_name,
+					array( 'dropStatement', 'truncateTableStatement' ),
+					true
+				);
+			$disables_foreign_keys       = null !== $statement_node
+				&& (
+					$this->statement_disables_foreign_keys( $statement_node )
+					|| $foreign_key_checks_disabled
+				);
 			if ( $disables_foreign_keys ) {
 				$this->execute_sqlite_query( 'PRAGMA foreign_keys = OFF' );
 			}
@@ -1230,6 +1244,18 @@ class WP_MySQL_On_SQLite extends PDO {
 				}
 			} finally {
 				if ( $disables_foreign_keys ) {
+					/*
+					 * "PRAGMA foreign_keys = ON" has no effect inside a transaction.
+					 * If the statement failed while the wrapper transaction is still
+					 * open, roll it back first so foreign keys are restored below.
+					 */
+					if ( null !== $this->wrapper_transaction_type ) {
+						try {
+							$this->rollback_wrapper_transaction();
+						} catch ( Throwable $rollback_exception ) {
+							// The outer catch block retries and reports the original error.
+						}
+					}
 					$this->execute_sqlite_query( 'PRAGMA foreign_keys = ON' );
 				}
 			}
@@ -2167,6 +2193,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	private function rollback_wrapper_transaction(): void {
 		if ( 'transaction' === $this->wrapper_transaction_type ) {
 			$this->rollback_user_transaction();
+			$this->wrapper_transaction_type = null;
 		} elseif ( 'savepoint' === $this->wrapper_transaction_type ) {
 			$savepoint_name = $this->get_internal_savepoint_name( 'wrapper' );
 			try {
@@ -2179,9 +2206,11 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * @see https://www.sqlite.org/lang_transaction.html#response_to_errors_within_a_transaction
 				 */
 				$this->rollback_user_transaction();
+				$this->wrapper_transaction_type = null;
 				return;
 			}
 			$this->connection->query( sprintf( 'RELEASE SAVEPOINT %s', $savepoint_name ) );
+			$this->wrapper_transaction_type = null;
 		}
 	}
 
@@ -3217,14 +3246,22 @@ class WP_MySQL_On_SQLite extends PDO {
 				throw $this->new_access_denied_to_information_schema_exception();
 			}
 
-			// MySQL rejects dropping a table that is referenced by a foreign key
-			// constraint of another table. Otherwise, dropping the parent would
-			// silently delete or modify the rows of the referencing tables.
-			if ( ! $table_is_temporary ) {
-				$this->assert_table_not_referenced(
-					$this->unquote_sqlite_identifier( $this->translate( $table_ref ) ),
-					'drop'
-				);
+			$table_name = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
+
+			/*
+			 * An unqualified table name resolves to a temporary table first, and
+			 * DROP TABLE without the TEMPORARY keyword can drop that table. Only
+			 * apply the main-schema restriction when the resolved target is in
+			 * the main schema. A missing target is left to the DROP statement
+			 * itself, so that IF EXISTS behaves as a no-op.
+			 */
+			$target_is_temporary = $table_is_temporary
+				|| $this->information_schema_builder->temporary_table_exists( $table_name );
+			if ( ! $target_is_temporary && $this->sqlite_table_exists( 'main', $table_name ) ) {
+				// MySQL rejects dropping a table that is referenced by a foreign key
+				// constraint of another table. Otherwise, dropping the parent would
+				// silently delete or modify the rows of the referencing tables.
+				$this->assert_table_not_referenced( $table_name, 'drop' );
 			}
 
 			$parts = array();
@@ -3272,8 +3309,13 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		// Like MySQL, truncating a table that is referenced by a foreign key
-		// constraint of another table is rejected.
-		if ( ! $this->information_schema_builder->temporary_table_exists( $table_name ) ) {
+		// constraint of another table is rejected. A temporary table resolved
+		// by the unqualified name takes precedence over a main table, and a
+		// missing table is reported by the DELETE below.
+		if (
+			! $this->information_schema_builder->temporary_table_exists( $table_name )
+			&& $this->sqlite_table_exists( 'main', $table_name )
+		) {
 			$this->assert_table_not_referenced( $table_name, 'truncate' );
 		}
 
@@ -6225,6 +6267,239 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Whether the session FOREIGN_KEY_CHECKS system variable is enabled.
+	 *
+	 * @return bool Whether foreign key checks are enabled (the default).
+	 */
+	private function are_foreign_key_checks_enabled(): bool {
+		$value = $this->session_system_variables['foreign_key_checks'] ?? null;
+		if ( null === $value ) {
+			return true;
+		}
+		if ( is_bool( $value ) ) {
+			return $value;
+		}
+		return ! in_array( strtolower( trim( (string) $value ) ), array( '0', 'off', 'false' ), true );
+	}
+
+	/**
+	 * Check whether a table exists in a specific SQLite schema.
+	 *
+	 * @param string $schema     The SQLite schema name, "main" or "temp".
+	 * @param string $table_name The unquoted table name.
+	 * @return bool Whether the table exists.
+	 */
+	private function sqlite_table_exists( string $schema, string $table_name ): bool {
+		$stmt = $this->execute_sqlite_query(
+			sprintf(
+				"SELECT 1 FROM %s.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+				$schema
+			),
+			array( $table_name )
+		);
+		return false !== $stmt->fetchColumn();
+	}
+
+	/**
+	 * Get the foreign keys of a table in a specific schema.
+	 *
+	 * An unqualified table name resolves to the temp schema first, so always
+	 * qualify the PRAGMA with the schema whose tables are being inspected.
+	 *
+	 * @param string $schema     The SQLite schema name, "main" or "temp".
+	 * @param string $table_name The unquoted table name.
+	 * @return array<int, array<string, mixed>> Rows from PRAGMA foreign_key_list.
+	 */
+	private function get_foreign_key_list( string $schema, string $table_name ): array {
+		return $this->execute_sqlite_query(
+			sprintf(
+				'PRAGMA %s.foreign_key_list(%s)',
+				$schema,
+				$this->quote_sqlite_identifier( $table_name )
+			)
+		)->fetchAll( PDO::FETCH_ASSOC );
+	}
+
+	/**
+	 * Get the names of tables in a schema that reference a table in a foreign key.
+	 *
+	 * @param string $schema     The SQLite schema name, "main" or "temp".
+	 * @param string $table_name The unquoted referenced table name.
+	 * @return string[] The referencing table names.
+	 */
+	private function get_foreign_key_referencing_tables( string $schema, string $table_name ): array {
+		$tables = $this->execute_sqlite_query(
+			sprintf( "SELECT name FROM %s.sqlite_master WHERE type = 'table'", $schema )
+		)->fetchAll( PDO::FETCH_COLUMN );
+
+		$referencing_tables = array();
+		foreach ( $tables as $child_table ) {
+			$child_table = (string) $child_table;
+			if ( 0 === strcasecmp( $child_table, $table_name ) ) {
+				continue;
+			}
+			// Internal information schema tables don't have foreign keys and
+			// aren't affected by rebuilding a user table.
+			if ( str_starts_with( $child_table, self::RESERVED_PREFIX . 'mysql_information_schema_' ) ) {
+				continue;
+			}
+			foreach ( $this->get_foreign_key_list( $schema, $child_table ) as $foreign_key ) {
+				if ( 0 === strcasecmp( (string) $foreign_key['table'], $table_name ) ) {
+					$referencing_tables[] = $child_table;
+					break;
+				}
+			}
+		}
+		return $referencing_tables;
+	}
+
+	/**
+	 * Get foreign key violations for a set of tables in a schema.
+	 *
+	 * @param string   $schema      The SQLite schema name, "main" or "temp".
+	 * @param string[] $table_names The unquoted table names to check.
+	 * @return array<int, array<string, mixed>> Rows from PRAGMA foreign_key_check.
+	 */
+	private function get_foreign_key_violations( string $schema, array $table_names ): array {
+		$violations = array();
+		foreach ( array_unique( $table_names ) as $table_name ) {
+			$table_violations = $this->execute_sqlite_query(
+				sprintf(
+					'PRAGMA %s.foreign_key_check(%s)',
+					$schema,
+					$this->quote_sqlite_identifier( $table_name )
+				)
+			)->fetchAll( PDO::FETCH_ASSOC );
+			foreach ( $table_violations as $violation ) {
+				$violations[] = $violation;
+			}
+		}
+		return $violations;
+	}
+
+	/**
+	 * Get the child and parent columns of each foreign key constraint of a table.
+	 *
+	 * The "fkid" emitted by PRAGMA foreign_key_check is a constraint ordinal
+	 * that can change when constraints are added or dropped. Use the columns of
+	 * the constraint from PRAGMA foreign_key_list as a stable identity instead.
+	 *
+	 * @param string $schema     The SQLite schema name, "main" or "temp".
+	 * @param string $table_name The unquoted table name.
+	 * @return array<int, array{table: string, from: string[], to: string[]}>
+	 */
+	private function get_foreign_key_columns( string $schema, string $table_name ): array {
+		$foreign_keys = array();
+		foreach ( $this->get_foreign_key_list( $schema, $table_name ) as $row ) {
+			$id = (int) $row['id'];
+			if ( ! isset( $foreign_keys[ $id ] ) ) {
+				$foreign_keys[ $id ] = array(
+					'table'   => (string) $row['table'],
+					'columns' => array(),
+				);
+			}
+			$foreign_keys[ $id ]['columns'][ (int) $row['seq'] ] = array(
+				(string) $row['from'],
+				null === $row['to'] ? null : (string) $row['to'],
+			);
+		}
+
+		foreach ( $foreign_keys as $id => $foreign_key ) {
+			ksort( $foreign_keys[ $id ]['columns'] );
+			$columns = $foreign_keys[ $id ]['columns'];
+
+			// "to" is NULL when the constraint references the parent's primary key.
+			if ( in_array( null, array_column( $columns, 1 ), true ) ) {
+				$primary_key_columns = array();
+				$table_info          = $this->execute_sqlite_query(
+					sprintf(
+						'PRAGMA %s.table_info(%s)',
+						$schema,
+						$this->quote_sqlite_identifier( $foreign_key['table'] )
+					)
+				)->fetchAll( PDO::FETCH_ASSOC );
+				foreach ( $table_info as $column ) {
+					if ( (int) $column['pk'] > 0 ) {
+						$primary_key_columns[ (int) $column['pk'] ] = (string) $column['name'];
+					}
+				}
+				ksort( $primary_key_columns );
+				$primary_key_columns = array_values( $primary_key_columns );
+				foreach ( $columns as $seq => $column ) {
+					if ( null === $column[1] ) {
+						$columns[ $seq ][1] = $primary_key_columns[ $seq ] ?? $column[0];
+					}
+				}
+			}
+
+			$foreign_keys[ $id ]['from'] = array_column( $columns, 0 );
+			$foreign_keys[ $id ]['to']   = array_column( $columns, 1 );
+			unset( $foreign_keys[ $id ]['columns'] );
+		}
+		return $foreign_keys;
+	}
+
+	/**
+	 * Convert foreign key violations to stable identities.
+	 *
+	 * @param string                           $schema        The SQLite schema name, "main" or "temp".
+	 * @param array<int, array<string, mixed>> $violations    Rows from PRAGMA foreign_key_check.
+	 * @param string                           $rebuilt_table The unquoted name of the rebuilt table.
+	 * @param array<string, string>|null       $column_map    Old (lowercase) to new column names of the rebuilt table.
+	 * @return array<string, array<string, mixed>> Violations keyed by stable identity.
+	 */
+	private function get_foreign_key_violation_keys(
+		string $schema,
+		array $violations,
+		string $rebuilt_table,
+		?array $column_map = null
+	): array {
+		$foreign_keys_by_table = array();
+		$keys                  = array();
+		foreach ( $violations as $violation ) {
+			$child_table = (string) $violation['table'];
+			if ( ! isset( $foreign_keys_by_table[ $child_table ] ) ) {
+				$foreign_keys_by_table[ $child_table ] = $this->get_foreign_key_columns( $schema, $child_table );
+			}
+
+			$foreign_key_id = (int) $violation['fkid'];
+			$foreign_key    = $foreign_keys_by_table[ $child_table ][ $foreign_key_id ] ?? null;
+
+			if ( null === $foreign_key ) {
+				// The constraint is gone; compare the raw tuple so it is not missed.
+				$identity = array( $child_table, (string) $violation['rowid'], (string) $violation['parent'], $foreign_key_id );
+			} else {
+				$is_rebuilt_child  = 0 === strcasecmp( $child_table, $rebuilt_table );
+				$is_rebuilt_parent = 0 === strcasecmp( $foreign_key['table'], $rebuilt_table );
+				$from              = array();
+				$to                = array();
+				foreach ( $foreign_key['from'] as $index => $column_name ) {
+					$from_name = strtolower( $column_name );
+					$to_name   = strtolower( $foreign_key['to'][ $index ] );
+					if ( null !== $column_map && $is_rebuilt_child ) {
+						$from_name = strtolower( (string) ( $column_map[ $from_name ] ?? $from_name ) );
+					}
+					if ( null !== $column_map && $is_rebuilt_parent ) {
+						$to_name = strtolower( (string) ( $column_map[ $to_name ] ?? $to_name ) );
+					}
+					$from[] = $from_name;
+					$to[]   = $to_name;
+				}
+				$identity = array(
+					strtolower( $child_table ),
+					(string) $violation['rowid'],
+					strtolower( $foreign_key['table'] ),
+					$from,
+					$to,
+				);
+			}
+
+			$keys[ (string) json_encode( $identity ) ] = $violation;
+		}
+		return $keys;
+	}
+
+	/**
 	 * Reject dropping or truncating a table that is referenced by a foreign key
 	 * constraint of another table, like MySQL does.
 	 *
@@ -6237,6 +6512,13 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the table is referenced.
 	 */
 	private function assert_table_not_referenced( string $table_name, string $statement ): void {
+		// With FOREIGN_KEY_CHECKS=0, MySQL permits dropping or truncating a
+		// referenced table. The caller disables SQLite foreign key enforcement
+		// for the statement so no foreign key actions are run either.
+		if ( ! $this->are_foreign_key_checks_enabled() ) {
+			return;
+		}
+
 		$tables = $this->execute_sqlite_query(
 			"SELECT name FROM main.sqlite_master WHERE type = 'table'"
 		)->fetchAll( PDO::FETCH_COLUMN );
@@ -6245,28 +6527,30 @@ class WP_MySQL_On_SQLite extends PDO {
 				// A self-referencing foreign key does not block the statement.
 				continue;
 			}
-			$foreign_keys = $this->execute_sqlite_query(
-				sprintf(
-					'PRAGMA foreign_key_list(%s)',
-					$this->quote_sqlite_identifier( (string) $child_table )
-				)
-			)->fetchAll( PDO::FETCH_ASSOC );
-			foreach ( $foreign_keys as $foreign_key ) {
+			foreach ( $this->get_foreign_key_list( 'main', (string) $child_table ) as $foreign_key ) {
 				if ( 0 === strcasecmp( (string) $foreign_key['table'], $table_name ) ) {
 					if ( 'truncate' === $statement ) {
+						$driver_message = sprintf(
+							'Cannot truncate a table referenced in a foreign key constraint (`%s`)',
+							$child_table
+						);
 						throw $this->new_driver_exception(
-							sprintf(
-								'Cannot truncate a table referenced in a foreign key constraint (`%s`)',
-								$child_table
-							)
+							'SQLSTATE[42000]: Syntax error or access violation: 1701 ' . $driver_message,
+							'42000',
+							null,
+							array( '42000', 1701, $driver_message )
 						);
 					}
+					$driver_message = sprintf(
+						"Cannot drop table '%s' referenced by a foreign key constraint on table '%s'.",
+						$table_name,
+						$child_table
+					);
 					throw $this->new_driver_exception(
-						sprintf(
-							"Cannot drop table '%s' referenced by a foreign key constraint on table '%s'.",
-							$table_name,
-							$child_table
-						)
+						'SQLSTATE[HY000]: General error: 3730 ' . $driver_message,
+						'HY000',
+						null,
+						array( 'HY000', 3730, $driver_message )
 					);
 				}
 			}
@@ -6332,8 +6616,21 @@ class WP_MySQL_On_SQLite extends PDO {
 		 */
 
 		// 1. Snapshot the foreign key violations that exist before the rebuild,
-		// so that new ones introduced by the rebuild can be detected below.
-		$foreign_key_violations_before = $this->execute_sqlite_query( 'PRAGMA foreign_key_check' )->fetchAll( PDO::FETCH_ASSOC );
+		// so that new ones introduced by the rebuild can be detected below. Only
+		// the rebuilt table and the tables referencing it can be affected. Use
+		// the schema-qualified pragma, as an unqualified one only checks "main".
+		$schema                        = $table_is_temporary ? 'temp' : 'main';
+		$affected_tables               = array_merge(
+			array( $table_name ),
+			$this->get_foreign_key_referencing_tables( $schema, $table_name )
+		);
+		$foreign_key_violations_before = $this->get_foreign_key_violations( $schema, $affected_tables );
+		$violation_keys_before         = $this->get_foreign_key_violation_keys(
+			$schema,
+			$foreign_key_violations_before,
+			$table_name,
+			$column_map
+		);
 
 		// 2. Create a new table with the new schema.
 		$tmp_table_name        = self::RESERVED_PREFIX . "tmp_{$table_name}_" . uniqid();
@@ -6359,7 +6656,6 @@ class WP_MySQL_On_SQLite extends PDO {
 		);
 
 		// Preserve the AUTO_INCREMENT counter from the original table.
-		$schema             = $table_is_temporary ? 'temp' : 'main';
 		$has_sequence_table = (bool) $this->execute_sqlite_query(
 			sprintf( "SELECT 1 FROM %s.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'", $schema )
 		)->fetchColumn();
@@ -6402,13 +6698,18 @@ class WP_MySQL_On_SQLite extends PDO {
 		// matching MySQL, which does not re-validate existing rows. Enabling
 		// foreign keys again is the caller's job, as the pragma is a no-op
 		// inside a transaction.
-		$foreign_key_violations = $this->execute_sqlite_query( 'PRAGMA foreign_key_check' )->fetchAll( PDO::FETCH_ASSOC );
-		$violation_keys_before  = array();
-		foreach ( $foreign_key_violations_before as $violation ) {
-			$violation_keys_before[] = implode( "\x1f", $violation );
-		}
-		foreach ( $foreign_key_violations as $violation ) {
-			if ( ! in_array( implode( "\x1f", $violation ), $violation_keys_before, true ) ) {
+		$affected_tables        = array_merge(
+			array( $table_name ),
+			$this->get_foreign_key_referencing_tables( $schema, $table_name )
+		);
+		$foreign_key_violations = $this->get_foreign_key_violations( $schema, $affected_tables );
+		$violation_keys         = $this->get_foreign_key_violation_keys(
+			$schema,
+			$foreign_key_violations,
+			$table_name
+		);
+		foreach ( $violation_keys as $violation_key => $violation ) {
+			if ( ! isset( $violation_keys_before[ $violation_key ] ) ) {
 				throw $this->new_driver_exception(
 					sprintf(
 						'Recreating the table introduced a foreign key constraint violation in table "%s", row "%s".',

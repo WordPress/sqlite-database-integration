@@ -908,13 +908,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER, `a` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD a INT'
@@ -948,13 +952,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER, `a` INTEGER NOT NULL )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD a INT NOT NULL'
@@ -981,13 +989,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER, `a` INTEGER DEFAULT \'0\' )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD a INT DEFAULT 0'
@@ -1014,13 +1026,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER, `a` INTEGER NOT NULL DEFAULT \'0\' )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD a INT NOT NULL DEFAULT 0'
@@ -1047,13 +1063,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER, `a` INTEGER, `b` TEXT COLLATE NOCASE, `c` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD a INT, ADD b TEXT, ADD c BOOL'
@@ -1086,13 +1106,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t DROP a'
@@ -1120,13 +1144,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `id` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`, `id`) SELECT `rowid`, `id` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t DROP a, DROP b'
@@ -1160,13 +1188,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `b` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`) SELECT `rowid` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t ADD b INT, DROP a'
@@ -1198,13 +1230,17 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'PRAGMA foreign_keys = OFF',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'CREATE TABLE `<tmp-table>` ( `a` INTEGER )' . $this->strict_suffix,
 				'INSERT INTO `<tmp-table>` (`rowid`) SELECT `rowid` FROM `t`',
 				"SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
 				'DROP TABLE `t`',
 				'ALTER TABLE `<tmp-table>` RENAME TO `t`',
-				'PRAGMA foreign_key_check',
+				"SELECT name FROM main.sqlite_master WHERE type = 'table'",
+				'PRAGMA main.foreign_key_list(`_wp_sqlite_global_variables`)',
+				'PRAGMA main.foreign_key_check(`t`)',
 				'PRAGMA foreign_keys = ON',
 			),
 			'ALTER TABLE t DROP a, ADD a INT'
