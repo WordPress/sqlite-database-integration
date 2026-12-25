@@ -8353,6 +8353,19 @@ QUERY
 		$this->assertQuery( 'DELETE FROM _options' );
 	}
 
+	public function testLockFunctions(): void {
+		$result = $this->assertQuery( "SELECT GET_LOCK('test-lock', 5) AS result" );
+		$this->assertSame( '1', $result[0]->result );
+
+		$result = $this->assertQuery( "SELECT RELEASE_LOCK('test-lock') AS result" );
+		$this->assertSame( '1', $result[0]->result );
+
+		// The result must also equal 1 when it is compared in SQL.
+		$result = $this->assertQuery( "SELECT GET_LOCK('test-lock', 5) = 1 AS acquired, RELEASE_LOCK('test-lock') = 1 AS released" );
+		$this->assertSame( '1', $result[0]->acquired );
+		$this->assertSame( '1', $result[0]->released );
+	}
+
 	public function testRandUnseededReturnsFloatInRange() {
 		for ( $i = 0; $i < 100; $i++ ) {
 			$this->assertQuery( 'SELECT RAND() AS r' );
