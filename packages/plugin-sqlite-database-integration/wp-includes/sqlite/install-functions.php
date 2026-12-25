@@ -41,6 +41,10 @@ function sqlite_make_db_sqlite() {
 		wp_die( $message, 'Database Error!' );
 	}
 
+	$tables_before_install = $translator->get_sqlite_pdo()->query(
+		"SELECT name FROM sqlite_master WHERE type = 'table'"
+	)->fetchAll( PDO::FETCH_COLUMN ); // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+
 	$query = null;
 
 	try {
@@ -61,6 +65,35 @@ function sqlite_make_db_sqlite() {
 		if ( $translator->inTransaction() ) {
 			$translator->rollBack();
 		}
+
+		/*
+		 * DDL statements implicitly commit, so rollBack() cannot undo the
+		 * tables created by this attempt. Remove tables created since the
+		 * snapshot so that the installation can be retried, while preserving
+		 * any tables that existed beforehand.
+		 */
+		try {
+			$tables_after_install = $translator->get_sqlite_pdo()->query(
+				"SELECT name FROM sqlite_master WHERE type = 'table'"
+			)->fetchAll( PDO::FETCH_COLUMN ); // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+			$translator->query( 'SET FOREIGN_KEY_CHECKS = 0' );
+			$created_tables = array_diff( $tables_after_install, $tables_before_install );
+			foreach ( array_reverse( $created_tables ) as $created_table ) {
+				if ( 0 === strpos( (string) $created_table, 'sqlite_' ) ) {
+					continue;
+				}
+				$translator->query(
+					sprintf(
+						'DROP TABLE %s',
+						'`' . str_replace( '`', '``', (string) $created_table ) . '`'
+					)
+				);
+			}
+		} catch ( Throwable $cleanup_error ) {
+			// Preserve the original installation error to report it below.
+			unset( $cleanup_error );
+		}
+
 		$message  = sprintf(
 			'Error occurred while creating tables or indexes...<br />Query was: %s<br />',
 			var_export( $query, true )
