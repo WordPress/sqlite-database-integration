@@ -12950,6 +12950,44 @@ QUERY
 		$this->assertCount( 0, $result );
 	}
 
+	public function testDropIndexNeededByForeignKeyIsRejected(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT, UNIQUE KEY u (id))' );
+		$this->assertQuery( 'CREATE TABLE child (id INT, pid INT, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent (id))' );
+
+		$exception = $this->assertQueryError(
+			'DROP INDEX u ON parent',
+			"SQLSTATE[HY000]: General error: 1553 Cannot drop index 'u': needed in a foreign key constraint"
+		);
+		$this->assertSame( 'HY000', $exception->getCode() );
+		$this->assertSame(
+			array(
+				'HY000',
+				1553,
+				"Cannot drop index 'u': needed in a foreign key constraint",
+			),
+			$exception->errorInfo
+		);
+
+		// The failed DROP INDEX rolled back; dropping the FK makes the index
+		// removable again.
+		$this->assertQuery( 'ALTER TABLE child DROP FOREIGN KEY fk' );
+		$this->assertQuery( 'DROP INDEX u ON parent' );
+	}
+
+	public function testAlterTableDetectsNewViolationAfterDroppedAndRenamedColumn(): void {
+		$this->assertQuery( 'CREATE TABLE parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE child (a INT, b INT, CONSTRAINT old_fk FOREIGN KEY (b) REFERENCES parent (id))' );
+		$this->sqlite->exec( 'PRAGMA foreign_keys = OFF' );
+		$this->assertQuery( 'INSERT INTO child (a, b) VALUES (98, 99)' );
+		$this->sqlite->exec( 'PRAGMA foreign_keys = ON' );
+
+		// The rebuilt child reuses the dropped column name "b" for "a".
+		$this->assertQueryError(
+			'ALTER TABLE child DROP FOREIGN KEY old_fk, DROP COLUMN b, CHANGE COLUMN a b INT, ADD CONSTRAINT new_fk FOREIGN KEY (b) REFERENCES parent (id)',
+			'Recreating the table introduced a foreign key constraint violation in table "child", row "1".'
+		);
+	}
+
 	public function testComplexInformationSchemaQueries(): void {
 		$create_table_query = <<<END
 CREATE TABLE `wp_users` (

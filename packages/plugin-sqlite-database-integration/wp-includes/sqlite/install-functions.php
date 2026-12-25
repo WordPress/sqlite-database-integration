@@ -41,9 +41,11 @@ function sqlite_make_db_sqlite() {
 		wp_die( $message, 'Database Error!' );
 	}
 
-	$tables_before_install = $translator->get_sqlite_pdo()->query(
+	$existing_tables = $translator->get_sqlite_pdo()->query(
 		"SELECT name FROM sqlite_master WHERE type = 'table'"
 	)->fetchAll( PDO::FETCH_COLUMN ); // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+	$existing_tables = array_fill_keys( array_map( 'strtolower', $existing_tables ), true );
+	$created_tables  = array();
 
 	$query = null;
 
@@ -55,7 +57,22 @@ function sqlite_make_db_sqlite() {
 				continue;
 			}
 
+			$table_to_create = null;
+			if (
+				preg_match(
+					'/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`?[A-Za-z0-9_$]+`?\.)?`?([A-Za-z0-9_$]+)`?/i',
+					$query,
+					$matches
+				)
+			) {
+				$table_to_create = $matches[1];
+			}
+
 			$translator->query( $query );
+
+			if ( null !== $table_to_create && ! isset( $existing_tables[ strtolower( $table_to_create ) ] ) ) {
+				$created_tables[] = $table_to_create;
+			}
 		}
 		// DDL statements implicitly commit the transaction, like in MySQL.
 		if ( $translator->inTransaction() ) {
@@ -68,23 +85,16 @@ function sqlite_make_db_sqlite() {
 
 		/*
 		 * DDL statements implicitly commit, so rollBack() cannot undo the
-		 * tables created by this attempt. Remove tables created since the
-		 * snapshot so that the installation can be retried, while preserving
-		 * any tables that existed beforehand.
+		 * tables created by this attempt. Remove only the tables whose CREATE
+		 * TABLE statement succeeded during this call, so that the installation
+		 * can be retried without touching tables from other connections.
 		 */
 		try {
-			$tables_after_install = $translator->get_sqlite_pdo()->query(
-				"SELECT name FROM sqlite_master WHERE type = 'table'"
-			)->fetchAll( PDO::FETCH_COLUMN ); // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
 			$translator->query( 'SET FOREIGN_KEY_CHECKS = 0' );
-			$created_tables = array_diff( $tables_after_install, $tables_before_install );
 			foreach ( array_reverse( $created_tables ) as $created_table ) {
-				if ( 0 === strpos( (string) $created_table, 'sqlite_' ) ) {
-					continue;
-				}
 				$translator->query(
 					sprintf(
-						'DROP TABLE %s',
+						'DROP TABLE IF EXISTS %s',
 						'`' . str_replace( '`', '``', (string) $created_table ) . '`'
 					)
 				);

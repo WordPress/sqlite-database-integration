@@ -3410,10 +3410,11 @@ class WP_MySQL_On_SQLite extends PDO {
 
 		$this->information_schema_builder->record_drop_index( $node );
 
-		$table_name = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
-		$index_name = $this->unquote_sqlite_identifier(
+		$table_name         = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
+		$index_name         = $this->unquote_sqlite_identifier(
 			$this->translate( $drop_index->get_first_child_node( 'indexRef' ) )
 		);
+		$table_is_temporary = $this->information_schema_builder->temporary_table_exists( $table_name );
 
 		/*
 		 * In MySQL, "DROP INDEX `PRIMARY` ON <table>" removes the PRIMARY KEY.
@@ -3421,18 +3422,52 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * the table without the PRIMARY KEY using the updated information schema.
 		 */
 		if ( 'PRIMARY' === strtoupper( $index_name ) ) {
-			$table_is_temporary = $this->information_schema_builder->temporary_table_exists( $table_name );
 			$this->recreate_table_from_information_schema( $table_is_temporary, $table_name );
 			return;
 		}
 
-		$sqlite_index_name = $this->get_sqlite_index_name( $table_name, $index_name );
+		$schema             = $table_is_temporary ? 'temp' : 'main';
+		$referencing_tables = $this->get_foreign_key_referencing_tables( $schema, $table_name );
+		$sqlite_index_name  = $this->get_sqlite_index_name( $table_name, $index_name );
 		$this->execute_sqlite_query(
 			sprintf(
 				'DROP INDEX %s',
 				$this->quote_sqlite_identifier( $sqlite_index_name )
 			)
 		);
+
+		/*
+		 * SQLite silently allows dropping an index that a foreign key relies
+		 * on, leaving the foreign key in a "mismatch" state. MySQL rejects
+		 * such a drop (error 1553), so check the affected tables after the drop
+		 * and fail the statement (rolling the drop back) if one is now broken.
+		 */
+		$checked_tables = array_merge( array( $table_name ), $referencing_tables );
+		foreach ( $checked_tables as $checked_table ) {
+			try {
+				$this->execute_sqlite_query(
+					sprintf(
+						'PRAGMA %s.foreign_key_check(%s)',
+						$schema,
+						$this->quote_sqlite_identifier( $checked_table )
+					)
+				);
+			} catch ( PDOException $e ) {
+				if ( ! str_contains( strtolower( $e->getMessage() ), 'foreign key mismatch' ) ) {
+					throw $e;
+				}
+				$driver_message = sprintf(
+					"Cannot drop index '%s': needed in a foreign key constraint",
+					$index_name
+				);
+				throw $this->new_driver_exception(
+					'SQLSTATE[HY000]: General error: 1553 ' . $driver_message,
+					'HY000',
+					null,
+					array( 'HY000', 1553, $driver_message )
+				);
+			}
+		}
 	}
 
 	/**
@@ -6473,17 +6508,31 @@ class WP_MySQL_On_SQLite extends PDO {
 				$is_rebuilt_parent = 0 === strcasecmp( $foreign_key['table'], $rebuilt_table );
 				$from              = array();
 				$to                = array();
+				$skip_violation    = false;
 				foreach ( $foreign_key['from'] as $index => $column_name ) {
 					$from_name = strtolower( $column_name );
 					$to_name   = strtolower( $foreign_key['to'][ $index ] );
 					if ( null !== $column_map && $is_rebuilt_child ) {
-						$from_name = strtolower( (string) ( $column_map[ $from_name ] ?? $from_name ) );
+						if ( ! isset( $column_map[ $from_name ] ) ) {
+							// The column was dropped. Its old violation cannot match
+							// a constraint on another column reusing the same name.
+							$skip_violation = true;
+							break;
+						}
+						$from_name = strtolower( (string) $column_map[ $from_name ] );
 					}
 					if ( null !== $column_map && $is_rebuilt_parent ) {
-						$to_name = strtolower( (string) ( $column_map[ $to_name ] ?? $to_name ) );
+						if ( ! isset( $column_map[ $to_name ] ) ) {
+							$skip_violation = true;
+							break;
+						}
+						$to_name = strtolower( (string) $column_map[ $to_name ] );
 					}
 					$from[] = $from_name;
 					$to[]   = $to_name;
+				}
+				if ( $skip_violation ) {
+					continue;
 				}
 				$identity = array(
 					strtolower( $child_table ),
