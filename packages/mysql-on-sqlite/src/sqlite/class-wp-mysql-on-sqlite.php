@@ -4643,8 +4643,6 @@ class WP_MySQL_On_SQLite extends PDO {
 			case WP_MySQL_Lexer::NCHAR_TEXT:
 				// A national string, such as N'abc', is a regular string in SQLite.
 				return $this->translate_string_literal( $token->get_value() );
-			case WP_MySQL_Lexer::AUTO_INCREMENT_SYMBOL:
-				return 'AUTOINCREMENT';
 			case WP_MySQL_Lexer::BINARY_SYMBOL:
 				/*
 				 * "BINARY expr" is translated in "translate_simple_expr_body()".
