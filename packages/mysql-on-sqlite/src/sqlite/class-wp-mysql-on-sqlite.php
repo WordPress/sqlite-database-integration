@@ -5421,7 +5421,8 @@ class WP_MySQL_On_SQLite extends PDO {
 				// Apply the preceding modifiers first. The intervals are ordered.
 				$expr      = $this->apply_date_modifiers( $expr, $modifiers, $date_units );
 				$modifiers = array();
-				$expr      = sprintf( "_helper_add_date_interval(%s, %s, %d, '%s')", $expr, $value_sql, $multiplier, $unit );
+				// PDO narrows integer UDF arguments to 32 bits, so pass the value as text.
+				$expr = sprintf( "_helper_add_date_interval(%s, CAST(%s AS TEXT), %d, '%s')", $expr, $value_sql, $multiplier, $unit );
 				continue;
 			}
 
