@@ -1877,6 +1877,12 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			"SELECT ('a' || 'b' || 'c') AS `CONCAT(\"a\", \"b\", \"c\")`",
 			'SELECT CONCAT("a", "b", "c")'
 		);
+
+		// Only arguments with an operator need parentheses.
+		$this->assertQuery(
+			"SELECT ('a' || (1 + 1) || ('b' || `n`)) AS `CONCAT('a', 1 + 1, CONCAT('b', n))` FROM `t`",
+			"SELECT CONCAT('a', 1 + 1, CONCAT('b', n)) FROM t"
+		);
 	}
 
 	public function testIntervalArithmeticInParentheses(): void {
