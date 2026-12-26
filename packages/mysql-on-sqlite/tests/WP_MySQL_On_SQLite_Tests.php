@@ -14034,6 +14034,98 @@ END;
 		);
 	}
 
+	/**
+	 * Expected values were taken from MySQL 8.4.
+	 *
+	 * @dataProvider getUpdatesWithOuterNaturalAndUsingJoins
+	 */
+	public function testUpdateWithOuterNaturalAndUsingJoins( string $update, int $affected_rows, array $expected ): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped( sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version ) );
+		}
+		if ( false !== strpos( $update, 'RIGHT JOIN' ) && version_compare( $sqlite_version, '3.39.0', '<' ) ) {
+			$this->markTestSkipped( sprintf( "SQLite version %s doesn't support RIGHT JOIN.", $sqlite_version ) );
+		}
+
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, n INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY, v INT)' );
+		$this->assertQuery( 'CREATE TABLE c (id INT PRIMARY KEY, w INT)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (1, 100), (2, 200), (9, 900)' );
+		$this->assertQuery( 'INSERT INTO c VALUES (1, 1000)' );
+
+		$this->assertSame( $affected_rows, $this->assertQuery( $update ) );
+
+		$result = $this->assertQuery( 'SELECT n FROM a ORDER BY id' );
+		$this->assertEquals( $expected, array_column( $result, 'n' ) );
+
+		// The joined tables must not change.
+		$result = $this->assertQuery( 'SELECT v FROM b ORDER BY id' );
+		$this->assertEquals( array( 100, 200, 900 ), array_column( $result, 'v' ) );
+	}
+
+	public function getUpdatesWithOuterNaturalAndUsingJoins(): array {
+		return array(
+			'LEFT JOIN, unmatched rows only'       => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = 0 WHERE b.id IS NULL', 1, array( 10, 20, 0 ) ),
+			'LEFT JOIN, unqualified column'        => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET n = 0 WHERE b.id IS NULL', 1, array( 10, 20, 0 ) ),
+			'LEFT JOIN, unqualified WHERE'         => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = 0 WHERE n = 10', 1, array( 0, 20, 30 ) ),
+			'LEFT JOIN, unqualified value'         => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET n = n + 1', 3, array( 11, 21, 31 ) ),
+			'USING, unqualified column in WHERE'   => array( 'UPDATE a JOIN b USING (id) SET a.n = 0 WHERE id = 1', 1, array( 0, 20, 30 ) ),
+			'JOIN with a derived table with USING' => array( 'UPDATE a JOIN (SELECT b.id AS bid FROM b JOIN c USING (id)) x ON x.bid = a.id SET a.n = n + 1', 1, array( 11, 20, 30 ) ),
+			'LEFT JOIN without WHERE'              => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = b.v', 3, array( 100, 200, null ) ),
+			'LEFT JOIN with OR in WHERE'           => array( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = a.n + 1 WHERE b.id IS NULL OR b.v = 100', 2, array( 11, 20, 31 ) ),
+			'LEFT JOIN with aliases'               => array( 'UPDATE a AS x LEFT JOIN b y ON y.id = x.id SET x.n = 0 WHERE y.id IS NULL', 1, array( 10, 20, 0 ) ),
+			'LEFT JOIN with the same table'        => array( 'UPDATE a AS x LEFT JOIN a AS y ON y.id = x.id + 1 SET x.n = COALESCE(y.n, 0)', 3, array( 20, 30, 0 ) ),
+			'LEFT JOIN with a derived table'       => array( 'UPDATE a LEFT JOIN (SELECT id, v FROM b WHERE v > 100) x ON x.id = a.id SET a.n = COALESCE(x.v, 0)', 3, array( 0, 200, 0 ) ),
+			'multiple LEFT JOINs'                  => array( 'UPDATE a LEFT JOIN b ON b.id = a.id LEFT JOIN c ON c.id = b.id SET a.n = 0 WHERE c.id IS NULL', 2, array( 10, 0, 0 ) ),
+			'JOIN followed by LEFT JOIN'           => array( 'UPDATE a JOIN b ON b.id = a.id LEFT JOIN c ON c.id = b.id SET a.n = 0 WHERE c.id IS NULL', 1, array( 10, 0, 30 ) ),
+			'LEFT JOIN, updating the last one'     => array( 'UPDATE b LEFT JOIN a ON a.id = b.id SET a.n = b.v', 2, array( 100, 200, 30 ) ),
+			'RIGHT JOIN, unmatched rows only'      => array( 'UPDATE b RIGHT JOIN a ON a.id = b.id SET a.n = 0 WHERE b.id IS NULL', 1, array( 10, 20, 0 ) ),
+			'JOIN with USING'                      => array( 'UPDATE a JOIN b USING (id) SET a.n = b.v', 2, array( 100, 200, 30 ) ),
+			'LEFT JOIN with USING'                 => array( 'UPDATE a LEFT JOIN b USING (id) SET a.n = COALESCE(b.v, 0)', 3, array( 100, 200, 0 ) ),
+			'NATURAL JOIN'                         => array( 'UPDATE a NATURAL JOIN b SET a.n = b.v', 2, array( 100, 200, 30 ) ),
+			'NATURAL LEFT JOIN'                    => array( 'UPDATE a NATURAL LEFT JOIN b SET a.n = 0 WHERE b.v IS NULL', 1, array( 10, 20, 0 ) ),
+		);
+	}
+
+	public function testUpdateWithLeftJoinAndRowidColumn(): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped( sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version ) );
+		}
+
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, rowid INT, n INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1, 7, 1), (2, 7, 2), (3, NULL, 3), (4, 1, 4)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (1), (4)' );
+
+		$this->assertQuery( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = 10 WHERE b.id = 1' );
+		$this->assertQuery( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = 0 WHERE b.id IS NULL' );
+		$result = $this->assertQuery( 'SELECT n FROM a ORDER BY id' );
+		$this->assertEquals( array( 10, 0, 0, 4 ), array_column( $result, 'n' ) );
+	}
+
+	public function testOnUpdateCurrentTimestampWithLeftJoin(): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped( sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version ) );
+		}
+
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, n INT, ts TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY, n INT, ts TIMESTAMP NULL)' );
+		$this->assertQuery( "INSERT INTO a VALUES (1, 1, '2000-01-01 00:00:00'), (2, 1, '2000-01-01 00:00:00'), (3, 1, '2000-01-01 00:00:00')" );
+		$this->assertQuery( 'INSERT INTO b VALUES (1, 5, NULL), (2, 1, NULL)' );
+
+		// Only rows with a changed value get a new timestamp, including unmatched ones.
+		$now = gmdate( 'Y-m-d H:i:s' );
+		$this->assertQuery( 'UPDATE a LEFT JOIN b ON b.id = a.id SET a.n = b.n' );
+		$this->assertSame(
+			array( $now, '2000-01-01 00:00:00', $now ),
+			$this->getOnUpdateTimestamps( 'SELECT ts FROM a ORDER BY id', $now )
+		);
+	}
+
 	public function testUpdateWithJoinedTablesInNonStrictMode(): void {
 		$sqlite_version = $this->engine->get_sqlite_version();
 		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {

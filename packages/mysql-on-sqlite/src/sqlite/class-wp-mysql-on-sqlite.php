@@ -83,6 +83,11 @@ class WP_MySQL_On_SQLite extends PDO {
 	const GLOBAL_VARIABLES_TABLE_NAME = self::RESERVED_PREFIX . 'global_variables';
 
 	/**
+	 * The alias of the subquery that provides values for UPDATE statements with joins.
+	 */
+	private const UPDATE_SOURCE_ALIAS = self::RESERVED_PREFIX . 'update_source';
+
+	/**
 	 * The name of the SQLite driver version variable.
 	 *
 	 * This internal variable is used to store the latest version of the SQLite
@@ -2771,13 +2776,50 @@ class WP_MySQL_On_SQLite extends PDO {
 			$from = 'FROM ' . implode( ', ', $from_items );
 		}
 
+		/*
+		 * The FROM clause above can only express inner joins with ON conditions.
+		 *
+		 * With other joins, select the new values in a subquery that keeps the
+		 * original table references, and match the rows to update by ROWID.
+		 *
+		 * For instance, the following query:
+		 *   UPDATE t1 LEFT JOIN t2 ON t2.id = t1.id SET t1.c = t2.c WHERE t1.id > 1;
+		 * Will be rewritten to (without the prefixes of the internal names):
+		 *   UPDATE t1 SET c = source.value_0 FROM (
+		 *     SELECT t1.rowid AS target_rowid, t2.c AS value_0
+		 *     FROM t1 LEFT JOIN t2 ON t2.id = t1.id
+		 *     WHERE t1.id > 1
+		 *   ) AS source WHERE t1.rowid = source.target_rowid;
+		 */
+		$table_ref_list  = $node->get_first_child_node( 'tableReferenceList' );
+		$uses_subquery   = null === $where_subquery && $this->has_outer_natural_or_using_join( $table_ref_list );
+		$subquery_values = $uses_subquery ? array() : null;
+
 		// Translate UPDATE list, applying relevant type casting and IMPLICIT DEFAULT values.
-		$update_list = $this->translate_update_list( $update_target_table, $node, $update_target );
+		$update_list = $this->translate_update_list( $update_target_table, $node, $update_target, $subquery_values );
 
 		// Translate WHERE, ORDER BY, and LIMIT clauses.
 		if ( $where_subquery ) {
 			// When using a subquery, skip the original WHERE, ORDER BY, and LIMIT.
 			$where_clause = ' WHERE rowid IN ( ' . $where_subquery . ' )';
+			$order_clause = null;
+			$limit_clause = null;
+		} elseif ( $uses_subquery ) {
+			$source       = $this->quote_sqlite_identifier( self::UPDATE_SOURCE_ALIAS );
+			$target_rowid = $this->quote_sqlite_identifier( self::RESERVED_PREFIX . 'target_rowid' );
+			$rowid        = $this->quote_sqlite_identifier( $update_target ) . '.' . $this->get_rowid_name( $update_target_table );
+			$select_list  = array( $rowid . ' AS ' . $target_rowid );
+			foreach ( $subquery_values as $name => $value ) {
+				$select_list[] = $value . ' AS ' . $this->quote_sqlite_identifier( $name );
+			}
+			$from         = sprintf(
+				'FROM ( SELECT %s FROM %s %s ) AS %s',
+				implode( ', ', $select_list ),
+				$this->translate( $table_ref_list ),
+				$this->translate( $node->get_first_child_node( 'whereClause' ) ),
+				$source
+			);
+			$where_clause = sprintf( 'WHERE %s = %s.%s', $rowid, $source, $target_rowid );
 			$order_clause = null;
 			$limit_clause = null;
 		} else {
@@ -2788,7 +2830,7 @@ class WP_MySQL_On_SQLite extends PDO {
 
 		// With JOINs, we need to use the JOIN expressions in the WHERE clause.
 		$join_exprs = array_filter( array_column( $table_alias_map, 'join_expr' ) );
-		if ( count( $join_exprs ) > 0 ) {
+		if ( ! $uses_subquery && count( $join_exprs ) > 0 ) {
 			$where_clause .= $where_clause ? ' AND ' : ' WHERE ';
 			$where_clause .= implode( ' AND ', $join_exprs );
 		}
@@ -6689,9 +6731,16 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @param  string         $table_name  The name of the target table.
 	 * @param  WP_Parser_Node $parent_node The "updateList" AST node parent node.
 	 * @param  string|null    $table_alias Optional. The target table alias. Defaults to the table name.
+	 * @param  array|null     $subquery_values Optional. When an array is given, the values are collected in it,
+	 *                                         and the UPDATE list reads them from a subquery by their array keys.
 	 * @return string                      The translated UPDATE list.
 	 */
-	private function translate_update_list( string $table_name, WP_Parser_Node $parent_node, ?string $table_alias = null ): string {
+	private function translate_update_list(
+		string $table_name,
+		WP_Parser_Node $parent_node,
+		?string $table_alias = null,
+		?array &$subquery_values = null
+	): string {
 		$node = $parent_node->get_first_child_node( 'updateList' );
 
 		// This method is always used with the main database.
@@ -6754,6 +6803,12 @@ class WP_MySQL_On_SQLite extends PDO {
 				$value = null === $default ? 'NULL' : $this->format_sqlite_column_default( $column_info );
 			} else {
 				$value = $this->translate( $expr );
+				if ( null !== $subquery_values ) {
+					$value_name                     = self::RESERVED_PREFIX . 'value_' . $i;
+					$subquery_values[ $value_name ] = $value;
+
+					$value = $this->quote_sqlite_identifier( self::UPDATE_SOURCE_ALIAS ) . '.' . $this->quote_sqlite_identifier( $value_name );
+				}
 			}
 
 			// Apply type casting.
@@ -7317,6 +7372,43 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 		return $table_map;
+	}
+
+	/**
+	 * Check if table references use an outer join, a natural join, or USING.
+	 *
+	 * @param  WP_Parser_Node $node The "tableReferenceList" AST node.
+	 * @return bool                 Whether any of these joins is used.
+	 */
+	private function has_outer_natural_or_using_join( WP_Parser_Node $node ): bool {
+		foreach ( $node->get_descendant_nodes( 'joinedTable' ) as $joined_table ) {
+			if (
+				$joined_table->has_child_node( 'outerJoinType' )
+				|| $joined_table->has_child_node( 'naturalJoinType' )
+				|| $joined_table->has_child_token( WP_MySQL_Lexer::USING_SYMBOL )
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Get a name for the ROWID of a table that isn't used by any of its columns.
+	 *
+	 * A column named "rowid", "_rowid_", or "oid" hides the ROWID under that name.
+	 *
+	 * @param  string $table_name The table name.
+	 * @return string             The name to use for the ROWID.
+	 * @throws WP_MySQL_On_SQLite_Exception When all the names are used by columns.
+	 */
+	private function get_rowid_name( string $table_name ): string {
+		$columns = $this->execute_sqlite_query( 'SELECT LOWER(name) FROM pragma_table_info(?)', array( $table_name ) )->fetchAll( PDO::FETCH_COLUMN );
+		$names   = array_diff( array( 'rowid', '_rowid_', 'oid' ), $columns );
+		if ( 0 === count( $names ) ) {
+			throw $this->new_not_supported_exception( 'UPDATE with this JOIN type on a table with "rowid", "_rowid_", and "oid" columns' );
+		}
+		return reset( $names );
 	}
 
 	/**

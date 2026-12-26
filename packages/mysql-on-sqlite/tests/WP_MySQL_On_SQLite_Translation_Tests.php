@@ -408,6 +408,15 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			'UPDATE t1 JOIN t2 ON t1.c = t2.c SET t1.id = 1 WHERE t1.c = 2'
 		);
 
+		// UPDATE with LEFT JOIN.
+		$this->assertQuery(
+			array(
+				'SELECT LOWER(name) FROM pragma_table_info(?)',
+				'UPDATE `t1` SET `id` = `_wp_sqlite_update_source`.`_wp_sqlite_value_0` FROM ( SELECT `t1`.rowid AS `_wp_sqlite_target_rowid`, 1 AS `_wp_sqlite_value_0` FROM `t1` LEFT JOIN `t2` ON `t1`.`c` = `t2`.`c` WHERE `t2`.`c` IS NULL ) AS `_wp_sqlite_update_source` WHERE `t1`.rowid = `_wp_sqlite_update_source`.`_wp_sqlite_target_rowid`',
+			),
+			'UPDATE t1 LEFT JOIN t2 ON t1.c = t2.c SET t1.id = 1 WHERE t2.c IS NULL'
+		);
+
 		// UPDATE with JOIN using a derived table.
 		$this->assertQuery(
 			'UPDATE `t1` SET `id` = 1 FROM ( SELECT * FROM `t2` ) AS `t2` WHERE `t1`.`c` = 2 AND `t1`.`c` = `t2`.`c`',
