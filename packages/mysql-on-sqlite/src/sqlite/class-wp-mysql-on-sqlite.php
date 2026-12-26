@@ -5378,6 +5378,11 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * without invalid sign combinations such as "+-5 HOUR".
 	 * Convert units where needed, e.g., WEEK to 7 days.
 	 *
+	 * When adding months or years gives a day that doesn't exist, MySQL uses the
+	 * last day of the month, while SQLite continues into the next month. Use
+	 * a helper function for these units. SQLite supports this natively with
+	 * the "floor" modifier, but only from version 3.46.0.
+	 *
 	 * MySQL returns a date when it adds only date units to a date. The driver
 	 * stores dates as 10-character strings, so use DATE() for such inputs.
 	 *
@@ -5390,8 +5395,9 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_interval_arithmetic( string $expr, array $intervals ): string {
-		$modifiers  = array();
-		$date_units = true;
+		$modifiers   = array();
+		$date_units  = true;
+		$uses_helper = false;
 		foreach ( $intervals as list( $subtract, $value, $interval ) ) {
 			// Token IDs also cover unit synonyms, e.g., SQL_TSI_HOUR.
 			$unit_token = $interval->get_first_descendant_token();
@@ -5403,15 +5409,42 @@ class WP_MySQL_On_SQLite extends PDO {
 
 			list( $unit, $multiplier ) = self::INTERVAL_UNIT_MAP[ $unit_token->id ];
 
-			$value_sql = sprintf( '(%s)', $this->translate( $value ) );
+			$value_sql  = sprintf( '%s(%s)', $subtract ? '-' : '', $this->translate( $value ) );
+			$date_units = $date_units && in_array( $unit, array( 'DAY', 'MONTH', 'YEAR' ), true );
+
+			/*
+			 * After the first month or year, use the helper function for days as well.
+			 * It uses the expression only once, so long chains don't grow exponentially.
+			 */
+			$uses_helper = $uses_helper || 'MONTH' === $unit || 'YEAR' === $unit;
+			if ( $uses_helper && in_array( $unit, array( 'DAY', 'MONTH', 'YEAR' ), true ) ) {
+				// Apply the preceding modifiers first. The intervals are ordered.
+				$expr      = $this->apply_date_modifiers( $expr, $modifiers, $date_units );
+				$modifiers = array();
+				// PDO narrows integer UDF arguments to 32 bits, so pass the value as text.
+				$expr = sprintf( "_helper_add_date_interval(%s, CAST(%s AS TEXT), %d, '%s')", $expr, $value_sql, $multiplier, $unit );
+				continue;
+			}
+
 			if ( 1 !== $multiplier ) {
 				$value_sql = sprintf( '(%s * %d)', $value_sql, $multiplier );
 			}
-			if ( $subtract ) {
-				$value_sql = '-' . $value_sql;
-			}
 			$modifiers[] = sprintf( "%s || ' %s'", $value_sql, $unit );
-			$date_units  = $date_units && in_array( $unit, array( 'DAY', 'MONTH', 'YEAR' ), true );
+		}
+		return $this->apply_date_modifiers( $expr, $modifiers, $date_units );
+	}
+
+	/**
+	 * Apply SQLite date modifiers to a date expression.
+	 *
+	 * @param  string   $expr       The translated date expression.
+	 * @param  string[] $modifiers  The SQLite modifiers. When empty, the expression is returned as is.
+	 * @param  bool     $date_units Whether all the modifiers use date units.
+	 * @return string               The SQLite expression.
+	 */
+	private function apply_date_modifiers( string $expr, array $modifiers, bool $date_units ): string {
+		if ( 0 === count( $modifiers ) ) {
+			return $expr;
 		}
 
 		$modifiers_sql = implode( ', ', $modifiers );

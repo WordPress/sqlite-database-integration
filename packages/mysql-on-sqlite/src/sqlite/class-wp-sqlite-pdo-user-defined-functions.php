@@ -24,10 +24,12 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		foreach ( $instance->functions as $f => $t ) {
 			$arities = $instance->function_arities[ $f ] ?? array( -1 );
 			foreach ( $arities as $arity ) {
+				// SQLite evaluates a deterministic function with constant arguments only once.
+				$is_deterministic = '_helper_add_date_interval' === $f;
 				if ( $pdo instanceof Pdo\Sqlite ) {
-					$pdo->createFunction( $f, array( $instance, $t ), $arity );
+					$pdo->createFunction( $f, array( $instance, $t ), $arity, $is_deterministic ? Pdo\Sqlite::DETERMINISTIC : 0 );
 				} else {
-					$pdo->sqliteCreateFunction( $f, array( $instance, $t ), $arity );
+					$pdo->sqliteCreateFunction( $f, array( $instance, $t ), $arity, $is_deterministic ? PDO::SQLITE_DETERMINISTIC : 0 );
 				}
 			}
 		}
@@ -92,6 +94,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
 		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
+		'_helper_add_date_interval'    => '_helper_add_date_interval',
 	);
 
 	/**
@@ -1737,5 +1740,63 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			throw new Exception( 'Regular expression evaluation exceeded internal limits.' );
 		}
 		throw new Exception( 'Invalid regular expression: ' . $pattern . '.' );
+	}
+
+	/**
+	 * A helper function to add days, months, or years to a date like MySQL does.
+	 *
+	 * When adding months or years gives a day that doesn't exist, the last day
+	 * of the month is used.
+	 *
+	 * @param  string|null           $date       The date or datetime value.
+	 * @param  int|float|string|null $value      The number of units to add. It can be negative.
+	 * @param  int                   $multiplier A multiplier for the number of units.
+	 * @param  string                $unit       The unit: "DAY", "MONTH", or "YEAR".
+	 * @return string|null                       The date or datetime, or NULL for invalid and out-of-range values.
+	 */
+	public function _helper_add_date_interval( $date, $value, $multiplier, $unit ) {
+		// MySQL supports time zone offsets from -13:59 to +14:00.
+		$pattern = '/^(\d{4})-(\d\d)-(\d\d)(?:[ T]+([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.\d+)?)?\s*(Z|[+-](?:0\d|1[0-3]):[0-5]\d|\+14:00)?)?[\sT]*$/i';
+		if ( null === $date || null === $value || ! preg_match( $pattern, $date, $matches ) ) {
+			return null;
+		}
+
+		// The calendar repeats every 400 years, and checkdate() doesn't support the year 0.
+		list( , $year, $month, $day ) = array_map( 'intval', $matches );
+		if ( ! checkdate( $month, $day, $year + 400 ) ) {
+			return null;
+		}
+
+		$time = isset( $matches[4] ) ? sprintf( ' %s:%s:%s', $matches[4], $matches[5], empty( $matches[6] ) ? '00' : $matches[6] ) : '';
+
+		// Convert values with a time zone offset to UTC, like MySQL does in a UTC session.
+		if ( ! empty( $matches[7] ) && 'Z' !== strtoupper( $matches[7] ) ) {
+			$datetime = new DateTime( substr( $date, 0, 10 ) . $time . $matches[7] );
+			$datetime->setTimezone( new DateTimeZone( 'UTC' ) );
+			$time                       = $datetime->format( ' H:i:s' );
+			list( $year, $month, $day ) = array_map( 'intval', explode( ' ', $datetime->format( 'Y n j' ) ) );
+		}
+
+		// MySQL rounds fractional values. Bigger values than the limit are always out of range.
+		$count = round( (float) $value ) * (int) $multiplier;
+		if ( abs( $count ) > 4000000 ) {
+			return null;
+		}
+		if ( 'DAY' === $unit ) {
+			$datetime = new DateTime( '2000-01-01', new DateTimeZone( 'UTC' ) );
+			$datetime->setDate( $year, $month, $day + (int) $count );
+			list( $year, $month, $day ) = array_map( 'intval', explode( ' ', $datetime->format( 'Y n j' ) ) );
+		} else {
+			$months = 12 * $year + $month - 1 + (int) $count * ( 'YEAR' === $unit ? 12 : 1 );
+			$year   = (int) floor( $months / 12 );
+			$month  = $months - 12 * $year + 1;
+		}
+		if ( $year < 0 || $year > 9999 ) {
+			return null;
+		}
+		while ( ! checkdate( $month, $day, $year + 400 ) ) {
+			--$day;
+		}
+		return sprintf( '%04d-%02d-%02d', $year, $month, $day ) . $time;
 	}
 }
