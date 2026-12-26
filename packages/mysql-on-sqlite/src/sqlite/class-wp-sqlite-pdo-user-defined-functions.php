@@ -92,6 +92,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
 		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
+		'_helper_add_months'           => '_helper_add_months',
 	);
 
 	/**
@@ -1737,5 +1738,44 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			throw new Exception( 'Regular expression evaluation exceeded internal limits.' );
 		}
 		throw new Exception( 'Invalid regular expression: ' . $pattern . '.' );
+	}
+
+	/**
+	 * A helper function to add months to a date like MySQL does.
+	 *
+	 * When the resulting day doesn't exist, the last day of the month is used.
+	 *
+	 * @param  string|null           $date       The date or datetime value.
+	 * @param  int|float|string|null $value      The number of units to add. It can be negative.
+	 * @param  int                   $multiplier The number of months in one unit.
+	 * @return string|null                       The date or datetime, or NULL for invalid and out-of-range values.
+	 */
+	public function _helper_add_months( $date, $value, $multiplier ) {
+		if (
+			null === $date
+			|| null === $value
+			|| ! preg_match( '/^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?)?$/D', $date, $matches )
+			|| ! checkdate( (int) $matches[2], (int) $matches[3], (int) $matches[1] )
+		) {
+			return null;
+		}
+
+		// MySQL rounds fractional numbers of months and years.
+		$months = 12 * (int) $matches[1] + (int) $matches[2] - 1 + round( (float) $value ) * (int) $multiplier;
+		if ( $months < 0 || $months >= 120000 ) {
+			return null;
+		}
+		$year  = intdiv( (int) $months, 12 );
+		$month = (int) $months % 12 + 1;
+
+		$last_day = 2 === $month
+			? ( ( 0 === $year % 4 && 0 !== $year % 100 ) || 0 === $year % 400 ? 29 : 28 )
+			: ( in_array( $month, array( 4, 6, 9, 11 ), true ) ? 30 : 31 );
+
+		$result = sprintf( '%04d-%02d-%02d', $year, $month, min( (int) $matches[3], $last_day ) );
+		if ( isset( $matches[4] ) ) {
+			$result .= sprintf( ' %s:%s:%s', $matches[4], $matches[5], $matches[6] ?? '00' );
+		}
+		return $result;
 	}
 }

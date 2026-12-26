@@ -1894,11 +1894,26 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		);
 	}
 
+	public function testIntervalArithmeticWithMonths(): void {
+		$this->assertQuery(
+			"SELECT DATETIME(_helper_add_months('2024-01-31', (1), 1), (2) || ' HOUR') AS `a`",
+			"SELECT '2024-01-31' + INTERVAL 1 MONTH + INTERVAL 2 HOUR AS a"
+		);
+		$this->assertQuery(
+			"SELECT _helper_add_months('2024-01-31', -((1) * 3), 1) AS `a`",
+			"SELECT '2024-01-31' - INTERVAL 1 QUARTER AS a"
+		);
+		$this->assertQuery(
+			"SELECT _helper_add_months('2024-01-31', (1), 12) AS `a`",
+			"SELECT DATE_ADD('2024-01-31', INTERVAL 1 YEAR) AS a"
+		);
+	}
+
 	public function testIntervalArithmeticChains(): void {
 		// Only date units return a date for date inputs, which have 10 characters.
 		$this->assertQuery(
-			"SELECT CASE WHEN LENGTH('2024-01-01') = 10 THEN DATE('2024-01-01', (1) || ' DAY', -(2) || ' MONTH') ELSE DATETIME('2024-01-01', (1) || ' DAY', -(2) || ' MONTH') END AS `a`",
-			"SELECT '2024-01-01' + INTERVAL 1 DAY - INTERVAL 2 MONTH AS a"
+			"SELECT CASE WHEN LENGTH('2024-01-01') = 10 THEN DATE('2024-01-01', (1) || ' DAY', -((2) * 7) || ' DAY') ELSE DATETIME('2024-01-01', (1) || ' DAY', -((2) * 7) || ' DAY') END AS `a`",
+			"SELECT '2024-01-01' + INTERVAL 1 DAY - INTERVAL 2 WEEK AS a"
 		);
 
 		$this->assertQuery(

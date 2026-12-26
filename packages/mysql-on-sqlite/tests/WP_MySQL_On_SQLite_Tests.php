@@ -3490,6 +3490,56 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertEquals( array( 2, 3 ), array_map( 'intval', array_column( $result, 'id' ) ) );
 	}
 
+	/**
+	 * Expected values were taken from MySQL 8.4.
+	 *
+	 * @dataProvider getMonthEndIntervals
+	 */
+	public function testIntervalArithmeticAtMonthEnd( string $expression, string $expected ) {
+		$result = $this->assertQuery( "SELECT $expression AS output" );
+		$this->assertSame( $expected, $result[0]->output );
+	}
+
+	public function getMonthEndIntervals(): array {
+		return array(
+			'add a month in a leap year'     => array( "DATE_ADD('2024-01-31', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'add a month in a common year'   => array( "DATE_ADD('2023-01-31', INTERVAL 1 MONTH)", '2023-02-28' ),
+			'keep the time'                  => array( "DATE_ADD('2023-01-31 08:09:10', INTERVAL 1 MONTH)", '2023-02-28 08:09:10' ),
+			'add a year to a leap day'       => array( "DATE_ADD('2024-02-29', INTERVAL 1 YEAR)", '2025-02-28' ),
+			'add 4 years to a leap day'      => array( "DATE_ADD('2024-02-29', INTERVAL 4 YEAR)", '2028-02-29' ),
+			'add a year in a century'        => array( "DATE_ADD('2096-02-29', INTERVAL 4 YEAR)", '2100-02-28' ),
+			'add a quarter'                  => array( "DATE_ADD('2023-11-30', INTERVAL 1 QUARTER)", '2024-02-29' ),
+			'subtract a month'               => array( "DATE_SUB('2024-03-31', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'subtract a negative month'      => array( "DATE_SUB('2024-05-31', INTERVAL -1 MONTH)", '2024-06-30' ),
+			'use an operator'                => array( "'2024-10-31' - INTERVAL 1 MONTH", '2024-09-30' ),
+			'day exists in the target month' => array( "DATE_ADD('2024-01-29', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'last day of a shorter month'    => array( "DATE_ADD('2024-02-29', INTERVAL 1 MONTH)", '2024-03-29' ),
+			'each interval is adjusted'      => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 MONTH", '2024-03-29' ),
+			'months, then days'              => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 DAY", '2024-03-01' ),
+			'days, then months'              => array( "'2024-01-30' + INTERVAL 1 DAY + INTERVAL 1 MONTH", '2024-02-29' ),
+			'a chain of months'              => array( "'2024-01-31'" . str_repeat( ' + INTERVAL 1 MONTH', 12 ), '2025-01-29' ),
+			'nested calls'                   => array( str_repeat( 'DATE_ADD(', 8 ) . "'2024-01-31'" . str_repeat( ', INTERVAL 1 MONTH)', 8 ), '2024-09-29' ),
+			'a fractional month'             => array( "DATE_ADD('2024-01-31', INTERVAL 1.5 MONTH)", '2024-03-31' ),
+			'before the first year'          => array( "DATE_SUB('0001-01-31', INTERVAL 12 MONTH)", '0000-01-31' ),
+			'months, then hours'             => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 HOUR", '2024-02-29 01:00:00' ),
+		);
+	}
+
+	public function testIntervalArithmeticAtMonthEndInDefaultExpression() {
+		$this->assertQuery( "CREATE TABLE t (id INT, d DATETIME NOT NULL DEFAULT (DATE_ADD('2024-01-31', INTERVAL 1 MONTH)))" );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$result = $this->assertQuery( 'SELECT d FROM t' );
+		$this->assertStringStartsWith( '2024-02-29', $result[0]->d );
+	}
+
+	public function testUpdateWithIntervalArithmeticAtMonthEnd() {
+		$this->assertQuery( 'CREATE TABLE _renewals (id INT, renews_on DATE)' );
+		$this->assertQuery( "INSERT INTO _renewals VALUES (1, '2026-01-31'), (2, '2026-01-15'), (3, NULL)" );
+		$this->assertQuery( 'UPDATE _renewals SET renews_on = DATE_ADD(renews_on, INTERVAL 1 MONTH)' );
+		$result = $this->assertQuery( 'SELECT renews_on FROM _renewals ORDER BY id' );
+		$this->assertSame( array( '2026-02-28', '2026-02-15', null ), array_column( $result, 'renews_on' ) );
+	}
+
 	public function testIntervalArithmeticPrefixForm() {
 		// TODO: With LALR(1), assert MySQL results instead of expecting errors.
 		// Keep the DELETE regression check to verify that unrelated rows survive.
@@ -19013,7 +19063,7 @@ END;
 			'CREATE TABLE t (
 				id int NOT NULL,
 				col1 int NOT NULL DEFAULT (1 + 2),
-				col2 datetime NOT NULL DEFAULT (DATE_ADD(NOW(), INTERVAL 1 YEAR)),
+				col2 datetime NOT NULL DEFAULT (DATE_ADD(NOW(), INTERVAL 1 DAY)),
 				col3 varchar(255) NOT NULL DEFAULT (CONCAT(\'a\', \'b\'))
 			)'
 		);
@@ -19023,7 +19073,7 @@ END;
 		$this->assertQuery( 'SELECT * FROM t WHERE id = 1' );
 		$results = $this->last_result;
 		$this->assertEquals( 3, $results[0]->col1 );
-		$this->assertStringStartsWith( ( gmdate( 'Y' ) + 1 ) . '-', $results[0]->col2 );
+		$this->assertStringStartsWith( gmdate( 'Y-m-d', time() + 86400 ), $results[0]->col2 );
 		$this->assertEquals( 'ab', $results[0]->col3 );
 
 		// SHOW CREATE TABLE
@@ -19036,7 +19086,7 @@ END;
 					'CREATE TABLE `t` (',
 					'  `id` int NOT NULL,',
 					'  `col1` int NOT NULL DEFAULT (1 + 2),',
-					'  `col2` datetime NOT NULL DEFAULT (DATE_ADD(NOW(), INTERVAL 1 YEAR)),',
+					'  `col2` datetime NOT NULL DEFAULT (DATE_ADD(NOW(), INTERVAL 1 DAY)),',
 					"  `col3` varchar(255) NOT NULL DEFAULT (CONCAT('a' , 'b'))",
 					') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci',
 				)
@@ -19070,7 +19120,7 @@ END;
 					'Type'    => 'datetime',
 					'Null'    => 'NO',
 					'Key'     => '',
-					'Default' => 'DATE_ADD(NOW(), INTERVAL 1 YEAR)',
+					'Default' => 'DATE_ADD(NOW(), INTERVAL 1 DAY)',
 					'Extra'   => 'DEFAULT_GENERATED',
 				),
 				(object) array(
@@ -19090,7 +19140,7 @@ END;
 		$this->assertSame( null, $result[0]['dflt_value'] );
 		$this->assertSame( '1 + 2', $result[1]['dflt_value'] );
 		$this->assertSame(
-			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' YEAR') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' YEAR') END",
+			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' DAY') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' DAY') END",
 			$result[2]['dflt_value']
 		);
 		$this->assertSame( "('a' || 'b')", $result[3]['dflt_value'] );
