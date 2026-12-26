@@ -284,22 +284,24 @@ class WP_SQLite_Configurator {
 	/**
 	 * Ensure that the driver knows that we started or ended an SQLite transaction.
 	 *
-	 * This is a workaround for PHP < 8.4, where PDO::inTransaction() doesn't
-	 * reflect transaction state started via a query, such as "BEGIN EXCLUSIVE".
+	 * The transaction started here bypasses the driver, so the status reported by
+	 * WP_MySQL_On_SQLite::inTransaction() needs to be updated as well.
+	 *
+	 * On PHP < 8.4, PDO::inTransaction() doesn't reflect transaction state started
+	 * via a query, such as "BEGIN EXCLUSIVE", so the driver tracks it on its own.
 	 *
 	 * @see WP_MySQL_On_SQLite::is_transaction_active()
 	 *
 	 * @param bool $in_transaction Whether the driver is in a transaction.
 	 */
 	private function set_driver_in_transaction( bool $in_transaction ): void {
-		if ( PHP_VERSION_ID >= 80400 ) {
-			return;
-		}
-
 		// Bind the closure to the driver class, so that it can access the private
-		// property even when the driver is an instance of a subclass.
+		// properties even when the driver is an instance of a subclass.
 		$set_in_transaction = function () use ( $in_transaction ): void {
-			$this->in_transaction = $in_transaction;
+			if ( PHP_VERSION_ID < 80400 ) {
+				$this->in_transaction = $in_transaction;
+			}
+			$this->reported_in_transaction = $in_transaction;
 		};
 		Closure::bind( $set_in_transaction, $this->driver, WP_MySQL_On_SQLite::class )();
 	}

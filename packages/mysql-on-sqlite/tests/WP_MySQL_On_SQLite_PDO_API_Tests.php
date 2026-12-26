@@ -1134,6 +1134,43 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		}
 	}
 
+	public function test_commit_failed_on_locked_database_rolls_back_transaction(): void {
+		$path = tempnam( sys_get_temp_dir(), 'sqlite-failed-commit-' );
+		try {
+			$options      = array( 'sqlite_journal_mode' => 'DELETE' );
+			$dsn          = sprintf( 'mysql-on-sqlite:path=%s;dbname=wp;', $path );
+			$this->driver = new WP_MySQL_On_SQLite( $dsn, null, null, $options );
+			$this->driver->exec( 'CREATE TABLE t (id INT)' );
+			$this->driver->get_sqlite_pdo()->exec( 'PRAGMA busy_timeout = 0' );
+
+			// Outside of WAL mode, a commit has to wait for all readers.
+			$reader = new WP_MySQL_On_SQLite( $dsn, null, null, $options );
+			$reader->get_sqlite_pdo()->exec( 'BEGIN' );
+			$reader->get_sqlite_pdo()->query( 'SELECT * FROM t' )->fetchAll();
+
+			$this->driver->beginTransaction();
+			$this->driver->exec( 'INSERT INTO t VALUES (1)' );
+			$exception = null;
+			try {
+				$this->driver->commit();
+			} catch ( PDOException $e ) {
+				$exception = $e;
+			}
+			$this->assertNotNull( $exception );
+			$this->assertStringContainsString( 'database is locked', $exception->getMessage() );
+
+			// The transaction is gone, and the connection can be used again.
+			$reader->get_sqlite_pdo()->exec( 'COMMIT' );
+			$this->assertSame( 1, $reader->exec( 'INSERT INTO t VALUES (2)' ) );
+			$this->assertEquals( array( 2 ), $this->driver->query( 'SELECT id FROM t' )->fetchAll( PDO::FETCH_COLUMN ) );
+			$this->assertFalse( $this->driver->inTransaction() );
+		} finally {
+			unset( $reader );
+			$this->driver = null;
+			$this->remove_database_files( $path );
+		}
+	}
+
 	public function test_rollback_no_active_transaction(): void {
 		$this->expectException( PDOException::class );
 		$this->expectExceptionMessage( 'There is no active transaction' );

@@ -9927,6 +9927,7 @@ QUERY
 			)
 		);
 		$configurator->configure_database();
+		$this->assertFalse( $this->engine->inTransaction() );
 
 		$this->assertQuery( 'SHOW CREATE TABLE _tmp_table' );
 		$this->assertSame(
