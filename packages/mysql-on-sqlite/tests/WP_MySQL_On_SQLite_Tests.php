@@ -19131,7 +19131,7 @@ END;
 			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' YEAR') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' YEAR') END",
 			$result[2]['dflt_value']
 		);
-		$this->assertSame( "(('a') || ('b'))", $result[3]['dflt_value'] );
+		$this->assertSame( "('a' || 'b')", $result[3]['dflt_value'] );
 	}
 
 	public function testReverseFunction(): void {
