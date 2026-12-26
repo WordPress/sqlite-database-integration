@@ -4358,6 +4358,8 @@ class WP_MySQL_On_SQLite extends PDO {
 				return $this->translate_query_expression( $node );
 			case 'querySpecification':
 				return $this->translate_query_specification( $node );
+			case 'selectOption':
+				return $this->translate_select_option( $node );
 			case 'tableRef':
 				return $this->translate_table_ref( $node );
 			case 'qualifiedIdentifier':
@@ -4658,6 +4660,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * statement translation and then removed from the output here.
 				 */
 				return null;
+			case WP_MySQL_Lexer::STRAIGHT_JOIN_SYMBOL:
+				// STRAIGHT_JOIN is an inner join that forces the join order in MySQL.
+				return 'JOIN';
 			default:
 				return $token->get_value();
 		}
@@ -4996,6 +5001,38 @@ class WP_MySQL_On_SQLite extends PDO {
 			return implode( ' ', $parts );
 		}
 
+		return $this->translate_sequence( $node->get_children() );
+	}
+
+	/**
+	 * Translate a MySQL SELECT option to SQLite.
+	 *
+	 * The optimizer hints have no effect on the result in SQLite, so they are
+	 * dropped. DISTINCTROW is a synonym for DISTINCT in MySQL.
+	 *
+	 * @param  WP_Parser_Node $node The "selectOption" AST node.
+	 * @return string|null         The translated value.
+	 */
+	private function translate_select_option( WP_Parser_Node $node ): ?string {
+		$token = $node->get_first_descendant_token();
+		if ( null !== $token ) {
+			switch ( $token->id ) {
+				case WP_MySQL_Lexer::DISTINCT_SYMBOL:
+				case WP_MySQL_Lexer::DISTINCTROW_SYMBOL:
+					if ( 'DISTINCTROW' === strtoupper( $token->get_value() ) ) {
+						return 'DISTINCT';
+					}
+					break;
+				case WP_MySQL_Lexer::HIGH_PRIORITY_SYMBOL:
+				case WP_MySQL_Lexer::STRAIGHT_JOIN_SYMBOL:
+				case WP_MySQL_Lexer::SQL_SMALL_RESULT_SYMBOL:
+				case WP_MySQL_Lexer::SQL_BIG_RESULT_SYMBOL:
+				case WP_MySQL_Lexer::SQL_BUFFER_RESULT_SYMBOL:
+				case WP_MySQL_Lexer::SQL_CACHE_SYMBOL:
+				case WP_MySQL_Lexer::SQL_NO_CACHE_SYMBOL:
+					return null;
+			}
+		}
 		return $this->translate_sequence( $node->get_children() );
 	}
 

@@ -621,6 +621,34 @@ QUERY;
 		);
 	}
 
+	public function testSelectModifiersAndStraightJoin(): void {
+		$this->assertQuery( 'CREATE TABLE q (id INT, `high_priority` INT)' );
+		$this->assertQuery( 'INSERT INTO q VALUES (1, 999)' );
+		$rows = $this->assertQuery( 'SELECT HIGH_PRIORITY id FROM q' );
+		$this->assertSame( '1', $rows[0]->id );
+
+		$rows = $this->assertQuery( 'SELECT DISTINCTROW id FROM q' );
+		$this->assertSame( '1', $rows[0]->id );
+
+		$this->assertQuery( 'CREATE TABLE q_dup (id INT)' );
+		$this->assertQuery( 'INSERT INTO q_dup VALUES (1), (1), (2)' );
+		$rows = $this->assertQuery( 'SELECT DISTINCTROW id FROM q_dup ORDER BY id' );
+		$this->assertSame( array( '1', '2' ), array_column( $rows, 'id' ) );
+
+		$rows = $this->assertQuery( 'SELECT SQL_NO_CACHE COUNT(*) AS n FROM q' );
+		$this->assertSame( '1', $rows[0]->n );
+
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, v INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1, 10), (2, 20)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (1)' );
+		$rows = $this->assertQuery( 'SELECT COUNT(*) AS n FROM a STRAIGHT_JOIN b ON b.id = a.id' );
+		$this->assertSame( '1', $rows[0]->n );
+		$rows = $this->assertQuery( 'SELECT COUNT(*) AS n FROM a STRAIGHT_JOIN b' );
+		$this->assertSame( '2', $rows[0]->n );
+		$this->assertQuery( 'DELETE a FROM a STRAIGHT_JOIN b ON b.id = a.id WHERE a.id = 99' );
+	}
+
 	public function testShowColumns() {
 		$this->assertQuery(
 			'
