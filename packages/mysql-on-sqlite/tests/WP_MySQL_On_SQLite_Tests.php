@@ -19266,4 +19266,34 @@ END;
 			'MySQL query not supported. Cause: GROUP_CONCAT() with DISTINCT and several expressions'
 		);
 	}
+
+	public function testLogicalOperatorSymbols(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, name VARCHAR(20))' );
+		$this->assertQuery( "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')" );
+
+		$result = $this->assertQuery( 'SELECT id FROM t WHERE id = 1 || id = 2 ORDER BY id' );
+		$this->assertSame( array( '1', '2' ), array_column( $result, 'id' ) );
+
+		$result = $this->assertQuery( "SELECT id FROM t WHERE id = 1 && name = 'a'" );
+		$this->assertSame( array( '1' ), array_column( $result, 'id' ) );
+
+		// "&&" binds tighter than "||", as in MySQL.
+		$result = $this->assertQuery( "SELECT id FROM t WHERE id = 3 || id = 1 && name = 'a' ORDER BY id" );
+		$this->assertSame( array( '1', '3' ), array_column( $result, 'id' ) );
+
+		// "||" is OR, not string concatenation.
+		$result = $this->assertQuery( "SELECT 'a' || 'b' AS result" );
+		$this->assertSame( '0', $result[0]->result );
+	}
+
+	public function testLogicalOperatorSymbolsWithPipesAsConcat(): void {
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+
+		// With PIPES_AS_CONCAT, "||" concatenates, while "&&" is still AND.
+		$result = $this->assertQuery( "SELECT ('a' || 'b') AS result" );
+		$this->assertSame( 'ab', $result[0]->result );
+
+		$result = $this->assertQuery( 'SELECT 1 && 0 AS result' );
+		$this->assertSame( '0', $result[0]->result );
+	}
 }
