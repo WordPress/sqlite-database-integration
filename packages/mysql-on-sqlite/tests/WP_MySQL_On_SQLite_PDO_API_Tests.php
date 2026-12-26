@@ -1064,25 +1064,74 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		$this->assertSame( array( '1' ), $this->driver->query( 'SELECT id FROM t' )->fetchAll( PDO::FETCH_COLUMN ) );
 	}
 
-	public function test_failed_commit_keeps_transaction_active(): void {
-		$this->driver->exec( 'CREATE TABLE p (id INT PRIMARY KEY)' );
-		$this->driver->exec( 'CREATE TABLE c (id INT PRIMARY KEY, p_id INT, FOREIGN KEY (p_id) REFERENCES p (id))' );
-		$this->driver->beginTransaction();
+	public function test_failed_commit_rolls_back_transaction(): void {
+		$this->fail_to_commit(
+			function () {
+				$this->driver->commit();
+			}
+		);
 
-		// Make the commit fail by deferring a foreign key check to it.
-		$this->driver->get_sqlite_pdo()->exec( 'PRAGMA defer_foreign_keys = ON' );
-		$this->driver->exec( 'INSERT INTO c VALUES (1, 1)' );
-		try {
-			$this->driver->commit();
-			$this->fail( 'An exception was expected, but none was thrown.' );
-		} catch ( PDOException $e ) {
-			$this->assertStringContainsString( 'FOREIGN KEY constraint failed', $e->getMessage() );
-		}
+		// Like in MySQL, the transaction is gone, and the next query autocommits.
+		$this->assertSame( 1, $this->driver->exec( 'INSERT INTO p VALUES (1)' ) );
+		$queries = array_column( $this->driver->get_last_sqlite_queries(), 'sql' );
+		$this->assertSame( 'BEGIN IMMEDIATE', $queries[0] );
+		$this->assertSame( 'COMMIT', end( $queries ) );
 
-		// Like PDO MySQL, the transaction is still active, so it can be rolled back.
+		$this->assertFalse( $this->driver->inTransaction() );
+		$this->assertSame( array(), $this->driver->query( 'SELECT id FROM c' )->fetchAll( PDO::FETCH_COLUMN ) );
+		$this->assertSame( array( '1' ), $this->driver->query( 'SELECT id FROM p' )->fetchAll( PDO::FETCH_COLUMN ) );
+	}
+
+	/**
+	 * @dataProvider data_commit_types
+	 */
+	public function test_failed_commit_can_be_followed_by_rollback( string $commit_type ): void {
+		$this->fail_to_commit(
+			function () use ( $commit_type ) {
+				'method' === $commit_type ? $this->driver->commit() : $this->driver->exec( 'COMMIT' );
+			}
+		);
+
+		// Like in PDO MySQL, the transaction is reported as active until the next
+		// successful operation, so that it's possible to call PDO::rollBack().
 		$this->assertTrue( $this->driver->inTransaction() );
 		$this->assertTrue( $this->driver->rollBack() );
+		$this->assertFalse( $this->driver->inTransaction() );
 		$this->assertSame( array(), $this->driver->query( 'SELECT id FROM c' )->fetchAll( PDO::FETCH_COLUMN ) );
+
+		// The connection can be used for a new transaction.
+		$this->assertTrue( $this->driver->beginTransaction() );
+		$this->driver->exec( 'INSERT INTO p VALUES (1)' );
+		$this->assertTrue( $this->driver->commit() );
+		$this->assertSame( array( '1' ), $this->driver->query( 'SELECT id FROM p' )->fetchAll( PDO::FETCH_COLUMN ) );
+	}
+
+	public function data_commit_types(): array {
+		return array(
+			'PDO::commit()'    => array( 'method' ),
+			'COMMIT statement' => array( 'statement' ),
+		);
+	}
+
+	public function test_failed_commit_releases_database_lock(): void {
+		$path = tempnam( sys_get_temp_dir(), 'sqlite-failed-commit-' );
+		try {
+			$this->driver = new WP_MySQL_On_SQLite( sprintf( 'mysql-on-sqlite:path=%s;dbname=wp;', $path ) );
+			$other_driver = new WP_MySQL_On_SQLite( sprintf( 'mysql-on-sqlite:path=%s;dbname=wp;', $path ) );
+			$other_driver->get_sqlite_pdo()->exec( 'PRAGMA busy_timeout = 0' );
+
+			$this->fail_to_commit(
+				function () {
+					$this->driver->commit();
+				}
+			);
+
+			$this->assertSame( 1, $other_driver->exec( 'INSERT INTO p VALUES (1)' ) );
+		} finally {
+			unset( $other_driver );
+			$this->driver = null;
+			$this->remove_database_files( $path );
+		}
 	}
 
 	public function test_rollback_no_active_transaction(): void {
@@ -1495,6 +1544,25 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 				2     => 'two',
 			),
 		);
+	}
+
+	/**
+	 * Start a transaction and make its commit fail.
+	 */
+	private function fail_to_commit( callable $commit ): void {
+		$this->driver->exec( 'CREATE TABLE p (id INT PRIMARY KEY)' );
+		$this->driver->exec( 'CREATE TABLE c (id INT PRIMARY KEY, p_id INT, FOREIGN KEY (p_id) REFERENCES p (id))' );
+		$this->driver->beginTransaction();
+
+		// Make the commit fail by deferring a foreign key check to it.
+		$this->driver->get_sqlite_pdo()->exec( 'PRAGMA defer_foreign_keys = ON' );
+		$this->driver->exec( 'INSERT INTO c VALUES (1, 1)' );
+		try {
+			$commit();
+			$this->fail( 'An exception was expected, but none was thrown.' );
+		} catch ( PDOException $e ) {
+			$this->assertStringContainsString( 'FOREIGN KEY constraint failed', $e->getMessage() );
+		}
 	}
 
 	private function remove_database_files( string $path ): void {

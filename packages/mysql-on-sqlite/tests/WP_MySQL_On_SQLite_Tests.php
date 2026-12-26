@@ -13249,9 +13249,9 @@ END;
 		);
 
 		// Like MySQL, the failed commit rolls back the transaction.
-		$this->assertFalse( $this->engine->inTransaction() );
 		$result = $this->assertQuery( 'SELECT id FROM c' );
 		$this->assertSame( array(), array_column( $result, 'id' ) );
+		$this->assertFalse( $this->engine->inTransaction() );
 
 		// The table lock is released, so UNLOCK TABLES doesn't commit a new transaction.
 		$this->assertQuery( 'BEGIN' );
@@ -13285,8 +13285,9 @@ END;
 			'SQLSTATE[23000]: Integrity constraint violation: 19 Rolled back'
 		);
 
-		// The transaction and its savepoints are gone.
-		$this->assertFalse( $this->engine->inTransaction() );
+		// The transaction and its savepoints are gone. Like in PDO MySQL, the transaction
+		// is reported as active until the next successful query.
+		$this->assertTrue( $this->engine->inTransaction() );
 		$this->assertQueryError(
 			'ROLLBACK TO SAVEPOINT sp1',
 			'SQLSTATE[42000]: Syntax error or access violation: 1305 SAVEPOINT sp1 does not exist'
@@ -13297,8 +13298,8 @@ END;
 			'INSERT INTO t VALUES (2)',
 			'SQLSTATE[23000]: Integrity constraint violation: 19 Rolled back'
 		);
-		$this->assertFalse( $this->engine->inTransaction() );
 		$this->assertQuery( 'INSERT INTO t VALUES (3)' );
+		$this->assertFalse( $this->engine->inTransaction() );
 		$result = $this->assertQuery( 'SELECT id FROM t' );
 		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
 	}
@@ -13316,7 +13317,6 @@ END;
 			'INSERT INTO t VALUES (2)',
 			'SQLSTATE[23000]: Integrity constraint violation: 19 Rolled back'
 		);
-		$this->assertFalse( $this->engine->inTransaction() );
 
 		// The table lock is released, so UNLOCK TABLES doesn't commit a new transaction.
 		$this->assertQuery( 'BEGIN' );

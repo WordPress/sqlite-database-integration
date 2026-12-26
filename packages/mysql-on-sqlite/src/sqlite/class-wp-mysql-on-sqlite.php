@@ -712,6 +712,17 @@ class WP_MySQL_On_SQLite extends PDO {
 	private $in_transaction = false;
 
 	/**
+	 * Whether a transaction was active after the last successful operation.
+	 *
+	 * This is the status that the "PDO::inTransaction()" method reports.
+	 *
+	 * @see self::inTransaction()
+	 *
+	 * @var bool
+	 */
+	private $reported_in_transaction = false;
+
+	/**
 	 * Names of active user savepoints, outermost first.
 	 *
 	 * MySQL replaces a savepoint with the same name, while SQLite only shadows it.
@@ -986,6 +997,8 @@ class WP_MySQL_On_SQLite extends PDO {
 		foreach ( $pdo_options as $attribute => $value ) {
 			$this->setAttribute( $attribute, $value );
 		}
+
+		$this->reported_in_transaction = $this->is_transaction_active();
 	}
 
 	/**
@@ -1214,6 +1227,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 			$this->error_code = '00000';
 			$this->error_info = array( '00000', null, null );
+
+			$this->reported_in_transaction = $this->is_transaction_active();
 			return $stmt;
 		} catch ( Throwable $e ) {
 			/*
@@ -1226,7 +1241,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			} catch ( Throwable $rollback_exception ) {
 				// Ignore rollback errors.
 			}
-			if ( ! $this->inTransaction() ) {
+			if ( ! $this->is_transaction_active() ) {
 				$this->table_lock_active = false;
 			}
 			if ( $e instanceof WP_SQLite_Information_Schema_Exception ) {
@@ -1391,6 +1406,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 		$this->flush();
 		$this->begin_user_transaction();
+		$this->reported_in_transaction = true;
 		return true;
 	}
 
@@ -1404,12 +1420,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			throw $this->new_driver_exception( 'There is no active transaction' );
 		}
 		$this->flush();
-
-		// Unlike a COMMIT statement, PDO::commit() doesn't roll back on failure,
-		// so the caller can still call PDO::rollBack(), as with PDO MySQL.
-		$this->connection->query( 'COMMIT' );
-		$this->in_transaction  = false;
-		$this->savepoint_names = array();
+		$this->commit_user_transaction();
+		$this->reported_in_transaction = false;
 		return true;
 	}
 
@@ -1424,25 +1436,23 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 		$this->flush();
 		$this->rollback_user_transaction();
+		$this->reported_in_transaction = false;
 		return true;
 	}
 
 	/**
 	 * PDO API: Check if a transaction is active.
 	 *
+	 * PDO MySQL reads the transaction status from the last successful server
+	 * reply. Error replies don't carry it, so when an error ends a transaction,
+	 * such as a failed commit, the transaction is reported as active until the
+	 * next successful operation. This allows calling PDO::rollBack() after
+	 * a failed PDO::commit().
+	 *
 	 * @return bool True if a transaction is active, false otherwise.
 	 */
 	public function inTransaction(): bool {
-		if ( PHP_VERSION_ID < 80400 ) {
-			/*
-			 * On PHP < 8.4, the "PDO::inTransaction()" method is not reliable.
-			 *
-			 * @see https://bugs.php.net/bug.php?id=81227
-			 * @see https://github.com/php/php-src/pull/14268
-			 */
-			return $this->in_transaction;
-		}
-		return $this->connection->get_pdo()->inTransaction();
+		return $this->reported_in_transaction;
 	}
 
 	/**
@@ -1570,6 +1580,28 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 			throw $e;
 		}
+	}
+
+	/**
+	 * Check if a transaction is currently active in SQLite.
+	 *
+	 * Unlike "inTransaction()", this reflects the real state of the connection.
+	 *
+	 * @access private
+	 *
+	 * @return bool True if a transaction is active, false otherwise.
+	 */
+	public function is_transaction_active(): bool {
+		if ( PHP_VERSION_ID < 80400 ) {
+			/*
+			 * On PHP < 8.4, the "PDO::inTransaction()" method is not reliable.
+			 *
+			 * @see https://bugs.php.net/bug.php?id=81227
+			 * @see https://github.com/php/php-src/pull/14268
+			 */
+			return $this->in_transaction;
+		}
+		return $this->connection->get_pdo()->inTransaction();
 	}
 
 	/**
@@ -2066,7 +2098,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		$wrapper_transaction_type = $this->wrapper_transaction_type;
-		if ( $this->inTransaction() ) {
+		if ( $this->is_transaction_active() ) {
 			$savepoint_name           = $this->get_internal_savepoint_name( 'wrapper' );
 			$stmt                     = $this->connection->prepare( sprintf( 'SAVEPOINT %s', $savepoint_name ) );
 			$wrapper_transaction_type = 'savepoint';
@@ -2140,7 +2172,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	private function begin_user_transaction(): void {
 		// MySQL implicitly commits previous transaction when starting a new one.
-		if ( $this->inTransaction() ) {
+		if ( $this->is_transaction_active() ) {
 			$this->commit_user_transaction();
 		}
 
@@ -2166,7 +2198,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	private function commit_user_transaction(): void {
 		// MySQL doesn't throw an error if there is no active transaction.
-		if ( ! $this->inTransaction() ) {
+		if ( ! $this->is_transaction_active() ) {
 			return;
 		}
 		try {
@@ -2190,7 +2222,7 @@ class WP_MySQL_On_SQLite extends PDO {
 	private function rollback_user_transaction(): void {
 		try {
 			// MySQL doesn't throw an error if there is no active transaction.
-			if ( $this->inTransaction() ) {
+			if ( $this->is_transaction_active() ) {
 				$this->connection->query( 'ROLLBACK' );
 			}
 		} finally {
@@ -2251,7 +2283,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( WP_MySQL_Lexer::SAVEPOINT_SYMBOL === $token->id ) {
 					// In MySQL with autocommit enabled, a standalone savepoint is discarded
 					// immediately without starting a transaction.
-					if ( ! $this->inTransaction() ) {
+					if ( ! $this->is_transaction_active() ) {
 						return;
 					}
 					$this->execute_sqlite_query( sprintf( 'SAVEPOINT %s', $savepoint_name ) );
@@ -2333,7 +2365,7 @@ class WP_MySQL_On_SQLite extends PDO {
 					)
 				) {
 					// Commit the transaction when created by the LOCK statement.
-					if ( $this->table_lock_active && $this->inTransaction() ) {
+					if ( $this->table_lock_active && $this->is_transaction_active() ) {
 						$this->commit_user_transaction();
 						$this->table_lock_active = false;
 					}

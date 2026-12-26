@@ -106,7 +106,7 @@ class WP_SQLite_Configurator {
 		} catch ( Throwable $e ) {
 			// Roll back only the transaction started here, unless a failed
 			// MySQL query already rolled it back in the driver.
-			if ( $transaction_started && $this->driver->inTransaction() ) {
+			if ( $transaction_started && $this->driver->is_transaction_active() ) {
 				$this->driver->execute_sqlite_query( 'ROLLBACK' );
 			}
 			throw $e;
@@ -287,7 +287,7 @@ class WP_SQLite_Configurator {
 	 * This is a workaround for PHP < 8.4, where PDO::inTransaction() doesn't
 	 * reflect transaction state started via a query, such as "BEGIN EXCLUSIVE".
 	 *
-	 * @see WP_MySQL_On_SQLite::inTransaction()
+	 * @see WP_MySQL_On_SQLite::is_transaction_active()
 	 *
 	 * @param bool $in_transaction Whether the driver is in a transaction.
 	 */
