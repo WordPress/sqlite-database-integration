@@ -5510,7 +5510,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
 			case 'CONCAT':
-				return '(' . implode( ' || ', $args ) . ')';
+				return '((' . implode( ') || (', $args ) . '))';
 			case 'FOUND_ROWS':
 				$found_rows = $this->found_rows;
 				if ( is_int( $found_rows ) ) {
@@ -5927,11 +5927,11 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * When the select item has no explicit alias, we need to ensure that the
 		 * returned column name is equivalent to what MySQL infers from the input.
 		 *
-		 * For example, if we translate "CONCAT('a', 'b')" to "('a' || 'b')", we
+		 * For example, if we translate "CONCAT('a', 'b')" to "(('a') || ('b'))", we
 		 * need to use the original "CONCAT('a', 'b')" string as the column name.
 		 * To achieve this, the select item will be translated as follows:
 		 *
-		 *   SELECT CONCAT('a', 'b') -> SELECT ('a' || 'b') AS `CONCAT('a', 'b')`
+		 *   SELECT CONCAT('a', 'b') -> SELECT (('a') || ('b')) AS `CONCAT('a', 'b')`
 		 */
 		$raw_alias = substr( $this->last_mysql_query, $node->get_start(), $node->get_length() );
 		$alias     = $this->quote_sqlite_identifier( $raw_alias );

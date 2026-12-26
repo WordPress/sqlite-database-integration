@@ -9101,6 +9101,44 @@ QUERY
 		$this->assertQuery( 'DELETE FROM _dates WHERE option_value = CURRENT_TIMESTAMP()' );
 	}
 
+	/**
+	 * @dataProvider data_concat_expressions
+	 */
+	public function testConcatWithExpressions( string $expression, ?string $expected ): void {
+		$this->assertQuery( 'CREATE TABLE t (n INT, s VARCHAR(20), z VARCHAR(20))' );
+		$this->assertQuery( "INSERT INTO t VALUES (5, 'ab', NULL)" );
+
+		$result = $this->assertQuery( "SELECT $expression AS result FROM t" );
+		$this->assertSame( $expected, $result[0]->result );
+	}
+
+	public function testConcatWithExpressionInDefaultValue(): void {
+		$this->assertQuery( "CREATE TABLE t (id INT, s VARCHAR(20) DEFAULT (CONCAT('a', 1 + 1)))" );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+
+		$result = $this->assertQuery( 'SELECT s FROM t' );
+		$this->assertSame( 'a2', $result[0]->s );
+	}
+
+	public function data_concat_expressions(): array {
+		// The expected values come from MySQL 8.4.
+		return array(
+			'addition'         => array( "CONCAT('a', 1 + 1)", 'a2' ),
+			'first argument'   => array( "CONCAT(n * 2, 'a')", '10a' ),
+			'middle argument'  => array( "CONCAT('a', n - 1, 'b')", 'a4b' ),
+			'modulo'           => array( "CONCAT('a', 7 % 4)", 'a3' ),
+			'bitwise operator' => array( "CONCAT('a', 6 & 3)", 'a2' ),
+			'comparison'       => array( "CONCAT('a', n > 5, 'b')", 'a0b' ),
+			'LIKE'             => array( "CONCAT('a', s LIKE 'a%')", 'a1' ),
+			'IN'               => array( "CONCAT('a', n IN (5, 6))", 'a1' ),
+			'BETWEEN'          => array( "CONCAT('a', n BETWEEN 1 AND 9)", 'a1' ),
+			'IS NULL'          => array( "CONCAT('a', z IS NULL)", 'a1' ),
+			'logical operator' => array( "CONCAT('a', 1 AND 0)", 'a0' ),
+			'nested CONCAT()'  => array( "CONCAT('a', CONCAT('b', n + 1), 'c')", 'ab6c' ),
+			'NULL operand'     => array( "CONCAT('a', 1 + z)", null ),
+		);
+	}
+
 	public function testDatabaseFunction(): void {
 		$this->assertQuery( "SELECT DATABASE(), CONCAT('test-', (SELECT DATABASE()))" );
 		$this->assertEquals(
@@ -19093,7 +19131,7 @@ END;
 			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' YEAR') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' YEAR') END",
 			$result[2]['dflt_value']
 		);
-		$this->assertSame( "('a' || 'b')", $result[3]['dflt_value'] );
+		$this->assertSame( "(('a') || ('b'))", $result[3]['dflt_value'] );
 	}
 
 	public function testReverseFunction(): void {
