@@ -1755,7 +1755,8 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	 * @return string|null                       The date or datetime, or NULL for invalid and out-of-range values.
 	 */
 	public function _helper_add_date_interval( $date, $value, $multiplier, $unit ) {
-		$pattern = '/^(\d{4})-(\d\d)-(\d\d)(?:[ T]+([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.\d+)?)?\s*(Z|[+-]\d\d:\d\d)?)?\s*$/i';
+		// MySQL supports time zone offsets from -13:59 to +14:00.
+		$pattern = '/^(\d{4})-(\d\d)-(\d\d)(?:[ T]+([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.\d+)?)?\s*(Z|[+-](?:0\d|1[0-3]):[0-5]\d|\+14:00)?)?[\sT]*$/i';
 		if ( null === $date || null === $value || ! preg_match( $pattern, $date, $matches ) ) {
 			return null;
 		}
