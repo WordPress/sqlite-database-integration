@@ -5395,8 +5395,9 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @throws WP_MySQL_On_SQLite_Exception When the translation fails.
 	 */
 	private function translate_interval_arithmetic( string $expr, array $intervals ): string {
-		$modifiers  = array();
-		$date_units = true;
+		$modifiers   = array();
+		$date_units  = true;
+		$uses_helper = false;
 		foreach ( $intervals as list( $subtract, $value, $interval ) ) {
 			// Token IDs also cover unit synonyms, e.g., SQL_TSI_HOUR.
 			$unit_token = $interval->get_first_descendant_token();
@@ -5408,22 +5409,26 @@ class WP_MySQL_On_SQLite extends PDO {
 
 			list( $unit, $multiplier ) = self::INTERVAL_UNIT_MAP[ $unit_token->id ];
 
-			$value_sql = sprintf( '(%s)', $this->translate( $value ) );
-			if ( 1 !== $multiplier ) {
-				$value_sql = sprintf( '(%s * %d)', $value_sql, $multiplier );
-			}
-			if ( $subtract ) {
-				$value_sql = '-' . $value_sql;
-			}
+			$value_sql  = sprintf( '%s(%s)', $subtract ? '-' : '', $this->translate( $value ) );
 			$date_units = $date_units && in_array( $unit, array( 'DAY', 'MONTH', 'YEAR' ), true );
-			if ( 'MONTH' === $unit || 'YEAR' === $unit ) {
+
+			/*
+			 * After the first month or year, use the helper function for days as well.
+			 * It uses the expression only once, so long chains don't grow exponentially.
+			 */
+			$uses_helper = $uses_helper || 'MONTH' === $unit || 'YEAR' === $unit;
+			if ( $uses_helper && in_array( $unit, array( 'DAY', 'MONTH', 'YEAR' ), true ) ) {
 				// Apply the preceding modifiers first. The intervals are ordered.
 				$expr      = $this->apply_date_modifiers( $expr, $modifiers, $date_units );
 				$modifiers = array();
-				$expr      = sprintf( '_helper_add_months(%s, %s, %d)', $expr, $value_sql, 'YEAR' === $unit ? 12 : 1 );
-			} else {
-				$modifiers[] = sprintf( "%s || ' %s'", $value_sql, $unit );
+				$expr      = sprintf( "_helper_add_date_interval(%s, %s, %d, '%s')", $expr, $value_sql, $multiplier, $unit );
+				continue;
 			}
+
+			if ( 1 !== $multiplier ) {
+				$value_sql = sprintf( '(%s * %d)', $value_sql, $multiplier );
+			}
+			$modifiers[] = sprintf( "%s || ' %s'", $value_sql, $unit );
 		}
 		return $this->apply_date_modifiers( $expr, $modifiers, $date_units );
 	}

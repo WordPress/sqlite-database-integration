@@ -3495,33 +3495,43 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 	 *
 	 * @dataProvider getMonthEndIntervals
 	 */
-	public function testIntervalArithmeticAtMonthEnd( string $expression, string $expected ) {
+	public function testIntervalArithmeticAtMonthEnd( string $expression, ?string $expected ) {
 		$result = $this->assertQuery( "SELECT $expression AS output" );
 		$this->assertSame( $expected, $result[0]->output );
 	}
 
 	public function getMonthEndIntervals(): array {
 		return array(
-			'add a month in a leap year'     => array( "DATE_ADD('2024-01-31', INTERVAL 1 MONTH)", '2024-02-29' ),
-			'add a month in a common year'   => array( "DATE_ADD('2023-01-31', INTERVAL 1 MONTH)", '2023-02-28' ),
-			'keep the time'                  => array( "DATE_ADD('2023-01-31 08:09:10', INTERVAL 1 MONTH)", '2023-02-28 08:09:10' ),
-			'add a year to a leap day'       => array( "DATE_ADD('2024-02-29', INTERVAL 1 YEAR)", '2025-02-28' ),
-			'add 4 years to a leap day'      => array( "DATE_ADD('2024-02-29', INTERVAL 4 YEAR)", '2028-02-29' ),
-			'add a year in a century'        => array( "DATE_ADD('2096-02-29', INTERVAL 4 YEAR)", '2100-02-28' ),
-			'add a quarter'                  => array( "DATE_ADD('2023-11-30', INTERVAL 1 QUARTER)", '2024-02-29' ),
-			'subtract a month'               => array( "DATE_SUB('2024-03-31', INTERVAL 1 MONTH)", '2024-02-29' ),
-			'subtract a negative month'      => array( "DATE_SUB('2024-05-31', INTERVAL -1 MONTH)", '2024-06-30' ),
-			'use an operator'                => array( "'2024-10-31' - INTERVAL 1 MONTH", '2024-09-30' ),
-			'day exists in the target month' => array( "DATE_ADD('2024-01-29', INTERVAL 1 MONTH)", '2024-02-29' ),
-			'last day of a shorter month'    => array( "DATE_ADD('2024-02-29', INTERVAL 1 MONTH)", '2024-03-29' ),
-			'each interval is adjusted'      => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 MONTH", '2024-03-29' ),
-			'months, then days'              => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 DAY", '2024-03-01' ),
-			'days, then months'              => array( "'2024-01-30' + INTERVAL 1 DAY + INTERVAL 1 MONTH", '2024-02-29' ),
-			'a chain of months'              => array( "'2024-01-31'" . str_repeat( ' + INTERVAL 1 MONTH', 12 ), '2025-01-29' ),
-			'nested calls'                   => array( str_repeat( 'DATE_ADD(', 8 ) . "'2024-01-31'" . str_repeat( ', INTERVAL 1 MONTH)', 8 ), '2024-09-29' ),
-			'a fractional month'             => array( "DATE_ADD('2024-01-31', INTERVAL 1.5 MONTH)", '2024-03-31' ),
-			'before the first year'          => array( "DATE_SUB('0001-01-31', INTERVAL 12 MONTH)", '0000-01-31' ),
-			'months, then hours'             => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 HOUR", '2024-02-29 01:00:00' ),
+			'add a month in a leap year'      => array( "DATE_ADD('2024-01-31', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'add a month in a common year'    => array( "DATE_ADD('2023-01-31', INTERVAL 1 MONTH)", '2023-02-28' ),
+			'keep the time'                   => array( "DATE_ADD('2023-01-31 08:09:10', INTERVAL 1 MONTH)", '2023-02-28 08:09:10' ),
+			'add a year to a leap day'        => array( "DATE_ADD('2024-02-29', INTERVAL 1 YEAR)", '2025-02-28' ),
+			'add 4 years to a leap day'       => array( "DATE_ADD('2024-02-29', INTERVAL 4 YEAR)", '2028-02-29' ),
+			'add a year in a century'         => array( "DATE_ADD('2096-02-29', INTERVAL 4 YEAR)", '2100-02-28' ),
+			'add a quarter'                   => array( "DATE_ADD('2023-11-30', INTERVAL 1 QUARTER)", '2024-02-29' ),
+			'subtract a month'                => array( "DATE_SUB('2024-03-31', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'subtract a negative month'       => array( "DATE_SUB('2024-05-31', INTERVAL -1 MONTH)", '2024-06-30' ),
+			'use an operator'                 => array( "'2024-10-31' - INTERVAL 1 MONTH", '2024-09-30' ),
+			'day exists in the target month'  => array( "DATE_ADD('2024-01-29', INTERVAL 1 MONTH)", '2024-02-29' ),
+			'last day of a shorter month'     => array( "DATE_ADD('2024-02-29', INTERVAL 1 MONTH)", '2024-03-29' ),
+			'each interval is adjusted'       => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 MONTH", '2024-03-29' ),
+			'months, then days'               => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 DAY", '2024-03-01' ),
+			'days, then months'               => array( "'2024-01-30' + INTERVAL 1 DAY + INTERVAL 1 MONTH", '2024-02-29' ),
+			'a chain of months'               => array( "'2024-01-31'" . str_repeat( ' + INTERVAL 1 MONTH', 12 ), '2025-01-29' ),
+			'nested calls'                    => array( str_repeat( 'DATE_ADD(', 8 ) . "'2024-01-31'" . str_repeat( ', INTERVAL 1 MONTH)', 8 ), '2024-09-29' ),
+			'a fractional month'              => array( "DATE_ADD('2024-01-31', INTERVAL 1.5 MONTH)", '2024-03-31' ),
+			'before the first year'           => array( "DATE_SUB('0001-01-31', INTERVAL 12 MONTH)", '0000-01-31' ),
+			'alternating months and days'     => array( "'2024-01-31'" . str_repeat( ' + INTERVAL 1 MONTH + INTERVAL 1 DAY', 12 ), '2025-02-12' ),
+			'months, then weeks'              => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 WEEK", '2024-03-07' ),
+			'a fractional quarter'            => array( "DATE_ADD('2024-01-31', INTERVAL 1.5 QUARTER)", '2024-07-31' ),
+			'a trailing space'                => array( "DATE_ADD('2024-01-15 ', INTERVAL 1 MONTH)", '2024-02-15' ),
+			'a time zone offset'              => array( "DATE_ADD('2024-01-15 08:00:00+02:00', INTERVAL 1 MONTH)", '2024-02-15 06:00:00' ),
+			'an offset at the end of a month' => array( "DATE_ADD('2024-02-01 01:00:00+02:00', INTERVAL 1 MONTH)", '2024-02-29 23:00:00' ),
+			'the year 0'                      => array( "DATE_ADD('0000-01-15', INTERVAL 1 MONTH)", '0000-02-15' ),
+			'an invalid day'                  => array( "DATE_ADD('2023-02-29', INTERVAL 1 MONTH)", null ),
+			'an invalid hour'                 => array( "DATE_ADD('2024-01-15 24:00:00', INTERVAL 1 MONTH)", null ),
+			'out of range'                    => array( "DATE_ADD('9999-12-31', INTERVAL 1 MONTH)", null ),
+			'months, then hours'              => array( "'2024-01-31' + INTERVAL 1 MONTH + INTERVAL 1 HOUR", '2024-02-29 01:00:00' ),
 		);
 	}
 
