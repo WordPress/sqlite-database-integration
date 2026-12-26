@@ -7377,16 +7377,24 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Check if table references use an outer join, a natural join, or USING.
 	 *
-	 * @param  WP_Parser_Node $node The "tableReferenceList" AST node.
+	 * Joins inside subqueries, such as derived tables, are not considered.
+	 *
+	 * @param  WP_Parser_Node $node The "tableReferenceList" AST node, or a node inside it.
 	 * @return bool                 Whether any of these joins is used.
 	 */
 	private function has_outer_natural_or_using_join( WP_Parser_Node $node ): bool {
-		foreach ( $node->get_descendant_nodes( 'joinedTable' ) as $joined_table ) {
-			if (
-				$joined_table->has_child_node( 'outerJoinType' )
-				|| $joined_table->has_child_node( 'naturalJoinType' )
-				|| $joined_table->has_child_token( WP_MySQL_Lexer::USING_SYMBOL )
-			) {
+		if (
+			'joinedTable' === $node->rule_name
+			&& (
+				$node->has_child_node( 'outerJoinType' )
+				|| $node->has_child_node( 'naturalJoinType' )
+				|| $node->has_child_token( WP_MySQL_Lexer::USING_SYMBOL )
+			)
+		) {
+			return true;
+		}
+		foreach ( $node->get_child_nodes() as $child ) {
+			if ( 'subquery' !== $child->rule_name && $this->has_outer_natural_or_using_join( $child ) ) {
 				return true;
 			}
 		}

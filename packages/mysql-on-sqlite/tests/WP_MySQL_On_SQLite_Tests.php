@@ -14106,6 +14106,24 @@ END;
 		$this->assertEquals( array( 10, 0, 0, 4 ), array_column( $result, 'n' ) );
 	}
 
+	public function testUpdateWithLeftJoinInDerivedTable(): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped( sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version ) );
+		}
+
+		// The columns hide all the names of the ROWID, but an inner join doesn't need it.
+		$this->assertQuery( 'CREATE TABLE t (id INT, v INT, rowid INT, _rowid_ INT, oid INT)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT)' );
+		$this->assertQuery( 'INSERT INTO t (id, v) VALUES (1, 10), (2, 20)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1)' );
+
+		$this->assertQuery( 'UPDATE t JOIN (SELECT a.id FROM a LEFT JOIN b ON a.id = b.id) d ON t.id = d.id SET t.v = d.id' );
+		$result = $this->assertQuery( 'SELECT v FROM t ORDER BY id' );
+		$this->assertEquals( array( 1, 20 ), array_column( $result, 'v' ) );
+	}
+
 	public function testOnUpdateCurrentTimestampWithLeftJoin(): void {
 		$sqlite_version = $this->engine->get_sqlite_version();
 		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
