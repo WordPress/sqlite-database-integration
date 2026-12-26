@@ -19266,4 +19266,17 @@ END;
 			'MySQL query not supported. Cause: GROUP_CONCAT() with DISTINCT and several expressions'
 		);
 	}
+
+	public function testAutoIncrementAsColumnName(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n INT)' );
+		$this->assertQuery( 'INSERT INTO t (n) VALUES (1), (2), (3)' );
+		$result = $this->assertQuery( "SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't'" );
+		$this->assertEquals( array( (object) array( 'AUTO_INCREMENT' => 4 ) ), $result );
+
+		$this->assertQuery( 'CREATE TABLE c (auto_increment INT)' );
+		$this->assertQuery( 'INSERT INTO c (auto_increment) VALUES (1)' );
+		$this->assertQuery( 'UPDATE c SET auto_increment = auto_increment + 1' );
+		$result = $this->assertQuery( 'SELECT auto_increment FROM c' );
+		$this->assertEquals( array( (object) array( 'auto_increment' => 2 ) ), $result );
+	}
 }
