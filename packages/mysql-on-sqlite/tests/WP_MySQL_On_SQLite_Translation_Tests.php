@@ -99,6 +99,63 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		);
 	}
 
+	public function testSelectModifiersAndStraightJoin(): void {
+		$this->assertQuery(
+			'SELECT DISTINCT `c` FROM `t`',
+			'SELECT DISTINCTROW c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT HIGH_PRIORITY c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT STRAIGHT_JOIN c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT SQL_SMALL_RESULT c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT SQL_BIG_RESULT c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT SQL_BUFFER_RESULT c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t`',
+			'SELECT SQL_NO_CACHE c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT COUNT ( * ) AS `COUNT(*)` FROM `t`',
+			'SELECT SQL_NO_CACHE COUNT(*) FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT DISTINCT `c` FROM `t`',
+			'SELECT DISTINCTROW SQL_NO_CACHE c FROM t'
+		);
+
+		$this->assertQuery(
+			'SELECT `t1`.`c` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id`',
+			'SELECT t1.c FROM t1 STRAIGHT_JOIN t2 ON t2.id = t1.id'
+		);
+
+		$this->assertQuery(
+			'SELECT `t1`.`c` FROM `t1` JOIN `t2`',
+			'SELECT t1.c FROM t1 STRAIGHT_JOIN t2'
+		);
+	}
+
 	public function testConvert(): void {
 		// CONVERT(expr, type) → CAST(expr AS type)
 		$this->assertQuery(
