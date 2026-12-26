@@ -4658,6 +4658,16 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * statement translation and then removed from the output here.
 				 */
 				return null;
+			case WP_MySQL_Lexer::LOGICAL_AND_OPERATOR:
+				// MySQL's "&&" is a synonym for AND.
+				return 'AND';
+			case WP_MySQL_Lexer::LOGICAL_OR_OPERATOR:
+				/*
+				 * MySQL's "||" is a synonym for OR unless PIPES_AS_CONCAT is
+				 * active. In that mode, the lexer emits CONCAT_PIPES_SYMBOL
+				 * instead, whose SQLite translation is the same "||".
+				 */
+				return 'OR';
 			default:
 				return $token->get_value();
 		}
