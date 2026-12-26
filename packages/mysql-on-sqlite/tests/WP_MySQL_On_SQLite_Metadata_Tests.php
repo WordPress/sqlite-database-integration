@@ -1285,6 +1285,87 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 		);
 	}
 
+	public function testShowColumnsImplicitPrimaryKeyFromUniqueNotNullIndex(): void {
+		$get_column_keys = function ( string $table_name ): array {
+			$columns = $this->assertQuery(
+				"SELECT column_name, column_key FROM information_schema.columns WHERE table_name = '$table_name' ORDER BY ordinal_position"
+			);
+			$keys    = array();
+			foreach ( $columns as $column ) {
+				$keys[ $column->COLUMN_NAME ] = $column->COLUMN_KEY;
+			}
+			return $keys;
+		};
+
+		// A UNIQUE NOT NULL index acts as the primary key when there is no PRIMARY KEY.
+		$this->assertQuery( 'CREATE TABLE t1 (code VARCHAR(20) NOT NULL, label VARCHAR(20), UNIQUE KEY code (code))' );
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			$get_column_keys( 't1' )
+		);
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			array_column( $this->assertQuery( 'SHOW COLUMNS FROM t1' ), 'Key', 'Field' )
+		);
+
+		// An inline UNIQUE NOT NULL column also becomes the primary key.
+		$this->assertQuery( 'CREATE TABLE t2 (code INT NOT NULL UNIQUE, label INT)' );
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			$get_column_keys( 't2' )
+		);
+
+		// All columns of a composite UNIQUE NOT NULL index become PRI.
+		$this->assertQuery( 'CREATE TABLE t3 (a INT NOT NULL, b INT NOT NULL, c INT, UNIQUE KEY u (a, b))' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'PRI',
+				'c' => '',
+			),
+			$get_column_keys( 't3' )
+		);
+
+		// The first UNIQUE NOT NULL index in definition order wins.
+		$this->assertQuery( 'CREATE TABLE t4 (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY zz (a), UNIQUE KEY aa (b))' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'UNI',
+			),
+			$get_column_keys( 't4' )
+		);
+
+		// A nullable UNIQUE index is not eligible, but a later NOT NULL one is.
+		$this->assertQuery( 'CREATE TABLE t5 (a INT UNIQUE, b INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'a' => 'UNI',
+				'b' => 'PRI',
+			),
+			$get_column_keys( 't5' )
+		);
+
+		// An explicit PRIMARY KEY takes precedence and other unique indexes stay UNI.
+		$this->assertQuery( 'CREATE TABLE t6 (id INT PRIMARY KEY, code INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'id'   => 'PRI',
+				'code' => 'UNI',
+			),
+			$get_column_keys( 't6' )
+		);
+	}
+
 	private function assertTableEmpty( $table_name, $empty_var ) {
 
 		$this->assertQuery(

@@ -579,7 +579,8 @@ class WP_SQLite_Information_Schema_Builder {
 		}
 
 		// 2. Columns.
-		$column_position = 1;
+		$column_position            = 1;
+		$has_inline_unique_not_null = false;
 		foreach ( $node->get_descendant_nodes( 'columnDefinition' ) as $column_node ) {
 			$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
 
@@ -635,6 +636,9 @@ class WP_SQLite_Information_Schema_Builder {
 					$this->get_table_name( $table_is_temporary, 'statistics' ),
 					$index_data
 				);
+				if ( 'PRIMARY' !== $index_data['index_name'] && '' === $index_data['nullable'] ) {
+					$has_inline_unique_not_null = true;
+				}
 			}
 			if ( null !== $constraint_data ) {
 				$this->insert_values(
@@ -667,6 +671,15 @@ class WP_SQLite_Information_Schema_Builder {
 		// 3. Constraints and indexes.
 		foreach ( $node->get_descendant_nodes( 'tableConstraintDef' ) as $constraint_node ) {
 			$this->record_add_constraint_or_index( $table_is_temporary, $table_name, $constraint_node );
+		}
+
+		/**
+		 * Recompute column keys when an inline UNIQUE index on NOT NULL
+		 * columns can act as the primary key. Otherwise, the initial column
+		 * keys from the column definitions are already correct.
+		 */
+		if ( $has_inline_unique_not_null ) {
+			$this->sync_column_key_info( $table_is_temporary, $table_name );
 		}
 	}
 
@@ -2119,7 +2132,9 @@ class WP_SQLite_Information_Schema_Builder {
 	 * in the "COLUMN_KEY" and "IS_NULLABLE" columns of the "COLUMNS" table.
 	 *
 	 *   A) COLUMN_KEY (priority from 1 to 4):
-	 *     1. "PRI": Column is any component of a PRIMARY KEY.
+	 *     1. "PRI": Column is any component of a PRIMARY KEY. When a table
+	 *        has no PRIMARY KEY, MySQL uses the first UNIQUE index whose
+	 *        columns are all NOT NULL as the primary key.
 	 *     2. "UNI": Column is the first column of a UNIQUE KEY.
 	 *     3. "MUL": Column is the first column of a non-unique index.
 	 *     4. "":    Column is not indexed.
@@ -2133,19 +2148,20 @@ class WP_SQLite_Information_Schema_Builder {
 		// @TODO: Consider listing only affected columns.
 		$columns_table_name    = $this->get_table_name( $table_is_temporary, 'columns' );
 		$statistics_table_name = $this->get_table_name( $table_is_temporary, 'statistics' );
+		$primary_index_name    = $this->get_primary_index_name( $table_is_temporary, $table_name );
 		$this->connection->query(
 			'
 				UPDATE ' . $this->connection->quote_identifier( $columns_table_name ) . " AS c
 				SET (column_key, is_nullable) = (
 					SELECT
 						CASE
-							WHEN MAX(s.index_name = 'PRIMARY') THEN 'PRI'
+							WHEN MAX(s.index_name = ?) THEN 'PRI'
 							WHEN MAX(s.non_unique = 0 AND s.seq_in_index = 1) THEN 'UNI'
 							WHEN MAX(s.seq_in_index = 1) THEN 'MUL'
 							ELSE ''
 						END,
 						CASE
-							WHEN MAX(s.index_name = 'PRIMARY') THEN 'NO'
+							WHEN MAX(s.index_name = ?) THEN 'NO'
 							ELSE c.is_nullable
 						END
 					FROM " . $this->connection->quote_identifier( $statistics_table_name ) . ' AS s
@@ -2156,8 +2172,43 @@ class WP_SQLite_Information_Schema_Builder {
 			    WHERE c.table_schema = ?
 			    AND c.table_name = ?
 			',
-			array( self::SAVED_DATABASE_NAME, $table_name )
+			array( $primary_index_name, $primary_index_name, self::SAVED_DATABASE_NAME, $table_name )
 		);
+	}
+
+	/**
+	 * Get the index that MySQL reports as the primary key for a table.
+	 *
+	 * An explicit PRIMARY index always wins. Without one, MySQL treats the
+	 * first UNIQUE index whose columns are all NOT NULL as the primary key.
+	 * Unique indexes with a nullable column are not eligible.
+	 *
+	 * @param  bool   $table_is_temporary Whether the table is temporary.
+	 * @param  string $table_name         The table name.
+	 * @return string                     The index name, or an empty string when there is no primary key.
+	 */
+	private function get_primary_index_name( bool $table_is_temporary, string $table_name ): string {
+		$statistics_table_name = $this->get_table_name( $table_is_temporary, 'statistics' );
+		return (string) $this->connection->query(
+			'
+				SELECT s.index_name
+				FROM ' . $this->connection->quote_identifier( $statistics_table_name ) . ' AS s
+				WHERE s.table_schema = ?
+				AND s.table_name = ?
+				AND s.non_unique = 0
+				GROUP BY s.index_name
+				HAVING SUM(
+					CASE
+						WHEN s.index_name = \'PRIMARY\' THEN 0
+						WHEN s.column_name IS NULL OR s.nullable = \'YES\' THEN 1
+						ELSE 0
+					END
+				) = 0
+				ORDER BY s.index_name = \'PRIMARY\' DESC, MIN(s.rowid)
+				LIMIT 1
+			',
+			array( self::SAVED_DATABASE_NAME, $table_name )
+		)->fetchColumn();
 	}
 
 	/**
