@@ -2332,6 +2332,187 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * @dataProvider data_show_create_table_collations
+	 */
+	public function testShowCreateTableWithCollations( string $table_definition, array $expected_columns, string $expected_collation ): void {
+		$this->assertQuery( "CREATE TABLE t $table_definition" );
+		$this->assertQuery( 'SHOW CREATE TABLE t' );
+		$create_table = $this->last_result[0]->{'Create Table'};
+		$this->assertSame(
+			"CREATE TABLE `t` (\n  " . implode( ",\n  ", $expected_columns ) . "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=$expected_collation",
+			$create_table
+		);
+
+		// The output creates the same table.
+		$columns_query = "SELECT * FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position";
+		$columns       = $this->assertQuery( $columns_query );
+		$this->assertQuery( 'DROP TABLE t' );
+		$this->assertQuery( $create_table );
+		$this->assertEquals( $columns, $this->assertQuery( $columns_query ) );
+		$this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertSame( $create_table, $this->last_result[0]->{'Create Table'} );
+	}
+
+	public static function data_show_create_table_collations(): array {
+		return array(
+			'column collation'                   => array(
+				'(id INT, a VARCHAR(10) COLLATE utf8mb4_bin, b VARCHAR(10))',
+				array( '`id` int DEFAULT NULL', '`a` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL', '`b` varchar(10) DEFAULT NULL' ),
+				'utf8mb4_0900_ai_ci',
+			),
+			'table collation'                    => array(
+				'(a VARCHAR(10) NOT NULL, b INT) COLLATE=utf8mb4_bin',
+				array( '`a` varchar(10) NOT NULL', '`b` int DEFAULT NULL' ),
+				'utf8mb4_bin',
+			),
+			'column and table collations'        => array(
+				"(a ENUM('x', 'y') COLLATE utf8mb4_bin NOT NULL DEFAULT 'x' COMMENT 'c', b VARCHAR(10)) CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+				array( "`a` enum('x','y') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'x' COMMENT 'c'", '`b` varchar(10) DEFAULT NULL' ),
+				'utf8mb4_unicode_ci',
+			),
+			'column with the default collation'  => array(
+				'(a VARCHAR(10) COLLATE utf8mb4_0900_ai_ci) COLLATE=utf8mb4_bin',
+				array( '`a` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL' ),
+				'utf8mb4_bin',
+			),
+			'column charset without a collation' => array(
+				'(a VARCHAR(10) CHARACTER SET latin1, b VARCHAR(10) CHARACTER SET utf8mb4) COLLATE=utf8mb4_bin',
+				array( '`a` varchar(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL', '`b` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL' ),
+				'utf8mb4_bin',
+			),
+			'BINARY attribute'                   => array(
+				'(a VARCHAR(10) BINARY, b VARCHAR(10) CHARACTER SET latin1 BINARY) COLLATE=utf8mb4_unicode_ci',
+				array( '`a` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL', '`b` varchar(10) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL' ),
+				'utf8mb4_unicode_ci',
+			),
+			'charset in a default expression'    => array(
+				"(a VARCHAR(10) DEFAULT (CAST('x' AS CHAR CHARACTER SET latin1)))",
+				array( "`a` varchar(10) DEFAULT (CAST('x' AS CHAR CHARACTER SET latin1))" ),
+				'utf8mb4_0900_ai_ci',
+			),
+			'multiple COLLATE options'           => array(
+				'(a VARCHAR(10)) COLLATE=utf8mb4_bin COLLATE=utf8mb4_unicode_ci',
+				array( '`a` varchar(10) DEFAULT NULL' ),
+				'utf8mb4_unicode_ci',
+			),
+		);
+	}
+
+	public function testColumnsInheritTableCollation(): void {
+		$columns_query = "SELECT COLUMN_NAME, CONCAT(CHARACTER_SET_NAME, ' ', COLLATION_NAME, ' ', CHARACTER_OCTET_LENGTH) AS value FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position";
+
+		$this->assertQuery( 'CREATE TABLE t (a VARCHAR(10) COLLATE utf8mb4_unicode_ci, b VARCHAR(10) COLLATE utf8mb4_unicode_ci, c VARCHAR(10)) COLLATE=utf8mb4_bin' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN d VARCHAR(5)' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN e VARCHAR(5) COLLATE utf8mb4_unicode_ci' );
+		$this->assertQuery( 'ALTER TABLE t MODIFY a VARCHAR(20)' );
+		$this->assertQuery( 'ALTER TABLE t CHANGE b f VARCHAR(10) COLLATE utf8mb4_0900_ai_ci' );
+		$this->assertSame(
+			array(
+				'a' => 'utf8mb4 utf8mb4_bin 80',
+				'f' => 'utf8mb4 utf8mb4_0900_ai_ci 40',
+				'c' => 'utf8mb4 utf8mb4_bin 40',
+				'd' => 'utf8mb4 utf8mb4_bin 20',
+				'e' => 'utf8mb4 utf8mb4_unicode_ci 20',
+			),
+			array_column( $this->assertQuery( $columns_query ), 'value', 'COLUMN_NAME' )
+		);
+
+		// The charset of the collation is inherited as well.
+		$this->assertQuery( 'CREATE TABLE t_latin1 (a VARCHAR(10), b VARCHAR(10) BINARY) COLLATE=latin1_general_ci' );
+		$this->assertSame(
+			array(
+				'a' => 'latin1 latin1_general_ci 10',
+				'b' => 'latin1 latin1_bin 10',
+			),
+			array_column( $this->assertQuery( str_replace( "'t'", "'t_latin1'", $columns_query ) ), 'value', 'COLUMN_NAME' )
+		);
+	}
+
+	public function testTemporaryTableColumnsInheritTableCollation(): void {
+		$this->assertQuery( 'CREATE TABLE t (a VARCHAR(10)) COLLATE=utf8mb4_unicode_ci' );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE t (b VARCHAR(10)) COLLATE=utf8mb4_bin' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN c VARCHAR(10)' );
+		$this->assertQuery( 'SHOW FULL COLUMNS FROM t' );
+		$this->assertSame(
+			array(
+				'b' => 'utf8mb4_bin',
+				'c' => 'utf8mb4_bin',
+			),
+			array_column( $this->last_result, 'Collation', 'Field' )
+		);
+
+		$this->assertQuery( 'DROP TEMPORARY TABLE t' );
+		$this->assertQuery( 'SHOW FULL COLUMNS FROM t' );
+		$this->assertSame( array( 'a' => 'utf8mb4_unicode_ci' ), array_column( $this->last_result, 'Collation', 'Field' ) );
+	}
+
+	public function testConfigurationMigratesColumnCollationsFromOlderVersions(): void {
+		$this->assertQuery( 'CREATE TABLE t_inherited (id INT, a VARCHAR(10), b TEXT, c TEXT COLLATE utf8mb4_bin) COLLATE=utf8mb4_unicode_520_ci' );
+		$this->assertQuery( 'CREATE TABLE t_ambiguous (a TEXT COLLATE utf8mb4_bin, b TEXT) COLLATE=utf8mb4_bin' );
+		$this->assertQuery( 'CREATE TABLE t_latin1 (a TEXT) COLLATE=latin1_swedish_ci' );
+		$this->assertQuery( 'CREATE TABLE t_default (a TEXT)' );
+
+		// Store the columns without their own collation like older versions did.
+		$this->sqlite->exec(
+			"UPDATE _wp_sqlite_mysql_information_schema_columns
+			SET CHARACTER_SET_NAME = 'utf8mb4', COLLATION_NAME = 'utf8mb4_0900_ai_ci'
+			WHERE COLUMN_NAME IN ('a', 'b') AND NOT (TABLE_NAME = 't_ambiguous' AND COLUMN_NAME = 'a')"
+		);
+		$this->reconnectAfterDriverUpgrade();
+
+		$this->assertQuery( "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS name, COLLATION_NAME FROM information_schema.columns WHERE TABLE_NAME LIKE 't\\_%' ORDER BY 1" );
+		$this->assertSame(
+			array(
+				't_ambiguous.a'  => 'utf8mb4_bin',
+				't_ambiguous.b'  => 'utf8mb4_0900_ai_ci',
+				't_default.a'    => 'utf8mb4_0900_ai_ci',
+				't_inherited.a'  => 'utf8mb4_unicode_520_ci',
+				't_inherited.b'  => 'utf8mb4_unicode_520_ci',
+				't_inherited.c'  => 'utf8mb4_bin',
+				't_inherited.id' => null,
+				't_latin1.a'     => 'utf8mb4_0900_ai_ci',
+			),
+			array_column( $this->last_result, 'COLLATION_NAME', 'name' )
+		);
+	}
+
+	/**
+	 * @dataProvider data_column_collation_migration_driver_versions
+	 */
+	public function testConfigurationMigratesColumnCollationsOnlyForOlderDriverVersions( string $saved_version, string $expected_collation ): void {
+		$this->assertQuery( 'CREATE TABLE t (a TEXT COLLATE utf8mb4_0900_ai_ci) COLLATE=utf8mb4_unicode_ci' );
+
+		// Configure the database as if it was last configured by the given driver version.
+		$this->sqlite->exec(
+			sprintf(
+				"UPDATE %s SET value = '%s' WHERE name = '%s'",
+				WP_MySQL_On_SQLite::GLOBAL_VARIABLES_TABLE_NAME,
+				$saved_version,
+				WP_MySQL_On_SQLite::DRIVER_VERSION_VARIABLE_NAME
+			)
+		);
+		$configurator = new WP_SQLite_Configurator(
+			$this->engine,
+			new WP_SQLite_Information_Schema_Builder(
+				WP_MySQL_On_SQLite::RESERVED_PREFIX,
+				$this->engine->get_connection(),
+				WP_MySQL_On_SQLite::DEFAULT_MYSQL_VERSION
+			)
+		);
+		$configurator->configure_database();
+
+		$this->assertQuery( "SELECT COLLATION_NAME FROM information_schema.columns WHERE table_name = 't'" );
+		$this->assertSame( $expected_collation, $this->last_result[0]->COLLATION_NAME );
+	}
+
+	public static function data_column_collation_migration_driver_versions(): array {
+		return array(
+			'migrated from 3.2.1'     => array( '3.2.1', 'utf8mb4_unicode_ci' ),
+			'not migrated from 3.2.2' => array( '3.2.2', 'utf8mb4_0900_ai_ci' ),
+		);
+	}
+
 	public function testShowCreateTablePreservesDoubleUnderscoreKeyNames() {
 		$this->assertQuery(
 			"CREATE TABLE _tmp__table (

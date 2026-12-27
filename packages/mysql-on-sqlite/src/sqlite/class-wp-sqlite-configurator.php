@@ -350,6 +350,11 @@ class WP_SQLite_Configurator {
 		if ( version_compare( $saved_version, '3.1.2', '<=' ) ) {
 			$this->migrate_binary_defaults();
 		}
+
+		// Fix column collations stored by versions <= 3.2.1.
+		if ( version_compare( $saved_version, '3.2.1', '<=' ) ) {
+			$this->migrate_column_collations();
+		}
 	}
 
 	/**
@@ -564,6 +569,39 @@ class WP_SQLite_Configurator {
 		foreach ( $table_defaults as $table_name => $defaults ) {
 			$this->recreate_table( $table_name, $defaults );
 		}
+	}
+
+	/**
+	 * Migrate COLLATION_NAME values stored by older driver versions.
+	 *
+	 * Older versions stored "utf8mb4_0900_ai_ci" for all columns without their own
+	 * collation, regardless of the table collation.
+	 *
+	 * They also stored the first column collation as the table collation. When any
+	 * column has the table collation, the original one is not known, so the table
+	 * is skipped. Tables with other charsets are skipped as well, because their
+	 * columns already accept all "utf8mb4" characters.
+	 */
+	private function migrate_column_collations(): void {
+		$connection    = $this->driver->get_connection();
+		$tables_table  = $connection->quote_identifier( $this->schema_builder->get_table_name( false, 'tables' ) );
+		$columns_table = $connection->quote_identifier( $this->schema_builder->get_table_name( false, 'columns' ) );
+		$this->driver->execute_sqlite_query(
+			"UPDATE $columns_table
+			SET COLLATION_NAME = (
+				SELECT t.TABLE_COLLATION FROM $tables_table AS t WHERE t.TABLE_NAME = $columns_table.TABLE_NAME
+			)
+			WHERE COLLATION_NAME = 'utf8mb4_0900_ai_ci'
+			AND TABLE_NAME IN (
+				SELECT t.TABLE_NAME
+				FROM $tables_table AS t
+				WHERE t.TABLE_COLLATION LIKE 'utf8mb4^_%' ESCAPE '^'
+				AND NOT EXISTS (
+					SELECT 1 FROM $columns_table AS c
+					WHERE c.TABLE_NAME = t.TABLE_NAME AND c.COLLATION_NAME = t.TABLE_COLLATION
+				)
+			)"
+		);
 	}
 
 	/**
