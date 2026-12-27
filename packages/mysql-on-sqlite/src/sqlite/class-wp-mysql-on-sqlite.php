@@ -6516,6 +6516,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 
+		$this->validate_insert_value_count( $node, count( $insert_list ), count( $select_list ) );
+
 		// Compose a new INSERT column list with all columns from the table.
 		$fragment = '(';
 		foreach ( $columns as $i => $column ) {
@@ -6646,6 +6648,45 @@ class WP_MySQL_On_SQLite extends PDO {
 		$fragment .= ' FROM (' . $from . ') WHERE true';
 
 		return $fragment;
+	}
+
+	/**
+	 * Check that an INSERT or REPLACE provides a value for each target column.
+	 *
+	 * The values are read from a subquery by position, so without this check,
+	 * SQLite would silently ignore the values that have no column.
+	 *
+	 * [GRAMMAR]
+	 * valueList: OPEN_PAR_SYMBOL values? CLOSE_PAR_SYMBOL (COMMA_SYMBOL OPEN_PAR_SYMBOL values? CLOSE_PAR_SYMBOL)*
+	 *
+	 * @param WP_Parser_Node $node                The INSERT or REPLACE body AST node.
+	 * @param int            $column_count        The number of target columns.
+	 * @param int            $select_column_count The number of columns of an INSERT ... SELECT query.
+	 */
+	private function validate_insert_value_count( WP_Parser_Node $node, int $column_count, int $select_column_count ): void {
+		if ( 'insertQueryExpression' === $node->rule_name ) {
+			$value_counts = array( $select_column_count );
+		} elseif ( 'insertFromConstructor' === $node->rule_name ) {
+			$value_counts = array();
+			$value_list   = $node->get_first_child_node( 'insertValues' )->get_first_child_node( 'valueList' );
+			foreach ( $value_list->get_child_nodes( 'values' ) as $values ) {
+				$value_counts[] = count( $values->get_child_nodes() ) + count( $values->get_child_tokens( WP_MySQL_Lexer::DEFAULT_SYMBOL ) );
+			}
+		} else {
+			return;
+		}
+
+		foreach ( $value_counts as $i => $value_count ) {
+			if ( $value_count !== $column_count ) {
+				throw $this->new_driver_exception(
+					sprintf(
+						"SQLSTATE[21S01]: Insert value list does not match column list: 1136 Column count doesn't match value count at row %d",
+						$i + 1
+					),
+					'21S01'
+				);
+			}
+		}
 	}
 
 	/**
