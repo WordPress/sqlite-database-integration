@@ -588,7 +588,8 @@ class WP_SQLite_Information_Schema_Builder {
 				$table_name,
 				$column_name,
 				$column_node,
-				$column_position
+				$column_position,
+				$table_collation
 			);
 
 			try {
@@ -943,7 +944,8 @@ class WP_SQLite_Information_Schema_Builder {
 			array( self::SAVED_DATABASE_NAME, $table_name )
 		)->fetchColumn();
 
-		$column_data = $this->extract_column_data( $table_name, $column_name, $node, (int) $position + 1 );
+		$table_collation = $this->get_saved_table_collation( $table_is_temporary, $table_name );
+		$column_data     = $this->extract_column_data( $table_name, $column_name, $node, (int) $position + 1, $table_collation );
 		try {
 			$this->insert_values(
 				$this->get_table_name( $table_is_temporary, 'columns' ),
@@ -993,7 +995,8 @@ class WP_SQLite_Information_Schema_Builder {
 		string $new_column_name,
 		WP_Parser_Node $node
 	): void {
-		$column_data = $this->extract_column_data( $table_name, $new_column_name, $node, 0 );
+		$table_collation = $this->get_saved_table_collation( $table_is_temporary, $table_name );
+		$column_data     = $this->extract_column_data( $table_name, $new_column_name, $node, 0, $table_collation );
 		unset( $column_data['ordinal_position'] );
 		$this->update_values(
 			$this->get_table_name( $table_is_temporary, 'columns' ),
@@ -1675,13 +1678,20 @@ class WP_SQLite_Information_Schema_Builder {
 	/**
 	 * Analyze "columnDefinition" or "fieldDefinition" AST node and extract column data.
 	 *
-	 * @param  string         $table_name  The table name.
-	 * @param  string         $column_name The column name.
-	 * @param  WP_Parser_Node $node        The "columnDefinition" or "fieldDefinition" AST node.
-	 * @param  int            $position    The ordinal position of the column in the table.
-	 * @return array                       Column data for the information schema.
+	 * @param  string         $table_name      The table name.
+	 * @param  string         $column_name     The column name.
+	 * @param  WP_Parser_Node $node            The "columnDefinition" or "fieldDefinition" AST node.
+	 * @param  int            $position        The ordinal position of the column in the table.
+	 * @param  string         $table_collation The table collation as stored in information schema.
+	 * @return array                           Column data for the information schema.
 	 */
-	private function extract_column_data( string $table_name, string $column_name, WP_Parser_Node $node, int $position ): array {
+	private function extract_column_data(
+		string $table_name,
+		string $column_name,
+		WP_Parser_Node $node,
+		int $position,
+		string $table_collation
+	): array {
 		list ( $data_type, $column_type ) = $this->get_column_data_types( $node );
 		list ( $precision, $scale )       = $this->get_column_numeric_attributes( $node, $data_type );
 
@@ -1696,7 +1706,7 @@ class WP_SQLite_Information_Schema_Builder {
 		$extra    = $this->get_column_extra( $node );
 		$comment  = $this->get_column_comment( $node );
 
-		list ( $charset, $collation )        = $this->get_column_charset_and_collation( $node, $data_type );
+		list ( $charset, $collation )        = $this->get_column_charset_and_collation( $node, $data_type, $table_collation );
 		list ( $char_length, $octet_length ) = $this->get_column_lengths( $node, $data_type, $charset );
 		$datetime_precision                  = $this->get_column_datetime_precision( $node, $data_type );
 		$generation_expression               = $this->get_column_generation_expression( $node );
@@ -2201,16 +2211,36 @@ class WP_SQLite_Information_Schema_Builder {
 	/**
 	 * Extract table collation value from the "createStatement" AST node.
 	 *
+	 * Columns can have their own collation, so only the table options are used.
+	 * When there are more COLLATE options, MySQL uses the last one.
+	 *
 	 * @param  WP_Parser_Node $node The "createStatement" AST node with "createTable" child.
 	 * @return string               The table collation as stored in information schema.
 	 */
 	private function get_table_collation( WP_Parser_Node $node ): string {
-		$collate_node = $node->get_first_descendant_node( 'collationName' );
-		if ( null === $collate_node ) {
+		$collate_nodes = $node->get_descendant_nodes( 'defaultCollation' );
+		if ( 0 === count( $collate_nodes ) ) {
 			// @TODO: Use default DB collation or DB_CHARSET & DB_COLLATE.
 			return 'utf8mb4_0900_ai_ci';
 		}
-		return strtolower( $this->get_value( $collate_node ) );
+		return strtolower( $this->get_value( end( $collate_nodes )->get_first_child_node( 'collationName' ) ) );
+	}
+
+	/**
+	 * Get the collation of an existing table from the information schema.
+	 *
+	 * @param  bool   $table_is_temporary Whether the table is temporary.
+	 * @param  string $table_name         The table name.
+	 * @return string                     The table collation as stored in information schema.
+	 */
+	private function get_saved_table_collation( bool $table_is_temporary, string $table_name ): string {
+		return $this->connection->query(
+			sprintf(
+				'SELECT table_collation FROM %s WHERE table_schema = ? AND table_name = ?',
+				$this->connection->quote_identifier( $this->get_table_name( $table_is_temporary, 'tables' ) )
+			),
+			array( self::SAVED_DATABASE_NAME, $table_name )
+		)->fetchColumn();
 	}
 
 	/**
@@ -2756,9 +2786,10 @@ class WP_SQLite_Information_Schema_Builder {
 	 *
 	 * @param  WP_Parser_Node $node              The "columnDefinition" or "fieldDefinition" AST node.
 	 * @param  string         $data_type         The column data type as stored in information schema.
+	 * @param  string         $table_collation   The table collation as stored in information schema.
 	 * @return array{ string|null, string|null } The column charset and collation as stored in information schema.
 	 */
-	private function get_column_charset_and_collation( WP_Parser_Node $node, string $data_type ): array {
+	private function get_column_charset_and_collation( WP_Parser_Node $node, string $data_type, string $table_collation ): array {
 		if ( ! (
 			'char' === $data_type
 			|| 'varchar' === $data_type
@@ -2776,8 +2807,10 @@ class WP_SQLite_Information_Schema_Builder {
 		$collation = null;
 		$is_binary = false;
 
-		// Charset.
-		$charset_node = $node->get_first_descendant_node( 'charsetWithOptBinary' );
+		// Charset. Search only the data type. A default expression can contain one
+		// as well, e.g. "CAST(... AS CHAR CHARACTER SET latin1)".
+		$data_type_node = $node->get_first_descendant_node( 'dataType' );
+		$charset_node   = $data_type_node->get_first_descendant_node( 'charsetWithOptBinary' );
 		if ( null !== $charset_node ) {
 			$charset_name_node = $charset_node->get_first_child_node( 'charsetName' );
 			if ( null !== $charset_name_node ) {
@@ -2797,7 +2830,6 @@ class WP_SQLite_Information_Schema_Builder {
 			}
 		} else {
 			// National charsets (in MySQL, it's "utf8").
-			$data_type_node = $node->get_first_descendant_node( 'dataType' );
 			if (
 				$data_type_node->has_child_node( 'nchar' )
 				|| $data_type_node->has_child_token( WP_MySQL_Lexer::NCHAR_SYMBOL )
@@ -2808,23 +2840,23 @@ class WP_SQLite_Information_Schema_Builder {
 			}
 		}
 
-		// Normalize charset.
-		if ( 'utf8mb3' === $charset ) {
-			$charset = 'utf8';
-		}
-
 		// Collation.
 		$collation_node = $node->get_first_descendant_node( 'collationName' );
 		if ( null !== $collation_node ) {
 			$collation = strtolower( $this->get_value( $collation_node ) );
 		}
 
-		// Defaults.
-		// @TODO: These are hardcoded now. We should get them from table/DB.
+		// Defaults. With only the BINARY attribute, use the charset of the table.
 		if ( null === $charset && null === $collation ) {
-			$charset = 'utf8mb4';
+			$charset   = strtok( $table_collation, '_' );
+			$collation = $is_binary ? null : $table_collation;
 			// @TODO: "BINARY" (seems to change varchar to varbinary).
 			// @TODO: "DEFAULT"
+		}
+
+		// Normalize charset.
+		if ( 'utf8mb3' === $charset ) {
+			$charset = 'utf8';
 		}
 
 		// If only one of charset/collation is set, the other one is derived.

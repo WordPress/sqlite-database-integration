@@ -8035,6 +8035,9 @@ class WP_MySQL_On_SQLite extends PDO {
 			$sql  = '  ';
 			$sql .= $this->quote_mysql_identifier( $column['COLUMN_NAME'] );
 			$sql .= ' ' . $column['COLUMN_TYPE'];
+			if ( null !== $column['COLLATION_NAME'] && $table_info['TABLE_COLLATION'] !== $column['COLLATION_NAME'] ) {
+				$sql .= sprintf( ' CHARACTER SET %s COLLATE %s', $column['CHARACTER_SET_NAME'], $column['COLLATION_NAME'] );
+			}
 			if ( 'NO' === $column['IS_NULLABLE'] ) {
 				$sql .= ' NOT NULL';
 			} elseif ( 'timestamp' === $column['COLUMN_TYPE'] ) {
