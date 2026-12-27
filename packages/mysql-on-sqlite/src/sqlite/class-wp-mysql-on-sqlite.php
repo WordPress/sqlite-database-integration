@@ -6487,6 +6487,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				'SELECT * FROM (' . $this->translate( $expr ) . ') LIMIT 1'
 			);
 			$stmt->execute();
+			$this->validate_insert_value_counts( array( $stmt->columnCount() ), count( $insert_list ) );
 
 			for ( $i = 0; $i < $stmt->columnCount(); $i++ ) {
 				/*
@@ -6514,9 +6515,16 @@ class WP_MySQL_On_SQLite extends PDO {
 			foreach ( array_keys( $insert_list ) as $position ) {
 				$select_list[] = 'column' . ( $position + 1 );
 			}
-		}
 
-		$this->validate_insert_value_count( $node, count( $insert_list ), count( $select_list ) );
+			if ( 'insertFromConstructor' === $node->rule_name ) {
+				$value_counts = array();
+				$value_list   = $node->get_first_child_node( 'insertValues' )->get_first_child_node( 'valueList' );
+				foreach ( $value_list->get_child_nodes( 'values' ) as $values ) {
+					$value_counts[] = count( $values->get_child_nodes() ) + count( $values->get_child_tokens( WP_MySQL_Lexer::DEFAULT_SYMBOL ) );
+				}
+				$this->validate_insert_value_counts( $value_counts, count( $insert_list ) );
+			}
+		}
 
 		// Compose a new INSERT column list with all columns from the table.
 		$fragment = '(';
@@ -6651,39 +6659,24 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
-	 * Check that an INSERT or REPLACE provides a value for each target column.
+	 * Check that each row of an INSERT or REPLACE has a value for each target column.
 	 *
 	 * The values are read from a subquery by position, so without this check,
 	 * SQLite would silently ignore the values that have no column.
 	 *
-	 * [GRAMMAR]
-	 * valueList: OPEN_PAR_SYMBOL values? CLOSE_PAR_SYMBOL (COMMA_SYMBOL OPEN_PAR_SYMBOL values? CLOSE_PAR_SYMBOL)*
-	 *
-	 * @param WP_Parser_Node $node                The INSERT or REPLACE body AST node.
-	 * @param int            $column_count        The number of target columns.
-	 * @param int            $select_column_count The number of columns of an INSERT ... SELECT query.
+	 * @param  int[] $value_counts The number of values in each row.
+	 * @param  int   $column_count The number of target columns.
+	 * @throws WP_MySQL_On_SQLite_Exception When the numbers differ.
 	 */
-	private function validate_insert_value_count( WP_Parser_Node $node, int $column_count, int $select_column_count ): void {
-		if ( 'insertQueryExpression' === $node->rule_name ) {
-			$value_counts = array( $select_column_count );
-		} elseif ( 'insertFromConstructor' === $node->rule_name ) {
-			$value_counts = array();
-			$value_list   = $node->get_first_child_node( 'insertValues' )->get_first_child_node( 'valueList' );
-			foreach ( $value_list->get_child_nodes( 'values' ) as $values ) {
-				$value_counts[] = count( $values->get_child_nodes() ) + count( $values->get_child_tokens( WP_MySQL_Lexer::DEFAULT_SYMBOL ) );
-			}
-		} else {
-			return;
-		}
-
+	private function validate_insert_value_counts( array $value_counts, int $column_count ): void {
 		foreach ( $value_counts as $i => $value_count ) {
 			if ( $value_count !== $column_count ) {
+				$driver_message = sprintf( "Column count doesn't match value count at row %d", $i + 1 );
 				throw $this->new_driver_exception(
-					sprintf(
-						"SQLSTATE[21S01]: Insert value list does not match column list: 1136 Column count doesn't match value count at row %d",
-						$i + 1
-					),
-					'21S01'
+					'SQLSTATE[21S01]: Insert value list does not match column list: 1136 ' . $driver_message,
+					'21S01',
+					null,
+					array( '21S01', 1136, $driver_message )
 				);
 			}
 		}

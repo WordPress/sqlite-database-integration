@@ -18721,6 +18721,10 @@ END;
 				$query,
 				"SQLSTATE[21S01]: Insert value list does not match column list: 1136 Column count doesn't match value count at row $row"
 			);
+			$this->assertSame(
+				array( '21S01', 1136, "Column count doesn't match value count at row $row" ),
+				$this->engine->errorInfo()
+			);
 			$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
 			$this->assertQuery( 'DROP TABLE t' );
 		}
@@ -18734,6 +18738,7 @@ END;
 			'only one of the rows'                => array( 'INSERT INTO t (id, value) VALUES (1, 2), (3), (4, 5)', 2 ),
 			'values with commas and defaults'     => array( 'INSERT INTO t (id, value) VALUES (COALESCE(1, 2), DEFAULT, 3)', 1 ),
 			'SELECT with too many columns'        => array( 'INSERT INTO t (id) SELECT 1, 2', 1 ),
+			'SELECT without rows'                 => array( 'INSERT INTO t (id) SELECT 1, 2 FROM t', 1 ),
 			'SELECT with too few columns'         => array( 'INSERT INTO t (id, value) SELECT 1', 1 ),
 			'REPLACE'                             => array( 'REPLACE INTO t (id) VALUES (1, 2)', 1 ),
 			'INSERT with ON DUPLICATE KEY UPDATE' => array( 'INSERT INTO t (id) VALUES (1, 2) ON DUPLICATE KEY UPDATE id = 1', 1 ),
