@@ -7389,7 +7389,21 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( 'date' === $mysql_data_type ) {
 					$function_call = sprintf( 'DATE(%s)', $translated_value );
 				} elseif ( 'time' === $mysql_data_type ) {
-					$function_call = sprintf( 'TIME(%s)', $translated_value );
+					/*
+					 * A TIME value in MySQL is a duration from -838:59:59 to 838:59:59,
+					 * in a format such as '8:05', '1 10:00:00', or 101112. The TIME()
+					 * function in SQLite supports only the time of a day, and it takes
+					 * numbers as Julian days. Convert the value in a helper function.
+					 */
+					return sprintf(
+						'CASE WHEN %s IS NULL THEN NULL ELSE COALESCE(_helper_to_time_value(CAST(%s AS TEXT), %d), %s) END',
+						$translated_value,
+						$translated_value,
+						$is_strict_mode ? 1 : 0,
+						$is_strict_mode
+							? sprintf( "THROW('Incorrect time value: ''' || %s || '''')", $translated_value )
+							: "'00:00:00'"
+					);
 				} elseif ( 'datetime' === $mysql_data_type || 'timestamp' === $mysql_data_type ) {
 					$function_call = sprintf( 'DATETIME(%s)', $translated_value );
 				} elseif ( 'year' === $mysql_data_type ) {
