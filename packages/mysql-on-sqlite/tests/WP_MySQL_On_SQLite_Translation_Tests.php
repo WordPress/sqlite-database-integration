@@ -194,36 +194,36 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'INSERT INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 )) WHERE true'
-				: 'INSERT INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
+				? 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 )) WHERE true'
+				: 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
 			'INSERT INTO t (c) VALUES (1)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'INSERT INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 )) WHERE true'
-				: 'INSERT INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
+				? 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 )) WHERE true'
+				: 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
 			'INSERT INTO wp.t (c) VALUES (1)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'INSERT INTO `t` (`c1`, `c2`) SELECT `column1`, `column2` FROM (VALUES ( 1 , 2 )) WHERE true'
-				: 'INSERT INTO `t` (`c1`, `c2`) SELECT `column1`, `column2` FROM (SELECT NULL AS `column1`, NULL AS `column2` WHERE FALSE UNION ALL VALUES ( 1 , 2 )) WHERE true',
+				? 'INSERT INTO `t` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ', ' . $this->getIntegerCast( '`column2`' ) . ' FROM (VALUES ( 1 , 2 )) WHERE true'
+				: 'INSERT INTO `t` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ', ' . $this->getIntegerCast( '`column2`' ) . ' FROM (SELECT NULL AS `column1`, NULL AS `column2` WHERE FALSE UNION ALL VALUES ( 1 , 2 )) WHERE true',
 			'INSERT INTO t (c1, c2) VALUES (1, 2)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'INSERT INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 ) , ( 2 )) WHERE true'
-				: 'INSERT INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 ) , ( 2 )) WHERE true',
+				? 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 ) , ( 2 )) WHERE true'
+				: 'INSERT INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 ) , ( 2 )) WHERE true',
 			'INSERT INTO t (c) VALUES (1), (2)'
 		);
 
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'INSERT INTO `t1` (`c1`, `c2`) SELECT `c1`, `c2` FROM (SELECT * FROM `t2`) WHERE true',
+				'INSERT INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM `t2`) WHERE true',
 			),
 			'INSERT INTO t1 SELECT * FROM t2'
 		);
@@ -276,36 +276,36 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 )) WHERE true'
-				: 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
+				? 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 )) WHERE true'
+				: 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
 			'REPLACE INTO t (c) VALUES (1)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 )) WHERE true'
-				: 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
+				? 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 )) WHERE true'
+				: 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 )) WHERE true',
 			'REPLACE INTO wp.t (c) VALUES (1)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'REPLACE INTO `t` (`c1`, `c2`) SELECT `column1`, `column2` FROM (VALUES ( 1 , 2 )) WHERE true'
-				: 'REPLACE INTO `t` (`c1`, `c2`) SELECT `column1`, `column2` FROM (SELECT NULL AS `column1`, NULL AS `column2` WHERE FALSE UNION ALL VALUES ( 1 , 2 )) WHERE true',
+				? 'REPLACE INTO `t` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ', ' . $this->getIntegerCast( '`column2`' ) . ' FROM (VALUES ( 1 , 2 )) WHERE true'
+				: 'REPLACE INTO `t` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ', ' . $this->getIntegerCast( '`column2`' ) . ' FROM (SELECT NULL AS `column1`, NULL AS `column2` WHERE FALSE UNION ALL VALUES ( 1 , 2 )) WHERE true',
 			'REPLACE INTO t (c1, c2) VALUES (1, 2)'
 		);
 
 		$this->assertQuery(
 			$is_values_naming_supported
-				? 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (VALUES ( 1 ) , ( 2 )) WHERE true'
-				: 'REPLACE INTO `t` (`c`) SELECT `column1` FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 ) , ( 2 )) WHERE true',
+				? 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (VALUES ( 1 ) , ( 2 )) WHERE true'
+				: 'REPLACE INTO `t` (`c`) SELECT ' . $this->getIntegerCast( '`column1`' ) . ' FROM (SELECT NULL AS `column1` WHERE FALSE UNION ALL VALUES ( 1 ) , ( 2 )) WHERE true',
 			'REPLACE INTO t (c) VALUES (1), (2)'
 		);
 
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'REPLACE INTO `t1` (`c1`, `c2`) SELECT `c1`, `c2` FROM (SELECT * FROM `t2`) WHERE true',
+				'REPLACE INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM `t2`) WHERE true',
 			),
 			'REPLACE INTO t1 SELECT * FROM t2'
 		);
@@ -2309,6 +2309,14 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			'SELECT `t1`.`name` FROM `t1` INTERSECT SELECT `t2`.`name` FROM `t2` GROUP BY 1 HAVING `t2`.`name`',
 			'SELECT t1.name FROM t1 INTERSECT SELECT t2.name FROM t2 HAVING name'
 		);
+	}
+
+	/**
+	 * Get the expression that converts a value to an integer in strict mode.
+	 */
+	private function getIntegerCast( string $value ): string {
+		$number = "CAST($value AS NUMERIC)";
+		return "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $number = $value THEN CAST(ROUND($number) AS INTEGER) ELSE $value END";
 	}
 
 	private function assertQuery( $expected, string $query ): void {

@@ -7498,6 +7498,56 @@ class WP_MySQL_On_SQLite extends PDO {
 					$translated_value,
 					null === $target_column ? '' : ', ' . $target_column
 				);
+			case 'bool':
+			case 'boolean':
+			case 'tinyint':
+			case 'smallint':
+			case 'mediumint':
+			case 'int':
+			case 'integer':
+			case 'bigint':
+				/*
+				 * MySQL rounds fractions to the nearest integer, with halves away
+				 * from zero, and accepts numeric strings in any notation, such as
+				 * '1.5' or '1e3'. SQLite truncates fractions, casts '1e3' to 1,
+				 * and rejects fractions in STRICT tables.
+				 *
+				 * Values that are not valid numbers are:
+				 *   1. In strict mode, kept as they are and rejected by SQLite.
+				 *   2. In non-strict mode, cast to a number, like in MySQL.
+				 *
+				 * Numbers of 2^52 or more have no fraction. ROUND() is skipped for
+				 * them, as it can lose precision in older versions of SQLite.
+				 *
+				 * TODO: Handle values that are out of range for the column type.
+				 */
+
+				// Integer literals can be saved as they are.
+				if ( ctype_digit( $translated_value ) ) {
+					return $translated_value;
+				}
+
+				$value  = null === $target_column ? $translated_value : 'value';
+				$number = sprintf( 'CAST(%s AS NUMERIC)', $value );
+				$cast   = sprintf(
+					"CASE WHEN typeof(%s) = 'real' AND ABS(%s) < 4503599627370496%s THEN CAST(ROUND(%s) AS INTEGER) ELSE %s END",
+					$number,
+					$number,
+					// SQLite compares a number and a string as numbers only when
+					// the whole string is a valid number. Otherwise, they differ.
+					$is_strict_mode ? sprintf( ' AND %s = %s', $number, $value ) : '',
+					$number,
+					$is_strict_mode ? $value : sprintf( 'CAST(%s AS INTEGER)', $number )
+				);
+
+				/*
+				 * In an UPDATE, the value can be any expression. Evaluate it in
+				 * a subquery that references the target column, so that SQLite
+				 * runs it for each row (see the "bit" type above).
+				 */
+				return null === $target_column
+					? $cast
+					: sprintf( '(SELECT %s FROM (SELECT %s AS value, %s))', $cast, $translated_value, $target_column );
 			default:
 				/*
 				 * For all other data types, cast to the SQLite types as follows:
