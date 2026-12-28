@@ -17837,6 +17837,8 @@ END;
 			'half'                      => array( '2.5', '3' ),
 			'negative half'             => array( '-2.5', '-3' ),
 			'zero after rounding'       => array( '-0.4', '0' ),
+			'just below half'           => array( "'0.49999999999999994'", '0' ),
+			'negative just below half'  => array( "'-0.49999999999999994'", '0' ),
 			'calculated value'          => array( '19.99 * 100', '1999' ),
 			'string with a fraction'    => array( "'1.7'", '2' ),
 			'string with an exponent'   => array( "'1e3'", '1000' ),

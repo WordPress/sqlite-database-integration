@@ -2316,7 +2316,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 	 */
 	private function getIntegerCast( string $value ): string {
 		$number = "CAST($value AS NUMERIC)";
-		return "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $number = $value THEN CAST(ROUND($number) AS INTEGER) ELSE $value END";
+		return "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $number = $value THEN CAST($number AS INTEGER) + CAST(($number - CAST($number AS INTEGER)) * 2 AS INTEGER) ELSE $value END";
 	}
 
 	private function assertQuery( $expected, string $query ): void {

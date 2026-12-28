@@ -7525,8 +7525,11 @@ class WP_MySQL_On_SQLite extends PDO {
 				 *   1. In strict mode, kept as they are and rejected by SQLite.
 				 *   2. In non-strict mode, cast to a number, like in MySQL.
 				 *
-				 * Numbers of 2^52 or more have no fraction. ROUND() is skipped for
-				 * them, as it can lose precision in older versions of SQLite.
+				 * The fraction is doubled and truncated to get the amount to add.
+				 * ROUND() is not used, as SQLite can add 0.5 to the number and
+				 * truncate it, which rounds 0.49999999999999994 to 1.
+				 *
+				 * Numbers of 2^52 or more have no fraction and are only cast.
 				 *
 				 * TODO: Handle values that are out of range for the column type.
 				 */
@@ -7548,7 +7551,9 @@ class WP_MySQL_On_SQLite extends PDO {
 					$is_valid = '1';
 					$fallback = "CAST(CASE WHEN typeof($value) = 'text' AND $value NOT GLOB '*[eE]*' THEN $value ELSE $number END AS INTEGER)";
 				}
-				$cast = "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $is_valid THEN CAST(ROUND($number) AS INTEGER) ELSE $fallback END";
+				$integer = "CAST($number AS INTEGER)";
+				$rounded = "$integer + CAST(($number - $integer) * 2 AS INTEGER)";
+				$cast    = "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $is_valid THEN $rounded ELSE $fallback END";
 
 				/*
 				 * In an UPDATE, the value can be any expression. Evaluate it in
