@@ -981,11 +981,24 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	 * in the argument as a hexadecimal number and converts it to the byte represented
 	 * by the number. The return value is a binary string.
 	 *
-	 * @param string $number Number to be unhexed.
+	 * Like MySQL, it returns NULL for NULL and for invalid hex digits, and reads
+	 * an odd-length argument as if it had a leading zero (UNHEX('123') = 0x0123).
 	 *
-	 * @return string Binary string
+	 * @param string|null $number Number to be unhexed.
+	 *
+	 * @return string|null Binary string, or NULL.
 	 */
 	public function unhex( $number ) {
+		if ( null === $number ) {
+			return null;
+		}
+		$number = (string) $number;
+		if ( ! preg_match( '/^[0-9a-fA-F]*$/D', $number ) ) {
+			return null;
+		}
+		if ( 1 === strlen( $number ) % 2 ) {
+			$number = '0' . $number;
+		}
 		return pack( 'H*', $number );
 	}
 

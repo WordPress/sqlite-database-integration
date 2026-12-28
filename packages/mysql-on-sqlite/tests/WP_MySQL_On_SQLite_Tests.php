@@ -18924,6 +18924,67 @@ END;
 		$this->assertSame( 'dGVzdA==', $result[0]->encoded );
 	}
 
+	public function testUnhexMatchesBinaryColumns(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, uuid BINARY(16), hex_uuid VARCHAR(32), name VARCHAR(10))' );
+		$this->assertQuery(
+			"INSERT INTO t (id, uuid, hex_uuid) VALUES
+				(1, X'00112233445566778899AABBCCDDEEFF', '00112233445566778899AABBCCDDEEFF'),
+				(2, X'FF112233445566778899AABBCCDDEEFF', 'FF112233445566778899AABBCCDDEEFF')"
+		);
+
+		$conditions = array(
+			"uuid = UNHEX(REPLACE('00112233-4455-6677-8899-aabbccddeeff', '-', ''))",
+			"UNHEX('00112233445566778899AABBCCDDEEFF') = uuid",
+			"uuid IN (UNHEX('00112233445566778899AABBCCDDEEFF'))",
+			"uuid NOT IN (UNHEX('FF112233445566778899AABBCCDDEEFF'))",
+			'uuid = UNHEX(hex_uuid) AND id = 1',
+		);
+		foreach ( $conditions as $condition ) {
+			$result = $this->assertQuery( "SELECT id FROM t WHERE $condition" );
+			$this->assertSame( array( '1' ), array_column( $result, 'id' ), $condition );
+		}
+
+		$this->assertQuery( "UPDATE t SET id = 3 WHERE uuid = UNHEX('FF112233445566778899AABBCCDDEEFF')" );
+		$this->assertSame( 1, $this->last_result );
+		$this->assertQuery( "DELETE FROM t WHERE uuid = UNHEX('00112233445566778899AABBCCDDEEFF')" );
+		$this->assertSame( 1, $this->last_result );
+
+		// The bytes can still be saved to a text column and read back.
+		$this->assertQuery( "UPDATE t SET name = UNHEX('4142')" );
+		$result = $this->assertQuery( "SELECT id, name FROM t WHERE name = 'AB'" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id'   => '3',
+					'name' => 'AB',
+				),
+			),
+			$result
+		);
+	}
+
+	/**
+	 * @dataProvider getUnhexArguments
+	 */
+	public function testUnhexArguments( string $argument, ?string $expected ): void {
+		$result = $this->assertQuery( "SELECT UNHEX($argument) AS bytes" );
+		$this->assertSame( $expected, $result[0]->bytes );
+	}
+
+	public static function getUnhexArguments(): array {
+		return array(
+			'mixed case'       => array( "'4a4B'", 'JK' ),
+			'zero byte'        => array( "'610062'", "a\0b" ),
+			'not UTF-8'        => array( "'FF'", "\xFF" ),
+			'empty'            => array( "''", '' ),
+			'number'           => array( '41', 'A' ),
+			'odd length'       => array( "'123'", "\x01\x23" ),
+			'NULL'             => array( 'NULL', null ),
+			'invalid digit'    => array( "'4G'", null ),
+			'trailing newline' => array( "'41\\n'", null ),
+		);
+	}
+
 	public function testSubstringFunction(): void {
 		$result = $this->assertQuery( "SELECT SUBSTRING('abcdef', 1, 3) AS s" );
 		$this->assertSame( 'abc', $result[0]->s );

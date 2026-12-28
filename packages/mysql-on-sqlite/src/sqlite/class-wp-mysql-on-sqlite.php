@@ -5511,6 +5511,17 @@ class WP_MySQL_On_SQLite extends PDO {
 				return 'LENGTH(' . $args[0] . ')';
 			case 'CONCAT':
 				return '(' . implode( ' || ', $args ) . ')';
+			case 'UNHEX':
+				/*
+				 * The UNHEX() user-defined function returns a PHP string, which
+				 * PDO SQLite hands back as TEXT. Binary columns hold BLOBs, and
+				 * SQLite never considers a TEXT value equal to a BLOB, so lookups
+				 * like "WHERE binary_col = UNHEX('...')" would never match.
+				 * Casting the result to BLOB keeps the bytes and fixes that.
+				 * It also makes UNHEX() consistent with hexadecimal literals,
+				 * which are translated to SQLite BLOB literals (x'...').
+				 */
+				return sprintf( 'CAST(UNHEX(%s) AS BLOB)', implode( ', ', $args ) );
 			case 'FOUND_ROWS':
 				$found_rows = $this->found_rows;
 				if ( is_int( $found_rows ) ) {
