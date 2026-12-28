@@ -17602,15 +17602,14 @@ END;
 		$this->assertQuery( 'INSERT INTO t VALUES (1)' );
 		$this->assertQuery( "INSERT INTO t VALUES ('2')" );
 		$this->assertQuery( "INSERT INTO t VALUES ('3.0')" );
+		$this->assertQuery( "INSERT INTO t VALUES ('4.5')" );
 
 		$is_legacy_sqlite = version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' );
 		if ( $is_legacy_sqlite ) {
-			$this->assertQuery( "INSERT INTO t VALUES ('4.5')" );
 			$this->assertQuery( 'INSERT INTO t VALUES (0x05)' );
 			$this->assertQuery( "INSERT INTO t VALUES (x'06')" );
 		} else {
 			// TODO: These are supported in MySQL:
-			$this->assertQueryError( "INSERT INTO t VALUES ('4.5')", 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store REAL value in INTEGER column t.value' );
 			$this->assertQueryError( 'INSERT INTO t VALUES (0x05)', 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store BLOB value in INTEGER column t.value' );
 			$this->assertQueryError( "INSERT INTO t VALUES (x'06')", 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store BLOB value in INTEGER column t.value' );
 		}
@@ -17623,6 +17622,7 @@ END;
 		$this->assertSame( '1', $result[4]->value );
 		$this->assertSame( '2', $result[5]->value );
 		$this->assertSame( '3', $result[6]->value );
+		$this->assertSame( '5', $result[7]->value );
 		$this->assertQuery( 'DROP TABLE t' );
 
 		// FLOAT
@@ -17809,6 +17809,96 @@ END;
 		$this->assertQuery( 'DROP TABLE t' );
 	}
 
+	/**
+	 * @dataProvider getIntegerConversionData
+	 */
+	public function testNumbersAreRoundedInIntegerColumns( string $sql_mode, string $value, string $expected ): void {
+		$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, value BIGINT)' );
+
+		$this->assertQuery( "INSERT INTO t VALUES (1, $value)" );
+		$this->assertQuery( "INSERT INTO t SELECT 2, $value" );
+		$this->assertQuery( 'INSERT INTO t VALUES (3, 0)' );
+		$this->assertQuery( "UPDATE t SET value = $value WHERE id = 3" );
+		$this->assertQuery( 'INSERT INTO t VALUES (4, 0)' );
+		$this->assertQuery( "INSERT INTO t VALUES (4, 0) ON DUPLICATE KEY UPDATE value = $value" );
+		$this->assertQuery( "REPLACE INTO t VALUES (5, $value)" );
+
+		$this->assertSame(
+			array_fill( 0, 5, $expected ),
+			array_column( $this->assertQuery( 'SELECT value FROM t ORDER BY id' ), 'value' )
+		);
+	}
+
+	public function getIntegerConversionData(): array {
+		// The expected values were verified with MySQL 8.0.
+		$values = array(
+			'fraction below half'       => array( '1.4', '1' ),
+			'half'                      => array( '2.5', '3' ),
+			'negative half'             => array( '-2.5', '-3' ),
+			'zero after rounding'       => array( '-0.4', '0' ),
+			'just below half'           => array( "'0.49999999999999994'", '0' ),
+			'negative just below half'  => array( "'-0.49999999999999994'", '0' ),
+			'calculated value'          => array( '19.99 * 100', '1999' ),
+			'string with a fraction'    => array( "'1.7'", '2' ),
+			'string with an exponent'   => array( "'1e3'", '1000' ),
+			'string with spaces'        => array( "' 12 '", '12' ),
+			'string above 2^53'         => array( "'9007199254740993'", '9007199254740993' ),
+			'string with largest value' => array( "'9223372036854775807'", '9223372036854775807' ),
+			'smallest value'            => array( '-9223372036854775808', '-9223372036854775808' ),
+		);
+
+		$data = array();
+		foreach ( $values as $name => $value ) {
+			$data[ "$name, strict mode" ]     = array( 'STRICT_TRANS_TABLES', $value[0], $value[1] );
+			$data[ "$name, non-strict mode" ] = array( '', $value[0], $value[1] );
+		}
+
+		$data['partial number, non-strict mode']       = array( '', "'1.5px'", '2' );
+		$data['text, non-strict mode']                 = array( '', "'abc'", '0' );
+		$data['empty string, non-strict mode']         = array( '', "''", '0' );
+		$data['out of range value, non-strict mode']   = array( '', '1e30', '9223372036854775807' );
+		$data['large literal, non-strict mode']        = array( '', '9223372036854775808', '9223372036854775807' );
+		$data['large decimal string, non-strict mode'] = array( '', "'9007199254740993.0'", '9007199254740993' );
+		return $data;
+	}
+
+	public function testUpdateRoundsIntegerColumnForEachRow(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, value INT)' );
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 1), (2, 3), (3, NULL)' );
+		$this->assertQuery( 'UPDATE t SET value = value * 1.5' );
+		$this->assertSame(
+			array( '2', '5', null ),
+			array_column( $this->assertQuery( 'SELECT value FROM t ORDER BY id' ), 'value' )
+		);
+	}
+
+	public function testInsertFromSelectEvaluatesValuesOnce(): void {
+		$this->assertQuery( 'CREATE TABLE t (value INT)' );
+		$this->assertQuery( 'INSERT INTO t SELECT CAST(RAND(1) * 1000 AS SIGNED) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) s' );
+
+		// The driver evaluates the first row once more to read the column names.
+		$expected = $this->assertQuery( 'SELECT CAST(RAND(1) * 1000 AS SIGNED) AS value FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5) s' );
+		$this->assertSame(
+			array_slice( array_column( $expected, 'value' ), 2 ),
+			array_column( $this->assertQuery( 'SELECT value FROM t' ), 'value' )
+		);
+	}
+
+	public function testInvalidNumbersAreRejectedInIntegerColumnsInStrictMode(): void {
+		$this->assertQuery( 'CREATE TABLE t (value INT)' );
+		$is_legacy_sqlite = version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' );
+		if ( $is_legacy_sqlite ) {
+			$this->markTestSkipped( 'STRICT tables are not supported.' );
+		}
+		foreach ( array( "'abc'", "''", "'1.5px'" ) as $value ) {
+			$this->assertQueryError(
+				"INSERT INTO t VALUES ($value)",
+				'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store TEXT value in INTEGER column t.value'
+			);
+		}
+	}
+
 	public function testCastValuesOnInsertInNonStrictMode(): void {
 		$this->assertQuery( "SET SESSION sql_mode = ''" );
 
@@ -17833,7 +17923,7 @@ END;
 		$this->assertSame( '1', $result[4]->value );
 		$this->assertSame( '2', $result[5]->value );
 		$this->assertSame( '3', $result[6]->value );
-		$this->assertSame( '4', $result[7]->value ); // TODO: 5 in MySQL
+		$this->assertSame( '5', $result[7]->value );
 		$this->assertSame( '0', $result[8]->value ); // TODO: 5 in MySQL
 		$this->assertSame( '0', $result[9]->value ); // TODO: 6 in MySQL
 		$this->assertQuery( 'DROP TABLE t' );
@@ -18110,14 +18200,15 @@ END;
 		$this->assertQuery( "UPDATE t SET value = '3.0'" );
 		$this->assertSame( '3', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
+		$this->assertQuery( "UPDATE t SET value = '4.5'" );
+		$this->assertSame( '5', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
+
 		$is_legacy_sqlite = version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' );
 		if ( $is_legacy_sqlite ) {
-			$this->assertQuery( "UPDATE t SET value = '4.5'" );
 			$this->assertQuery( 'UPDATE t SET value = 0x05' );
 			$this->assertQuery( "UPDATE t SET value = x'06'" );
 		} else {
 			// TODO: These are supported in MySQL:
-			$this->assertQueryError( "UPDATE t SET value = '4.5'", 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store REAL value in INTEGER column t.value' );
 			$this->assertQueryError( 'UPDATE t SET value = 0x05', 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store BLOB value in INTEGER column t.value' );
 			$this->assertQueryError( "UPDATE t SET value = x'06'", 'SQLSTATE[23000]: Integrity constraint violation: 19 cannot store BLOB value in INTEGER column t.value' );
 		}
@@ -18398,7 +18489,7 @@ END;
 		$this->assertSame( '3', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( "UPDATE t SET value = '4.5'" );
-		$this->assertSame( '4', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 5 in MySQL
+		$this->assertSame( '5', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = 0x05' );
 		$this->assertSame( '0', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 5 in MySQL

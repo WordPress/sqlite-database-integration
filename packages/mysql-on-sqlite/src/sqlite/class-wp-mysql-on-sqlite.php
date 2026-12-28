@@ -6627,6 +6627,15 @@ class WP_MySQL_On_SQLite extends PDO {
 			$from = $this->translate(
 				$node->get_first_child_node( 'queryExpressionOrParens' )
 			);
+
+			/*
+			 * Type casting can reference a value multiple times. The LIMIT clause
+			 * prevents SQLite from merging the original SELECT to the wrapper and
+			 * evaluating its expressions, such as RAND(), for each reference.
+			 *
+			 * See: https://www.sqlite.org/optoverview.html#flattening
+			 */
+			$from = 'SELECT * FROM (' . $from . ') LIMIT -1';
 		} else {
 			// SET c1 = v1, c2 = v2, ...
 			$values = array();
@@ -7498,6 +7507,62 @@ class WP_MySQL_On_SQLite extends PDO {
 					$translated_value,
 					null === $target_column ? '' : ', ' . $target_column
 				);
+			case 'bool':
+			case 'boolean':
+			case 'tinyint':
+			case 'smallint':
+			case 'mediumint':
+			case 'int':
+			case 'integer':
+			case 'bigint':
+				/*
+				 * MySQL rounds fractions to the nearest integer, with halves away
+				 * from zero, and accepts numeric strings in any notation, such as
+				 * '1.5' or '1e3'. SQLite truncates fractions, casts '1e3' to 1,
+				 * and rejects fractions in STRICT tables.
+				 *
+				 * Values that are not valid numbers are:
+				 *   1. In strict mode, kept as they are and rejected by SQLite.
+				 *   2. In non-strict mode, cast to a number, like in MySQL.
+				 *
+				 * The fraction is doubled and truncated to get the amount to add.
+				 * ROUND() is not used, as SQLite can add 0.5 to the number and
+				 * truncate it, which rounds 0.49999999999999994 to 1.
+				 *
+				 * Numbers of 2^52 or more have no fraction and are only cast.
+				 *
+				 * TODO: Handle values that are out of range for the column type.
+				 */
+
+				// Integer literals can be saved as they are, when they surely fit.
+				if ( 1 === preg_match( '/^\d{1,18}$/D', $translated_value ) ) {
+					return $translated_value;
+				}
+
+				$value  = null === $target_column ? $translated_value : 'value';
+				$number = sprintf( 'CAST(%s AS NUMERIC)', $value );
+				if ( $is_strict_mode ) {
+					// SQLite compares a number and a string as numbers only when
+					// the whole string is a valid number. Otherwise, they differ.
+					$is_valid = "$number = $value";
+					$fallback = $value;
+				} else {
+					// The integer part of a string is exact, unless it has an exponent.
+					$is_valid = '1';
+					$fallback = "CAST(CASE WHEN typeof($value) = 'text' AND $value NOT GLOB '*[eE]*' THEN $value ELSE $number END AS INTEGER)";
+				}
+				$integer = "CAST($number AS INTEGER)";
+				$rounded = "$integer + CAST(($number - $integer) * 2 AS INTEGER)";
+				$cast    = "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $is_valid THEN $rounded ELSE $fallback END";
+
+				/*
+				 * In an UPDATE, the value can be any expression. Evaluate it in
+				 * a subquery that references the target column, so that SQLite
+				 * runs it once for each row (see the "bit" type above).
+				 */
+				return null === $target_column
+					? $cast
+					: sprintf( '(SELECT %s FROM (SELECT %s AS value, %s))', $cast, $translated_value, $target_column );
 			default:
 				/*
 				 * For all other data types, cast to the SQLite types as follows:
