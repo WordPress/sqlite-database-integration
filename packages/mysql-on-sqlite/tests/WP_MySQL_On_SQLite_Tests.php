@@ -18976,7 +18976,8 @@ END;
 			'mixed case'       => array( "'4a4B'", 'JK' ),
 			'zero byte'        => array( "'610062'", "a\0b" ),
 			'not UTF-8'        => array( "'FF'", "\xFF" ),
-			'empty'            => array( "''", '' ),
+			// PDO SQLite returns an empty BLOB as NULL on PHP < 8.1.
+			'empty'            => array( "''", PHP_VERSION_ID < 80100 ? null : '' ),
 			'number'           => array( '41', 'A' ),
 			'odd length'       => array( "'123'", "\x01\x23" ),
 			'NULL'             => array( 'NULL', null ),
