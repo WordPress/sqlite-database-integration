@@ -6627,6 +6627,15 @@ class WP_MySQL_On_SQLite extends PDO {
 			$from = $this->translate(
 				$node->get_first_child_node( 'queryExpressionOrParens' )
 			);
+
+			/*
+			 * Type casting can reference a value multiple times. The LIMIT clause
+			 * prevents SQLite from merging the original SELECT to the wrapper and
+			 * evaluating its expressions, such as RAND(), for each reference.
+			 *
+			 * See: https://www.sqlite.org/optoverview.html#flattening
+			 */
+			$from = 'SELECT * FROM (' . $from . ') LIMIT -1';
 		} else {
 			// SET c1 = v1, c2 = v2, ...
 			$values = array();
@@ -7522,28 +7531,29 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * TODO: Handle values that are out of range for the column type.
 				 */
 
-				// Integer literals can be saved as they are.
-				if ( ctype_digit( $translated_value ) ) {
+				// Integer literals can be saved as they are, when they surely fit.
+				if ( 1 === preg_match( '/^\d{1,18}$/D', $translated_value ) ) {
 					return $translated_value;
 				}
 
 				$value  = null === $target_column ? $translated_value : 'value';
 				$number = sprintf( 'CAST(%s AS NUMERIC)', $value );
-				$cast   = sprintf(
-					"CASE WHEN typeof(%s) = 'real' AND ABS(%s) < 4503599627370496%s THEN CAST(ROUND(%s) AS INTEGER) ELSE %s END",
-					$number,
-					$number,
+				if ( $is_strict_mode ) {
 					// SQLite compares a number and a string as numbers only when
 					// the whole string is a valid number. Otherwise, they differ.
-					$is_strict_mode ? sprintf( ' AND %s = %s', $number, $value ) : '',
-					$number,
-					$is_strict_mode ? $value : sprintf( 'CAST(%s AS INTEGER)', $number )
-				);
+					$is_valid = "$number = $value";
+					$fallback = $value;
+				} else {
+					// The integer part of a string is exact, unless it has an exponent.
+					$is_valid = '1';
+					$fallback = "CAST(CASE WHEN typeof($value) = 'text' AND $value NOT GLOB '*[eE]*' THEN $value ELSE $number END AS INTEGER)";
+				}
+				$cast = "CASE WHEN typeof($number) = 'real' AND ABS($number) < 4503599627370496 AND $is_valid THEN CAST(ROUND($number) AS INTEGER) ELSE $fallback END";
 
 				/*
 				 * In an UPDATE, the value can be any expression. Evaluate it in
 				 * a subquery that references the target column, so that SQLite
-				 * runs it for each row (see the "bit" type above).
+				 * runs it once for each row (see the "bit" type above).
 				 */
 				return null === $target_column
 					? $cast

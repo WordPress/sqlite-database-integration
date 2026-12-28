@@ -17852,10 +17852,12 @@ END;
 			$data[ "$name, non-strict mode" ] = array( '', $value[0], $value[1] );
 		}
 
-		$data['partial number, non-strict mode']     = array( '', "'1.5px'", '2' );
-		$data['text, non-strict mode']               = array( '', "'abc'", '0' );
-		$data['empty string, non-strict mode']       = array( '', "''", '0' );
-		$data['out of range value, non-strict mode'] = array( '', '1e30', '9223372036854775807' );
+		$data['partial number, non-strict mode']       = array( '', "'1.5px'", '2' );
+		$data['text, non-strict mode']                 = array( '', "'abc'", '0' );
+		$data['empty string, non-strict mode']         = array( '', "''", '0' );
+		$data['out of range value, non-strict mode']   = array( '', '1e30', '9223372036854775807' );
+		$data['large literal, non-strict mode']        = array( '', '9223372036854775808', '9223372036854775807' );
+		$data['large decimal string, non-strict mode'] = array( '', "'9007199254740993.0'", '9007199254740993' );
 		return $data;
 	}
 
@@ -17866,6 +17868,18 @@ END;
 		$this->assertSame(
 			array( '2', '5', null ),
 			array_column( $this->assertQuery( 'SELECT value FROM t ORDER BY id' ), 'value' )
+		);
+	}
+
+	public function testInsertFromSelectEvaluatesValuesOnce(): void {
+		$this->assertQuery( 'CREATE TABLE t (value INT)' );
+		$this->assertQuery( 'INSERT INTO t SELECT CAST(RAND(1) * 1000 AS SIGNED) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) s' );
+
+		// The driver evaluates the first row once more to read the column names.
+		$expected = $this->assertQuery( 'SELECT CAST(RAND(1) * 1000 AS SIGNED) AS value FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5) s' );
+		$this->assertSame(
+			array_slice( array_column( $expected, 'value' ), 2 ),
+			array_column( $this->assertQuery( 'SELECT value FROM t' ), 'value' )
 		);
 	}
 

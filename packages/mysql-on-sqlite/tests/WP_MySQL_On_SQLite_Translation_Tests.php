@@ -223,7 +223,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'INSERT INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM `t2`) WHERE true',
+				'INSERT INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM (SELECT * FROM `t2`) LIMIT -1) WHERE true',
 			),
 			'INSERT INTO t1 SELECT * FROM t2'
 		);
@@ -260,7 +260,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'INSERT INTO `t1` (`c1`, `c2`) SELECT CAST(`c1` AS TEXT), CAST(`c2` AS TEXT) FROM (SELECT * FROM `t2`) WHERE true',
+				'INSERT INTO `t1` (`c1`, `c2`) SELECT CAST(`c1` AS TEXT), CAST(`c2` AS TEXT) FROM (SELECT * FROM (SELECT * FROM `t2`) LIMIT -1) WHERE true',
 			),
 			'INSERT INTO t1 SELECT * FROM t2'
 		);
@@ -305,7 +305,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'REPLACE INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM `t2`) WHERE true',
+				'REPLACE INTO `t1` (`c1`, `c2`) SELECT ' . $this->getIntegerCast( '`c1`' ) . ', ' . $this->getIntegerCast( '`c2`' ) . ' FROM (SELECT * FROM (SELECT * FROM `t2`) LIMIT -1) WHERE true',
 			),
 			'REPLACE INTO t1 SELECT * FROM t2'
 		);
@@ -342,7 +342,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'SELECT * FROM (SELECT * FROM `t2`) LIMIT 1',
-				'REPLACE INTO `t1` (`c1`, `c2`) SELECT CAST(`c1` AS TEXT), CAST(`c2` AS TEXT) FROM (SELECT * FROM `t2`) WHERE true',
+				'REPLACE INTO `t1` (`c1`, `c2`) SELECT CAST(`c1` AS TEXT), CAST(`c2` AS TEXT) FROM (SELECT * FROM (SELECT * FROM `t2`) LIMIT -1) WHERE true',
 			),
 			'REPLACE INTO t1 SELECT * FROM t2'
 		);
