@@ -17592,6 +17592,67 @@ END;
 		$this->assertSame( array(), $this->getLastColumnMeta() );
 	}
 
+	/**
+	 * @dataProvider getTimeConversionData
+	 */
+	public function testTimeValues( string $value, ?string $strict, string $non_strict ): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT PRIMARY KEY, value TIME)' );
+
+		$this->assertQuery( "SET SESSION sql_mode = ''" );
+		$this->assertQuery( "INSERT INTO t VALUES (1, $value)" );
+		$this->assertQuery( 'INSERT INTO t VALUES (2, NULL)' );
+		$this->assertQuery( "UPDATE t SET value = $value WHERE id = 2" );
+		$this->assertSame(
+			array( $non_strict, $non_strict ),
+			array_column( $this->assertQuery( 'SELECT value FROM t ORDER BY id' ), 'value' )
+		);
+
+		$this->assertQuery( "SET SESSION sql_mode = 'STRICT_TRANS_TABLES'" );
+		if ( null === $strict ) {
+			$this->assertQueryError(
+				"INSERT INTO t VALUES (3, $value)",
+				sprintf( "Incorrect time value: '%s'", trim( $value, "'" ) )
+			);
+		} else {
+			$this->assertQuery( "INSERT INTO t VALUES (3, $value)" );
+			$this->assertSame( $strict, $this->assertQuery( 'SELECT value FROM t WHERE id = 3' )[0]->value );
+		}
+	}
+
+	public function getTimeConversionData(): array {
+		// The expected values were verified with MySQL 8.0.
+		return array(
+			// Value, result in strict mode (null for an error), result in non-strict mode.
+			'no zero padding'             => array( "'8:5:9'", '08:05:09', '08:05:09' ),
+			'hours and minutes'           => array( "'8:05'", '08:05:00', '08:05:00' ),
+			'more than a day'             => array( "'25:00:00'", '25:00:00', '25:00:00' ),
+			'three-digit hours'           => array( "'100:30'", '100:30:00', '100:30:00' ),
+			'negative'                    => array( "'-05:30:15'", '-05:30:15', '-05:30:15' ),
+			'negative zero'               => array( "'-0:0:0'", '00:00:00', '00:00:00' ),
+			'days'                        => array( "'1 10:20:30'", '34:20:30', '34:20:30' ),
+			'days and hours'              => array( "'1 10'", '34:00:00', '34:00:00' ),
+			'negative days'               => array( "'-1 02:00'", '-26:00:00', '-26:00:00' ),
+			'string without separators'   => array( "'101112'", '10:11:12', '10:11:12' ),
+			'number'                      => array( '101112', '10:11:12', '10:11:12' ),
+			'short number'                => array( '123', '00:01:23', '00:01:23' ),
+			'negative number'             => array( '-101112', '-10:11:12', '-10:11:12' ),
+			'number with a fraction'      => array( '101112.7', '10:11:13', '10:11:13' ),
+			'date and time'               => array( "'2024-01-02 10:11:12'", '10:11:12', '10:11:12' ),
+			'number with a date'          => array( '20240102101112', '10:11:12', '10:11:12' ),
+			'fraction rounded down'       => array( "'10:11:12.499999'", '10:11:12', '10:11:12' ),
+			'fraction rounded up'         => array( "'10:59:59.9'", '11:00:00', '11:00:00' ),
+			'surrounding spaces'          => array( "' 10:11:12 '", '10:11:12', '10:11:12' ),
+			'empty string'                => array( "''", '00:00:00', '00:00:00' ),
+			'largest value'               => array( "'838:59:59'", '838:59:59', '838:59:59' ),
+			'above the largest value'     => array( "'839:00:00'", null, '838:59:59' ),
+			'below the smallest value'    => array( "'-839:00:00'", null, '-838:59:59' ),
+			'invalid minutes'             => array( "'10:60:00'", null, '00:00:00' ),
+			'invalid seconds in a number' => array( '6070', null, '00:00:00' ),
+			'text'                        => array( "'abc'", null, '00:00:00' ),
+			'text after a time'           => array( "'10:11 PM'", null, '10:11:00' ),
+		);
+	}
+
 	public function testCastValuesOnInsert(): void {
 		// INTEGER
 		$this->assertQuery( 'CREATE TABLE t (value INT)' );
@@ -17735,10 +17796,10 @@ END;
 
 		$result = $this->assertQuery( 'SELECT * FROM t' );
 		$this->assertSame( null, $result[0]->value );
-		$this->assertSame( '12:00:00', $result[1]->value ); // TODO: 00:00:00 in MySQL
-		$this->assertSame( '12:00:00', $result[2]->value ); // TODO: 00:00:01 in MySQL
-		$this->assertSame( '12:00:00', $result[3]->value ); // TODO: 00:00:01 in MySQL
-		$this->assertSame( '12:00:00', $result[4]->value ); // TODO: 00:01:23 in MySQL
+		$this->assertSame( '00:00:00', $result[1]->value );
+		$this->assertSame( '00:00:01', $result[2]->value );
+		$this->assertSame( '00:00:00', $result[3]->value );
+		$this->assertSame( '00:01:23', $result[4]->value );
 		$this->assertSame( '18:30:00', $result[5]->value );
 		$this->assertSame( '18:30:00', $result[6]->value );
 		$this->assertQuery( 'DROP TABLE t' );
@@ -17946,10 +18007,10 @@ END;
 
 		$result = $this->assertQuery( 'SELECT * FROM t' );
 		$this->assertSame( null, $result[0]->value );
-		$this->assertSame( '12:00:00', $result[1]->value ); // TODO: 00:00:00 in MySQL
-		$this->assertSame( '12:00:00', $result[2]->value ); // TODO: 00:00:01 in MySQL
-		$this->assertSame( '12:00:00', $result[3]->value ); // TODO: 00:00:00 in MySQL
-		$this->assertSame( '12:00:00', $result[4]->value ); // TODO: 00:01:23 in MySQL
+		$this->assertSame( '00:00:00', $result[1]->value );
+		$this->assertSame( '00:00:01', $result[2]->value );
+		$this->assertSame( '00:00:00', $result[3]->value );
+		$this->assertSame( '00:01:23', $result[4]->value );
 		$this->assertSame( '18:30:00', $result[5]->value );
 		$this->assertSame( '18:30:00', $result[6]->value );
 		$this->assertQuery( 'DROP TABLE t' );
@@ -18262,16 +18323,16 @@ END;
 		$this->assertSame( null, $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = FALSE' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:00 in MySQL
+		$this->assertSame( '00:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = TRUE' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:01 in MySQL
+		$this->assertSame( '00:00:01', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = 0' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:00 in MySQL
+		$this->assertSame( '00:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = 123' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:01:23 in MySQL
+		$this->assertSame( '00:01:23', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( "UPDATE t SET value = '18:30:00'" );
 		$this->assertSame( '18:30:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
@@ -18548,16 +18609,16 @@ END;
 		$this->assertSame( null, $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = FALSE' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:00 in MySQL
+		$this->assertSame( '00:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = TRUE' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:01 in MySQL
+		$this->assertSame( '00:00:01', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = 0' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:00:00 in MySQL
+		$this->assertSame( '00:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( 'UPDATE t SET value = 123' );
-		$this->assertSame( '12:00:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value ); // TODO: 00:01:23 in MySQL
+		$this->assertSame( '00:01:23', $this->assertQuery( 'SELECT * FROM t' )[0]->value );
 
 		$this->assertQuery( "UPDATE t SET value = '18:30:00'" );
 		$this->assertSame( '18:30:00', $this->assertQuery( 'SELECT * FROM t' )[0]->value );

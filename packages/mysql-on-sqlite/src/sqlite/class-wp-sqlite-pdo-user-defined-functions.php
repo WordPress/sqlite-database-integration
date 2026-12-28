@@ -92,6 +92,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
 		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
+		'_helper_to_time_value'        => '_helper_to_time_value',
 	);
 
 	/**
@@ -1233,6 +1234,93 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			throw new Exception( 'BIT values that use the 64th bit are not supported.' );
 		}
 		return (string) $bit_value;
+	}
+
+	/**
+	 * A helper to convert a string to the value of a TIME column.
+	 *
+	 * MySQL accepts these formats, with an optional minus sign and fraction:
+	 *   - 'H:M', 'H:M:S', 'D H', 'D H:M', and 'D H:M:S', without zero padding.
+	 *   - 'HHMMSS', aligned to the right. For example, '123' is 00:01:23.
+	 *   - A date and time, from which only the time is used.
+	 *
+	 * In strict mode, a value that is out of range or followed by other text is
+	 * invalid. In non-strict mode, MySQL saves the nearest value or ignores the
+	 * text. Minutes and seconds above 59 are invalid in both modes.
+	 *
+	 * See: https://dev.mysql.com/doc/refman/8.4/en/time.html
+	 *
+	 * @param string $value     The value to convert.
+	 * @param int    $is_strict Whether strict mode is enabled.
+	 * @return string|null      The time in the "HH:MM:SS" format, or NULL when invalid.
+	 */
+	public function _helper_to_time_value( $value, $is_strict ) {
+		$value = trim( $value );
+		if ( '' === $value ) {
+			return '00:00:00';
+		}
+
+		$fraction = '(?:\.(?<fraction>\d*))?';
+		if (
+			preg_match( "~^(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+|T)(?<h>\d{1,2}):(?<m>\d{1,2})(?::(?<s>\d{1,2})$fraction)?~", $value, $match )
+			|| preg_match( "~^(\d{4})(\d{2})(\d{2})(?<h>\d{2})(?<m>\d{2})(?<s>\d{2})$fraction~", $value, $match )
+		) {
+			// Date and time.
+			$is_zero_date = 0 === (int) $match[1] && 0 === (int) $match[2] && 0 === (int) $match[3];
+			if ( (int) $match['h'] > 23 || ( ! $is_zero_date && ! checkdate( (int) $match[2], (int) $match[3], (int) $match[1] ) ) ) {
+				return null;
+			}
+			$hours   = (int) $match['h'];
+			$minutes = (int) $match['m'];
+			$seconds = (int) ( $match['s'] ?? 0 );
+		} elseif (
+			preg_match( "~^-?(?<d>\d+)\s+(?<h>\d+)(?::(?<m>\d+)(?::(?<s>\d+)$fraction)?)?~", $value, $match )
+			|| preg_match( "~^-?(?<d>)(?<h>\d*):(?<m>\d+)(?::(?<s>\d+)$fraction)?~", $value, $match )
+		) {
+			// Hours, minutes, and seconds, with optional days.
+			$hours   = (int) $match['d'] * 24 + (int) $match['h'];
+			$minutes = (int) ( $match['m'] ?? 0 );
+			$seconds = (int) ( $match['s'] ?? 0 );
+		} elseif ( preg_match( "~^-?(?<number>\d+)$fraction~", $value, $match ) ) {
+			// A number in the "HHMMSS" format.
+			$number  = (int) $match['number'];
+			$hours   = intdiv( $number, 10000 );
+			$minutes = intdiv( $number, 100 ) % 100;
+			$seconds = $number % 100;
+		} else {
+			return null;
+		}
+
+		if ( $minutes > 59 || $seconds > 59 ) {
+			return null;
+		}
+
+		// Reject text after the value.
+		if ( $is_strict && strlen( $match[0] ) < strlen( $value ) ) {
+			return null;
+		}
+
+		// Round a fraction to the nearest second.
+		$total = $hours * 3600 + $minutes * 60 + $seconds;
+		if ( (int) substr( $match['fraction'] ?? '', 0, 1 ) >= 5 ) {
+			++$total;
+		}
+
+		// The largest value is 838:59:59.
+		if ( $total > 3020399 ) {
+			if ( $is_strict ) {
+				return null;
+			}
+			$total = 3020399;
+		}
+
+		return sprintf(
+			'%s%02d:%02d:%02d',
+			'-' === $value[0] && $total > 0 ? '-' : '',
+			intdiv( $total, 3600 ),
+			intdiv( $total, 60 ) % 60,
+			$total % 60
+		);
 	}
 
 	/**
