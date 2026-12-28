@@ -6558,7 +6558,8 @@ class WP_MySQL_On_SQLite extends PDO {
 				// When a column value is included, we need to apply type casting.
 				$position          = array_search( $column['COLUMN_NAME'], $insert_list, true );
 				$identifier        = $this->quote_sqlite_identifier( $select_list[ $position ] );
-				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $identifier );
+				$value             = $this->convert_unhex_value( $column['DATA_TYPE'], $identifier, $node );
+				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $value );
 				$is_auto_increment = str_contains( $column['EXTRA'], 'auto_increment' );
 
 				/*
@@ -6764,7 +6765,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				// Emulate "column = DEFAULT".
 				$value = null === $default ? 'NULL' : $this->format_sqlite_column_default( $column_info );
 			} else {
-				$value = $this->translate( $expr );
+				$value = $this->convert_unhex_value( $data_type, $this->translate( $expr ), $expr );
 			}
 
 			// Apply type casting.
@@ -7528,6 +7529,54 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Convert UNHEX() bytes to text when they are saved to a non-binary column.
+	 *
+	 * UNHEX() is translated to a BLOB value, which SQLite STRICT tables reject
+	 * in INTEGER, REAL, and TEXT columns. MySQL reads the bytes as a string, so
+	 * UNHEX('3132') is saved as 12 to an INT column.
+	 *
+	 * Hexadecimal and bit literals are BLOB values in SQLite as well, but MySQL
+	 * reads them as integers in a numeric context (0x3132 is 12594, not 12).
+	 * Expressions that contain them are therefore left unchanged.
+	 *
+	 * @param  string         $mysql_data_type  The MySQL data type of the target column.
+	 * @param  string         $translated_value The value, translated to SQLite.
+	 * @param  WP_Parser_Node $node             The AST node that the value comes from.
+	 * @return string                           The converted value.
+	 */
+	private function convert_unhex_value( string $mysql_data_type, string $translated_value, WP_Parser_Node $node ): string {
+		$mysql_data_type = strtolower( $mysql_data_type );
+		if ( 'bit' === $mysql_data_type || 'BLOB' === self::DATA_TYPE_STRING_MAP[ $mysql_data_type ] ) {
+			return $translated_value;
+		}
+
+		// Avoid walking the AST for queries that don't use UNHEX() at all.
+		if (
+			false === strpos( $translated_value, 'UNHEX(' )
+			&& false === stripos( (string) $this->last_mysql_query, 'UNHEX' )
+		) {
+			return $translated_value;
+		}
+
+		$has_unhex = false;
+		foreach ( $node->get_descendant_tokens() as $token ) {
+			if ( WP_MySQL_Lexer::HEX_NUMBER === $token->id || WP_MySQL_Lexer::BIN_NUMBER === $token->id ) {
+				return $translated_value;
+			}
+			$has_unhex = $has_unhex || 0 === strcasecmp( 'UNHEX', $token->get_value() );
+		}
+		if ( ! $has_unhex ) {
+			return $translated_value;
+		}
+		return sprintf(
+			"CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS TEXT) ELSE %s END",
+			$translated_value,
+			$translated_value,
+			$translated_value
+		);
+	}
+
+	/**
 	 * Get the database name as it is saved in the information schema tables.
 	 *
 	 * @param  string|null $db_name Optional. The database name to use. Defaults to the current database name.
@@ -7765,6 +7814,8 @@ class WP_MySQL_On_SQLite extends PDO {
 					if ( 'BLOB' === $type ) {
 						// STRICT tables reject a TEXT default in a BLOB column.
 						$default_clause = sprintf( 'CAST(%s AS BLOB)', $default_clause );
+					} else {
+						$default_clause = $this->convert_unhex_value( $column['DATA_TYPE'], $default_clause, $expr );
 					}
 					$query .= sprintf( ' DEFAULT (%s)', $default_clause );
 				} else {

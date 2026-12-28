@@ -18986,6 +18986,57 @@ END;
 		);
 	}
 
+	/**
+	 * @dataProvider getUnhexSavedValues
+	 */
+	public function testUnhexSavedToNonBinaryColumns( string $column_type, string $hex, string $expected ): void {
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
+			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type DEFAULT (UNHEX('$hex')))" );
+			$this->assertQuery( "INSERT INTO t (id, v) VALUES (1, UNHEX('$hex'))" );
+			$this->assertQuery( "INSERT INTO t SET id = 2, v = UNHEX('$hex')" );
+			$this->assertQuery( "INSERT INTO t (id, v) SELECT 3, UNHEX('$hex')" );
+			$this->assertQuery( 'INSERT INTO t (id, v) VALUES (4, NULL)' );
+			$this->assertQuery( "UPDATE t SET v = UNHEX('$hex') WHERE id = 4" );
+			$this->assertQuery( 'INSERT INTO t (id) VALUES (5)' );
+
+			$result = $this->assertQuery( 'SELECT v FROM t ORDER BY id' );
+			$this->assertSame( array_fill( 0, 5, $expected ), array_map( 'strval', array_column( $result, 'v' ) ) );
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
+	public static function getUnhexSavedValues(): array {
+		return array(
+			'INT'     => array( 'INT', '3132', '12' ),
+			'BIGINT'  => array( 'BIGINT', '2D35', '-5' ),
+			'DECIMAL' => array( 'DECIMAL(5,2)', '312E35', '1.5' ),
+			'DOUBLE'  => array( 'DOUBLE', '312E35', '1.5' ),
+			'VARCHAR' => array( 'VARCHAR(20)', '4142', 'AB' ),
+			'TEXT'    => array( 'TEXT', '4142', 'AB' ),
+			'DATE'    => array( 'DATE', '323032352D30312D3032', '2025-01-02' ),
+			'YEAR'    => array( 'YEAR', '32303235', '2025' ),
+		);
+	}
+
+	/**
+	 * @dataProvider getInvalidIntegerBytes
+	 */
+	public function testInvalidBytesSavedToIntegerColumnInStrictMode( string $values ): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, v INT, b BINARY(1))' );
+		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
+		$this->expectExceptionMessage( 'INTEGER column t.v' );
+		$this->assertQuery( "INSERT INTO t (id, v, b) VALUES $values" );
+	}
+
+	public static function getInvalidIntegerBytes(): array {
+		return array(
+			'not a number'          => array( "(1, UNHEX('4142'), NULL)" ),
+			// MySQL saves 49 here. Saving 1 would be wrong, so it stays an error.
+			'literal next to UNHEX' => array( "(1, 0x31, UNHEX('41'))" ),
+		);
+	}
+
 	public function testSubstringFunction(): void {
 		$result = $this->assertQuery( "SELECT SUBSTRING('abcdef', 1, 3) AS s" );
 		$this->assertSame( 'abc', $result[0]->s );
