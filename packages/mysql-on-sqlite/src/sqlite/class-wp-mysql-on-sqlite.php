@@ -5220,6 +5220,16 @@ class WP_MySQL_On_SQLite extends PDO {
 				)
 			);
 		}
+
+		/*
+		 * In MySQL, the "/" operator keeps the fraction, even for two integers.
+		 * In SQLite, 7 / 2 is 3. Multiply the dividend by 1.0 to get a fraction.
+		 * "*" and "/" have the same precedence and are evaluated from left to
+		 * right in SQLite, so this applies to the whole dividend.
+		 */
+		if ( $operator instanceof WP_Parser_Token && WP_MySQL_Lexer::DIV_OPERATOR === $operator->id ) {
+			return sprintf( '%s * 1.0 / %s', $sql, $this->translate( $operand ) );
+		}
 		return sprintf( '%s %s %s', $sql, $this->translate( $operator ), $this->translate( $operand ) );
 	}
 

@@ -17592,6 +17592,59 @@ END;
 		$this->assertSame( array(), $this->getLastColumnMeta() );
 	}
 
+	/**
+	 * @dataProvider getDivisionData
+	 */
+	public function testDivisionKeepsFraction( string $expression, ?float $expected ): void {
+		$this->assertQuery( 'CREATE TABLE t (a INT, b INT, c DOUBLE)' );
+		$this->assertQuery( 'INSERT INTO t VALUES (7, 2, 0.5)' );
+
+		$result = $this->assertQuery( "SELECT $expression AS result FROM t" );
+		if ( null === $expected ) {
+			$this->assertNull( $result[0]->result );
+		} else {
+			$this->assertEqualsWithDelta( $expected, (float) $result[0]->result, 0.0001 );
+		}
+	}
+
+	public function getDivisionData(): array {
+		// The expected values were verified with MySQL 8.0.
+		return array(
+			'literals'                    => array( '7/2', 3.5 ),
+			'columns'                     => array( 'a / b', 3.5 ),
+			'negative dividend'           => array( '-a / b', -3.5 ),
+			'fraction below one'          => array( 'b / a', 0.2857 ),
+			'no remainder'                => array( '6 / 3', 2.0 ),
+			'repeated division'           => array( 'a / b / 4', 0.875 ),
+			'division and multiplication' => array( 'a / b * 2', 7.0 ),
+			'multiplication and division' => array( '3 * a / b', 10.5 ),
+			'modulo and division'         => array( '17 % a / b', 1.5 ),
+			'subtraction and division'    => array( '10 - a / b', 6.5 ),
+			'division and addition'       => array( 'a / b + 1 / 4', 3.75 ),
+			'parentheses'                 => array( '(a + 2) / (b + 2)', 2.25 ),
+			'floating-point divisor'      => array( 'a / c', 14.0 ),
+			'numeric strings'             => array( "'7' / '2'", 3.5 ),
+			'aggregate functions'         => array( 'SUM(a) / (COUNT(*) + 1)', 3.5 ),
+			'division by zero'            => array( 'a / 0', null ),
+			'null'                        => array( 'a / NULL', null ),
+		);
+	}
+
+	public function testDivisionInOtherClauses(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, a INT, b INT, c DOUBLE)' );
+		$this->assertQuery( 'INSERT INTO t VALUES (1, 1, 2, 0), (2, 1, 4, 0), (3, 1, 8, 0)' );
+
+		$result = $this->assertQuery( 'SELECT id FROM t WHERE a / b > 0.2 ORDER BY a / b' );
+		$this->assertSame( array( '2', '1' ), array_column( $result, 'id' ) );
+
+		$result = $this->assertQuery( 'SELECT id FROM t GROUP BY id HAVING SUM(a) / SUM(b) < 0.2' );
+		$this->assertSame( array( '3' ), array_column( $result, 'id' ) );
+
+		$this->assertQuery( 'UPDATE t SET c = a / b' );
+		$result = $this->assertQuery( 'SELECT c FROM t ORDER BY id' );
+		$this->assertSame( array( '0.5', '0.25', '0.125' ), array_column( $result, 'c' ) );
+	}
+
 	public function testCastValuesOnInsert(): void {
 		// INTEGER
 		$this->assertQuery( 'CREATE TABLE t (value INT)' );
