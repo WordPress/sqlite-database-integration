@@ -19023,6 +19023,10 @@ END;
 	 * @dataProvider getInvalidIntegerBytes
 	 */
 	public function testInvalidBytesSavedToIntegerColumnInStrictMode( string $values ): void {
+		if ( version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' ) ) {
+			$this->markTestSkipped( 'SQLite < 3.37.0 has no STRICT tables, so it accepts any value.' );
+		}
+
 		$this->assertQuery( 'CREATE TABLE t (id INT, v INT, b BINARY(1))' );
 		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
 		$this->expectExceptionMessage( 'INTEGER column t.v' );
