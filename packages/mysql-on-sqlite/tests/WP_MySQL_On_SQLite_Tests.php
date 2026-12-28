@@ -19002,6 +19002,10 @@ END;
 
 			$result = $this->assertQuery( 'SELECT v FROM t ORDER BY id' );
 			$this->assertSame( array_fill( 0, 5, $expected ), array_map( 'strval', array_column( $result, 'v' ) ) );
+
+			// A value stored as BLOB would not be equal to a string.
+			$result = $this->assertQuery( "SELECT id FROM t WHERE v = '$expected'" );
+			$this->assertCount( 5, $result );
 			$this->assertQuery( 'DROP TABLE t' );
 		}
 	}
