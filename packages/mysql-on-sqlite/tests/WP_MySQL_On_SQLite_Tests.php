@@ -19463,6 +19463,23 @@ END;
 		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_shadow LIKE src_shadow' ) );
 		$this->assertQuery( 'DROP TEMPORARY TABLE dst_shadow' );
 
+		// Verify persistent clone has the compound PRIMARY KEY unique index on (id, y).
+		$main_indexes = $this->sqlite->query( "PRAGMA main.index_list('dst_shadow')" )->fetchAll( PDO::FETCH_ASSOC );
+		$main_primary = null;
+		foreach ( $main_indexes as $index ) {
+			if ( '_wp_sqlite_dst_shadow__primary' === $index['name'] ) {
+				$main_primary = $index;
+				break;
+			}
+		}
+		$this->assertNotNull( $main_primary );
+		$this->assertSame( 1, (int) $main_primary['unique'] );
+		$main_primary_cols = array_column(
+			$this->sqlite->query( "PRAGMA main.index_info('_wp_sqlite_dst_shadow__primary')" )->fetchAll( PDO::FETCH_ASSOC ),
+			'name'
+		);
+		$this->assertSame( array( 'id', 'y' ), $main_primary_cols );
+
 		// Persistent clone must still enforce UNIQUE(x) and compound PK UNIQUE(id, y).
 		$this->assertQuery( 'INSERT INTO dst_shadow (id, x, y) VALUES (1, 10, 100)' );
 		$this->assertQueryError(
@@ -19476,6 +19493,22 @@ END;
 
 		// Shadowing in the opposite direction: temporary clone alongside persistent table.
 		$this->assertSame( 0, $this->assertQuery( 'CREATE TEMPORARY TABLE dst_shadow LIKE src_shadow' ) );
+		$temp_indexes = $this->sqlite->query( "PRAGMA temp.index_list('dst_shadow')" )->fetchAll( PDO::FETCH_ASSOC );
+		$temp_primary = null;
+		foreach ( $temp_indexes as $index ) {
+			if ( '_wp_sqlite_dst_shadow__primary' === $index['name'] ) {
+				$temp_primary = $index;
+				break;
+			}
+		}
+		$this->assertNotNull( $temp_primary );
+		$this->assertSame( 1, (int) $temp_primary['unique'] );
+		$temp_primary_cols = array_column(
+			$this->sqlite->query( "PRAGMA temp.index_info('_wp_sqlite_dst_shadow__primary')" )->fetchAll( PDO::FETCH_ASSOC ),
+			'name'
+		);
+		$this->assertSame( array( 'id', 'y' ), $temp_primary_cols );
+
 		$this->assertQuery( 'INSERT INTO dst_shadow (id, x, y) VALUES (1, 50, 500)' );
 		$this->assertQueryError(
 			'INSERT INTO dst_shadow (id, x, y) VALUES (2, 50, 600)',
@@ -19546,5 +19579,146 @@ END;
 			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: perm_from_tmp_chk_chk_1'
 		);
 		$this->assertQuery( "INSERT INTO perm_from_tmp_chk (a, b) VALUES ('x', 'b')" );
+	}
+
+	public function testCreateTableLikeIfNotExistsUsesTargetDatabase(): void {
+		$this->assertQuery( 'CREATE TABLE ifne_src (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE ifne_dst (id INT PRIMARY KEY, label VARCHAR(20))' );
+		$this->assertQuery( "INSERT INTO ifne_dst VALUES (1, 'keep')" );
+
+		$this->assertQuery( 'USE information_schema' );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE IF NOT EXISTS wp.ifne_dst LIKE wp.ifne_src' ) );
+		$this->assertQuery( 'USE wp' );
+
+		$rows = $this->assertQuery( 'SELECT * FROM ifne_dst' );
+		$this->assertCount( 1, $rows );
+		$this->assertSame( 'keep', $rows[0]->label );
+	}
+
+	public function testCreateTableLikeDoesNotInheritStaleForeignKeysAfterDrop(): void {
+		$this->assertQuery( 'CREATE TABLE fk_parent (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE fk_reused_dst (a INT, FOREIGN KEY (a) REFERENCES fk_parent (id) ON DELETE CASCADE)' );
+		$this->assertQuery( 'DROP TABLE fk_reused_dst' );
+
+		// DROP TABLE must clean up referential_constraints and key_column_usage rows.
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT CONSTRAINT_NAME FROM information_schema.referential_constraints WHERE TABLE_NAME = 'fk_reused_dst'" )
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT CONSTRAINT_NAME FROM information_schema.key_column_usage WHERE TABLE_NAME = 'fk_reused_dst'" )
+		);
+
+		$this->assertQuery( 'CREATE TABLE fk_plain_src (a INT)' );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE fk_reused_dst LIKE fk_plain_src' ) );
+
+		$this->assertQuery( 'INSERT INTO fk_parent (id) VALUES (1)' );
+		$this->assertQuery( 'INSERT INTO fk_reused_dst (a) VALUES (1)' );
+		$this->assertQuery( 'DELETE FROM fk_parent WHERE id = 1' );
+
+		// Clone has no foreign key, so its row must remain.
+		$rows = $this->assertQuery( 'SELECT a FROM fk_reused_dst' );
+		$this->assertCount( 1, $rows );
+		$this->assertSame( '1', $rows[0]->a );
+	}
+
+	public function testCreateTableLikeStripsQualifiedCheckClauses(): void {
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery(
+			"CREATE TABLE qchk_src (
+				qchk_src INT,
+				msg VARCHAR(20),
+				CHECK (qchk_src.qchk_src > 0),
+				CHECK (wp.qchk_src.qchk_src < 10),
+				CHECK (qchk_src.msg <> 'qchk_src.qchk_src')
+			)"
+		);
+
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE qchk_dst LIKE qchk_src' ) );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE qchk_paren (LIKE qchk_src)' ) );
+
+		foreach ( array( 'qchk_dst', 'qchk_paren' ) as $target ) {
+			$this->assertQueryError(
+				"INSERT INTO $target VALUES (0, 'ok')",
+				"SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: {$target}_chk_1"
+			);
+			$this->assertQueryError(
+				"INSERT INTO $target VALUES (10, 'ok')",
+				"SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: {$target}_chk_2"
+			);
+			$this->assertQueryError(
+				"INSERT INTO $target VALUES (5, 'qchk_src.qchk_src')",
+				"SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: {$target}_chk_3"
+			);
+			$this->assertQuery( "INSERT INTO $target VALUES (5, 'ok')" );
+		}
+
+		// Metadata must also be stripped so later ALTER TABLE rebuilds using temporary table names succeed.
+		$this->assertQuery( 'ALTER TABLE qchk_dst ADD COLUMN extra INT' );
+		$this->assertQueryError(
+			'INSERT INTO qchk_dst VALUES (0, \'ok\', 1)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: qchk_dst_chk_1'
+		);
+
+		// Numeric column name and keyword source table (wp.order.1).
+		$this->assertQuery( 'CREATE TABLE `order` (id INT, `1` INT, CHECK (order.id > 0), CHECK (wp.order.1 < 10))' );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE order_copy LIKE `order`' ) );
+		$this->assertQueryError(
+			'INSERT INTO order_copy VALUES (1, 10)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: order_copy_chk_2'
+		);
+		$this->assertQuery( 'INSERT INTO order_copy VALUES (1, 9)' );
+		$this->assertQuery( 'ALTER TABLE order_copy ADD COLUMN extra INT' );
+		$this->assertQueryError(
+			'INSERT INTO order_copy VALUES (1, 10, 1)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: order_copy_chk_2'
+		);
+
+		// Qualified CHECK created under ANSI_QUOTES and cloned with ANSI_QUOTES disabled.
+		$this->assertQuery( "SET sql_mode = 'ANSI_QUOTES'" );
+		$this->assertQuery( 'CREATE TABLE qchk_ansi_src (a INT, CHECK ("qchk_ansi_src"."a" > 0))' );
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE qchk_ansi_dst LIKE qchk_ansi_src' ) );
+		$this->assertQueryError(
+			'INSERT INTO qchk_ansi_dst VALUES (0)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: qchk_ansi_dst_chk_1'
+		);
+		$this->assertQuery( 'INSERT INTO qchk_ansi_dst VALUES (1)' );
+	}
+
+	public function testCreateTableLikePreservesExpressionDefaultsAcrossSqlModes(): void {
+		// Create source with ANSI_QUOTES disabled so "b" is a string literal.
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery(
+			'CREATE TABLE src_def_mode (
+				id INT PRIMARY KEY,
+				a VARCHAR(10) DEFAULT ("b"),
+				c BLOB DEFAULT ("d"),
+				lit VARCHAR(20) DEFAULT \'DEFAULT ("z")\'
+			)'
+		);
+
+		// Switch to ANSI_QUOTES and clone via both LIKE forms plus a chained clone.
+		$this->assertQuery( "SET sql_mode = 'ANSI_QUOTES'" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_def_mode LIKE src_def_mode' ) );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_def_paren (LIKE src_def_mode)' ) );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_def_chain LIKE dst_def_mode' ) );
+
+		foreach ( array( 'dst_def_mode', 'dst_def_paren', 'dst_def_chain' ) as $target ) {
+			$this->assertQuery( "INSERT INTO $target (id) VALUES (1)" );
+			$row = $this->assertQuery( "SELECT a, c, lit FROM $target WHERE id = 1" )[0];
+			$this->assertSame( 'b', $row->a );
+			$this->assertSame( 'd', $row->c );
+			$this->assertSame( 'DEFAULT ("z")', $row->lit );
+		}
+
+		// PIPES_AS_CONCAT active on create (|| is concatenation), disabled on LIKE.
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+		$this->assertQuery( "CREATE TABLE src_def_pipes (id INT PRIMARY KEY, a VARCHAR(10) DEFAULT ('x' || 'y'))" );
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_def_pipes LIKE src_def_pipes' ) );
+		$this->assertQuery( 'INSERT INTO dst_def_pipes (id) VALUES (1)' );
+		$this->assertSame( 'xy', $this->assertQuery( 'SELECT a FROM dst_def_pipes WHERE id = 1' )[0]->a );
 	}
 }
