@@ -945,12 +945,20 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 
 		$this->assertSame( $quoted, $this->driver->quote( $value, PDO::PARAM_STR ) );
 		$this->assertSame( 'N' . $quoted, $this->driver->quote( $value, PDO::PARAM_STR_NATL ) );
+		$this->assertSame(
+			$value,
+			$this->driver->query( 'SELECT ' . $this->driver->quote( $value, PDO::PARAM_STR_NATL ) )->fetchColumn()
+		);
 		$this->assertSame( $quoted, $this->driver->quote( $value, PDO::PARAM_STR_CHAR ) );
 		$this->assertSame(
 			$quoted,
 			$this->driver->quote( $value, PDO::PARAM_STR_NATL | PDO::PARAM_STR_CHAR )
 		);
 		$this->assertSame( '_binary' . $quoted, $this->driver->quote( $value, PDO::PARAM_LOB ) );
+		$this->assertSame(
+			$value,
+			$this->driver->query( 'SELECT ' . $this->driver->quote( $value, PDO::PARAM_LOB ) )->fetchColumn()
+		);
 		$this->assertSame(
 			'_binary' . $quoted,
 			$this->driver->quote( $value, PDO::PARAM_LOB | PDO::PARAM_STR_NATL )

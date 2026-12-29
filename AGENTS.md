@@ -24,9 +24,9 @@ The monorepo packages are placed under the `packages` directory.
 The WordPress plugin links the MySQL on SQLite package using a symlink. The build
 script replaces the symlink with a copy of the package for release.
 
-The codebase is pure PHP with zero dependencies. It supports PHP 7.2 through 8.5,
-MySQL syntax from version 5.7 onward, and requires SQLite 3.37.0 or newer
-(with legacy mode down to 3.27.0).
+The codebase is pure PHP with zero dependencies. It supports PHP 7.2 through 8.6
+and MySQL syntax from version 5.7 onward. The SQLite driver requires 64-bit PHP
+and SQLite 3.37.0 or newer (with legacy mode down to 3.27.0).
 
 ## Commands
 The codebase is written in PHP and Composer is used to manage the project.
@@ -60,6 +60,10 @@ composer run wp-test-php                # Run WordPress PHPUnit tests
 composer run wp-test-e2e                # Run WordPress E2E tests (Playwright)
 composer run wp-test-clean              # Clean up WordPress environment (Docker and DB)
 ```
+
+The PHPUnit workflow builds SQLite from the GitHub mirror and falls back to
+sqlite.org. Keep the extracted sources in `sqlite/`. For `latest`, the workflow
+checks the version loaded by PHP against `sqlite/VERSION`.
 
 ## Release workflow
 Release is streamlined with a local preparation script and GitHub Actions:

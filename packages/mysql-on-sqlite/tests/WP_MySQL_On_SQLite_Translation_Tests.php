@@ -1254,6 +1254,16 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		);
 	}
 
+	public function testBitDefaultValues(): void {
+		// SQLite reads an integer that doesn't fit into 63 bits as a real number.
+		$bits_63 = str_repeat( '1', 63 );
+		$bits_64 = str_repeat( '1', 64 );
+		$this->assertQuery(
+			'CREATE TABLE `t` ( `i1` INTEGER DEFAULT 5, `i2` INTEGER DEFAULT 9223372036854775807, `i3` INTEGER DEFAULT 18446744073709551615 )' . $this->strict_suffix,
+			"CREATE TABLE t (i1 BIT(4) DEFAULT b'101', i2 BIT(64) DEFAULT b'$bits_63', i3 BIT(64) DEFAULT b'$bits_64')"
+		);
+	}
+
 	public function testBooleanDataTypes(): void {
 		$this->assertQuery(
 			'CREATE TABLE `t` ( `i1` INTEGER, `i2` INTEGER )' . $this->strict_suffix,
@@ -1724,6 +1734,31 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			"SELECT x'417a' AS `0b0100000101111010`",
 			'SELECT 0b0100000101111010'
 		);
+
+		// Values that are not a whole number of bytes are padded with leading zeros.
+		$this->assertQuery(
+			"SELECT x'01e1' AS `b'111100001'`",
+			"SELECT b'111100001'"
+		);
+
+		// Values of 64 or more bits don't fit into an integer.
+		$bits = str_repeat( '1', 64 );
+		$this->assertQuery(
+			"SELECT x'ffffffffffffffff' AS `b'$bits'`",
+			"SELECT b'$bits'"
+		);
+
+		$bits = '10000001' . str_repeat( '0', 56 ) . '00000001';
+		$this->assertQuery(
+			"SELECT x'810000000000000001' AS `0b$bits`",
+			"SELECT 0b$bits"
+		);
+
+		// An empty value.
+		$this->assertQuery(
+			"SELECT x'' AS `b''`",
+			"SELECT b''"
+		);
 	}
 
 	public function testHexadecimalLiterals(): void {
@@ -1751,6 +1786,72 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			"SELECT x'000711' AS `0x00711`",
 			'SELECT 0x00711'
+		);
+	}
+
+	public function testNationalStringLiterals(): void {
+		$this->assertQuery(
+			"SELECT 'abc' AS `abc`",
+			"SELECT N'abc'"
+		);
+		$this->assertQuery(
+			"SELECT 'it''s' AS `it's`",
+			"SELECT n'it''s'"
+		);
+		$this->assertQuery(
+			"SELECT '0 OR 1=1' AS `0 OR 1=1`",
+			"SELECT N'0 OR 1=1'"
+		);
+	}
+
+	public function testCharsetIntroducers(): void {
+		// A "_binary" string is a blob.
+		$this->assertQuery(
+			"SELECT x'616263' AS `abc`",
+			"SELECT _binary 'abc'"
+		);
+		$this->assertQuery(
+			"SELECT x'00' AS ``",
+			"SELECT _binary '\\0'"
+		);
+
+		// Other introducers are omitted.
+		$this->assertQuery(
+			"SELECT 'abc' AS `abc`",
+			"SELECT _utf8mb4'abc'"
+		);
+		$this->assertQuery(
+			"SELECT 'abc' AS `abc`",
+			"SELECT _LATIN1 'abc'"
+		);
+
+		// Hex and bit-value literals stay blobs with "_binary" and become strings otherwise.
+		$this->assertQuery(
+			"SELECT x'41' AS `_binary 0x41`",
+			'SELECT _binary 0x41'
+		);
+		$this->assertQuery(
+			"SELECT CAST(x'41' AS TEXT) AS `_utf8mb4 0x41`",
+			'SELECT _utf8mb4 0x41'
+		);
+		$this->assertQuery(
+			"SELECT CAST(x'41' AS TEXT) AS `_utf8mb4 b'01000001'`",
+			"SELECT _utf8mb4 b'01000001'"
+		);
+	}
+
+	public function testAdjacentStringLiterals(): void {
+		$this->assertQuery(
+			"SELECT 'abc' AS `a`",
+			"SELECT 'a' 'b' 'c'"
+		);
+		$this->assertQuery(
+			"SELECT 'ab' AS `a`",
+			"SELECT N'a' 'b'"
+		);
+		$this->assertQuery(
+			"SELECT x'6162' AS `a`",
+			"SELECT _binary 'a' 'b'"
 		);
 	}
 
