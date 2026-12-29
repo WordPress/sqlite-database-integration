@@ -1213,7 +1213,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		}
 		$str   = (string) $str;
 		$delim = (string) $delim;
-		$count = (int) round( (float) $count );
+		$count = $this->substring_index_convert_count( $count );
 		if ( '' === $delim || 0 === $count ) {
 			return '';
 		}
@@ -1271,6 +1271,49 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			$offset = $pos + $delim_len;
 		}
 		return substr( $str, $offset );
+	}
+
+	/**
+	 * Convert a SUBSTRING_INDEX() count argument to an integer the way MySQL does.
+	 *
+	 * A string is read as its leading integer part, so '1.6' is 1. A number is
+	 * rounded. Either way, a value outside the integer range saturates at
+	 * PHP_INT_MAX or its negation instead of overflowing to an arbitrary value.
+	 * Saturating at PHP_INT_MAX rather than PHP_INT_MIN keeps the negation in
+	 * the binary branch in integer range.
+	 *
+	 * @param mixed $count The count argument.
+	 * @return int The converted count.
+	 */
+	private function substring_index_convert_count( $count ): int {
+		if ( is_int( $count ) ) {
+			return $count;
+		}
+		if ( ! is_string( $count ) ) {
+			$count = (float) $count;
+			if ( $count >= (float) PHP_INT_MAX ) {
+				return PHP_INT_MAX;
+			}
+			if ( $count <= - (float) PHP_INT_MAX ) {
+				return -PHP_INT_MAX;
+			}
+			return (int) round( $count );
+		}
+		if ( 1 !== preg_match( '/\A\s*([+-]?)(\d+)/', $count, $matches ) ) {
+			return 0;
+		}
+		$digits = ltrim( $matches[2], '0' );
+		if ( '' === $digits ) {
+			return 0;
+		}
+		$limit = (string) PHP_INT_MAX;
+		if ( strlen( $digits ) > strlen( $limit )
+			|| ( strlen( $digits ) === strlen( $limit ) && strcmp( $digits, $limit ) > 0 )
+		) {
+			return '-' === $matches[1] ? -PHP_INT_MAX : PHP_INT_MAX;
+		}
+		$value = (int) $digits;
+		return '-' === $matches[1] ? -$value : $value;
 	}
 
 	/**

@@ -354,7 +354,12 @@ SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2) AS two_from_left,
        SUBSTRING_INDEX('a.b', NULL, 1) AS null_delimiter,
        SUBSTRING_INDEX('a.b', '.', NULL) AS null_count,
        SUBSTRING_INDEX('a.b', '.', 0) AS zero_count,
-       SUBSTRING_INDEX('a.b', '', 1) AS empty_delimiter
+       SUBSTRING_INDEX('a.b', '', 1) AS empty_delimiter,
+       SUBSTRING_INDEX('a.b.c', '.', '1.6') AS quoted_positive,
+       SUBSTRING_INDEX('a.b.c', '.', '-1.6') AS quoted_negative,
+       SUBSTRING_INDEX('a.b.c', '.', 18446744073709551616) AS huge_positive,
+       SUBSTRING_INDEX('a.b.c', '.', -18446744073709551616) AS huge_negative,
+       SUBSTRING_INDEX('a.b.c', '.', '18446744073709551616') AS huge_quoted
 QUERY;
 
 		$this->assertQuery( $query );
@@ -373,6 +378,11 @@ QUERY;
 		$this->assertNull( $actual[0]->null_count );
 		$this->assertSame( '', $actual[0]->zero_count );
 		$this->assertSame( '', $actual[0]->empty_delimiter );
+		$this->assertSame( 'a', $actual[0]->quoted_positive );
+		$this->assertSame( 'c', $actual[0]->quoted_negative );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_positive );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_negative );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_quoted );
 	}
 
 	public function testSubstringIndexArgumentCount() {
