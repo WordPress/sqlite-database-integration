@@ -6558,7 +6558,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				// When a column value is included, we need to apply type casting.
 				$position          = array_search( $column['COLUMN_NAME'], $insert_list, true );
 				$identifier        = $this->quote_sqlite_identifier( $select_list[ $position ] );
-				$value             = $this->convert_unhex_value( $column['DATA_TYPE'], $identifier, $node );
+				$value             = $this->convert_unhex_value( $column['DATA_TYPE'], $identifier, $node, $identifier );
 				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $value );
 				$is_auto_increment = str_contains( $column['EXTRA'], 'auto_increment' );
 
@@ -6760,17 +6760,18 @@ class WP_MySQL_On_SQLite extends PDO {
 			$is_nullable = 'YES' === $column_info['IS_NULLABLE'];
 			$default     = $column_info['COLUMN_DEFAULT'];
 
+			$target_column = $this->quote_sqlite_identifier( $table_alias ?? $table_name ) . '.' . $this->translate( end( $column_ref_parts ) );
+
 			// Get the UPDATE value. It's either an expression or a DEFAULT keyword.
 			if ( null === $expr ) {
 				// Emulate "column = DEFAULT".
 				$value = null === $default ? 'NULL' : $this->format_sqlite_column_default( $column_info );
 			} else {
-				$value = $this->convert_unhex_value( $data_type, $this->translate( $expr ), $expr );
+				$value = $this->convert_unhex_value( $data_type, $this->translate( $expr ), $expr, $target_column );
 			}
 
 			// Apply type casting.
-			$target_column = $this->quote_sqlite_identifier( $table_alias ?? $table_name ) . '.' . $this->translate( end( $column_ref_parts ) );
-			$value         = $this->cast_value_for_saving( $data_type, $value, $target_column );
+			$value = $this->cast_value_for_saving( $data_type, $value, $target_column );
 
 			/*
 			 * In MySQL non-STRICT mode, when a column is declared as NOT NULL,
@@ -7542,9 +7543,11 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @param  string         $mysql_data_type  The MySQL data type of the target column.
 	 * @param  string         $translated_value The value, translated to SQLite.
 	 * @param  WP_Parser_Node $node             The AST node that the value comes from.
+	 * @param  string|null    $row_column       A column of the saved row, so that the value is evaluated
+	 *                                          for each row. NULL for a DEFAULT clause, which has no row.
 	 * @return string                           The converted value.
 	 */
-	private function convert_unhex_value( string $mysql_data_type, string $translated_value, WP_Parser_Node $node ): string {
+	private function convert_unhex_value( string $mysql_data_type, string $translated_value, WP_Parser_Node $node, ?string $row_column = null ): string {
 		$mysql_data_type = strtolower( $mysql_data_type );
 		if ( 'bit' === $mysql_data_type || 'BLOB' === self::DATA_TYPE_STRING_MAP[ $mysql_data_type ] ) {
 			return $translated_value;
@@ -7569,8 +7572,25 @@ class WP_MySQL_On_SQLite extends PDO {
 			return $translated_value;
 		}
 
-		// The helper takes the value once, so that RAND() is not evaluated again.
-		return sprintf( '_helper_blob_to_text(%s)', $translated_value );
+		// Evaluate the value only once. With RAND(), a second result could differ.
+		if ( null !== $row_column ) {
+			return sprintf(
+				"(
+					SELECT CASE WHEN typeof(value) = 'blob' THEN CAST(value AS TEXT) ELSE value END
+					FROM (SELECT %s AS value, %s)
+				)",
+				$translated_value,
+				$row_column
+			);
+		}
+
+		// SQLite doesn't allow subqueries in a DEFAULT clause.
+		return sprintf(
+			"CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS TEXT) ELSE %s END",
+			$translated_value,
+			$translated_value,
+			$translated_value
+		);
 	}
 
 	/**

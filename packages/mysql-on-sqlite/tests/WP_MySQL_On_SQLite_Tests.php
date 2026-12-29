@@ -19023,20 +19023,39 @@ END;
 		);
 	}
 
-	public function testUnhexWithRandIsEvaluatedOnceWhenSaved(): void {
+	public function testUnhexWithRandIsEvaluatedOncePerSavedRow(): void {
 		$rows = implode( ', ', array_fill( 0, 200, '(0, NULL)' ) );
 		$expr = "IF(RAND() < 0.5, UNHEX('3132'), 7)";
 
 		foreach ( array( 'INT', 'VARCHAR(20)' ) as $column_type ) {
-			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type, d $column_type DEFAULT ($expr))" );
+			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type)" );
 			$this->assertQuery( "INSERT INTO t (id, v) VALUES $rows" );
+			$this->assertQuery( "INSERT INTO t (id, v) SELECT 1, $expr FROM t" );
+			$this->assertQuery( "UPDATE t SET v = $expr WHERE id = 0" );
 
-			// A second RAND() could pick UNHEX() after the type check saw 7.
-			$this->assertQuery( "UPDATE t SET v = $expr" );
-			foreach ( array( 'v', 'd' ) as $column ) {
-				$result = $this->assertQuery( "SELECT COUNT(*) AS c FROM t WHERE $column IN ('12', '7')" );
-				$this->assertSame( '200', $result[0]->c, "$column_type $column" );
+			foreach ( array( 0, 1 ) as $id ) {
+				$result = $this->assertQuery( "SELECT v, COUNT(*) AS c FROM t WHERE id = $id GROUP BY v" );
+				$counts = array_column( $result, 'c', 'v' );
+				ksort( $counts );
+				$this->assertSame( array( 7, 12 ), array_keys( $counts ), "$column_type $id" );
+				$this->assertSame( 200, array_sum( $counts ), "$column_type $id" );
 			}
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
+	public function testNumbersSavedNextToUnhexKeepTheirValue(): void {
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
+			$this->assertQuery( 'CREATE TABLE t (id BIGINT, f DOUBLE, b VARBINARY(1), d BIGINT DEFAULT (IF(LENGTH(UNHEX(\'41\')) = 1, 4294967299, 0)))' );
+			$this->assertQuery( "INSERT INTO t (id, f, b) VALUES (4294967297, 0.1e0 + 0.2e0, UNHEX('41'))" );
+			$result = $this->assertQuery( 'SELECT id, d FROM t WHERE f = 0.1e0 + 0.2e0' );
+			$this->assertSame( '4294967297', (string) $result[0]->id );
+			$this->assertSame( '4294967299', (string) $result[0]->d );
+
+			$this->assertQuery( "UPDATE t SET id = IF(b = UNHEX('41'), 9223372036854775807, 0)" );
+			$result = $this->assertQuery( 'SELECT id FROM t' );
+			$this->assertSame( '9223372036854775807', (string) $result[0]->id );
 			$this->assertQuery( 'DROP TABLE t' );
 		}
 	}
