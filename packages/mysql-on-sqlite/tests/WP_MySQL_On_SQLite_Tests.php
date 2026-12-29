@@ -5789,8 +5789,24 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertNull( $info_columns[0]->COLUMN_DEFAULT );
 		$this->assertSame( 'YES', $info_columns[0]->IS_NULLABLE );
 
-		$info_tables = $this->assertQuery( "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = 'wp'" );
-		$this->assertNotContains( 'no_default_columns', array_column( $info_tables, 'TABLE_NAME' ) );
+		$info_tables      = $this->assertQuery( "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = 'wp'" );
+		$info_table_names = array_column( $info_tables, 'TABLE_NAME' );
+		$private_table    = $this->sqlite
+			->query( "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_wp_sqlite_mysql_no_default_columns'" )
+			->fetchColumn();
+		$this->assertSame( '_wp_sqlite_mysql_no_default_columns', $private_table );
+		$this->assertNotContains( 'no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_tmp_no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_information_schema_no_default_columns', $info_table_names );
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'no_default_columns' doesn't exist"
+		);
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.tmp_no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'tmp_no_default_columns' doesn't exist"
+		);
 
 		$expected_error = "SQLSTATE[HY000]: General error: 1364 Field 'MyCol' doesn't have a default value";
 		foreach ( array( 'STRICT_TRANS_TABLES', 'STRICT_ALL_TABLES' ) as $mode ) {
@@ -5806,9 +5822,35 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( 'INSERT INTO t (id) SELECT 2 WHERE 1 = 0' );
 		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
 
-		// Explicit NULL and INSERT IGNORE succeed in strict mode.
+		// Non-deterministic SELECT predicates must be evaluated only once so strict mode never inserts NULL.
+		$predicate_calls  = 0;
+		$predicate_return = array();
+		$predicate        = function () use ( &$predicate_calls, &$predicate_return ): int {
+			++$predicate_calls;
+			return $predicate_return[ $predicate_calls - 1 ] ?? 1;
+		};
+		if ( method_exists( $this->sqlite, 'createFunction' ) ) {
+			$this->sqlite->createFunction( 'test_flaky_predicate', $predicate, 0 );
+		} else {
+			$this->sqlite->sqliteCreateFunction( 'test_flaky_predicate', $predicate, 0 );
+		}
+		$this->assertQuery( "SET sql_mode = 'STRICT_TRANS_TABLES'" );
+		$predicate_calls  = 0;
+		$predicate_return = array( 0, 0, 1 );
+		$this->assertQuery( 'INSERT INTO t (id) SELECT 2 WHERE test_flaky_predicate()' );
+		$this->assertSame( 1, $predicate_calls );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+
+		$predicate_calls  = 0;
+		$predicate_return = array( 1, 0, 0 );
+		$this->assertQueryError( 'INSERT INTO t (id) SELECT 2 WHERE test_flaky_predicate()', $expected_error );
+		$this->assertSame( 1, $predicate_calls );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+
+		// Explicit NULL and INSERT IGNORE (including INSERT IGNORE ... SELECT) succeed in strict mode.
 		$this->assertQuery( 'INSERT INTO t (id, MyCol) VALUES (5, NULL)' );
 		$this->assertQuery( 'INSERT IGNORE INTO t (id) VALUES (6)' );
+		$this->assertQuery( 'INSERT IGNORE INTO t (id) SELECT 10' );
 
 		// Non-strict mode inserts NULL for omitted nullable columns with no default.
 		$this->assertQuery( "SET sql_mode = ''" );
@@ -5835,6 +5877,10 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 				),
 				(object) array(
 					'id'    => '9',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '10',
 					'MyCol' => null,
 				),
 			),
@@ -5906,6 +5952,15 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( "CREATE TABLE t (id INT, v VARCHAR(10) DEFAULT 'p')" );
 		$this->assertQuery( "CREATE TEMPORARY TABLE t (id INT, v VARCHAR(10) DEFAULT 't')" );
 		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+
+		$tmp_private_table = $this->sqlite
+			->query( "SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = '_wp_sqlite_mysql_tmp_no_default_columns'" )
+			->fetchColumn();
+		$this->assertSame( '_wp_sqlite_mysql_tmp_no_default_columns', $tmp_private_table );
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.tmp_no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'tmp_no_default_columns' doesn't exist"
+		);
 
 		$this->assertStringNotContainsString( '`v` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
 		$this->assertQueryError(

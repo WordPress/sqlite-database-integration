@@ -193,15 +193,6 @@ class WP_SQLite_Information_Schema_Builder {
 	);
 
 	/**
-	 * Table name suffix for the internal table tracking nullable columns
-	 * whose default value was dropped with ALTER COLUMN ... DROP DEFAULT.
-	 *
-	 * Kept outside INFORMATION_SCHEMA_TABLE_DEFINITIONS so it never appears
-	 * in the emulated INFORMATION_SCHEMA tables.
-	 */
-	const NO_DEFAULT_COLUMNS_TABLE = 'no_default_columns';
-
-	/**
 	 * SQL definition for the internal table tracking nullable columns with no default.
 	 */
 	const NO_DEFAULT_COLUMNS_TABLE_DEFINITION = '
@@ -361,6 +352,23 @@ class WP_SQLite_Information_Schema_Builder {
 	private $temporary_table_prefix;
 
 	/**
+	 * Table name for the private internal table tracking nullable columns with no default.
+	 *
+	 * Stored outside the mysql_information_schema_ prefix so it cannot be
+	 * queried through information_schema.<table_name>.
+	 *
+	 * @var string
+	 */
+	private $no_default_columns_table;
+
+	/**
+	 * Table name for the private internal table tracking nullable temporary-table columns with no default.
+	 *
+	 * @var string
+	 */
+	private $temporary_no_default_columns_table;
+
+	/**
 	 * Whether the information schema for temporary tables was already created.
 	 *
 	 * This is used to avoid trying to create a temporary information schema
@@ -396,10 +404,12 @@ class WP_SQLite_Information_Schema_Builder {
 		WP_SQLite_Connection $connection,
 		int $mysql_version
 	) {
-		$this->connection             = $connection;
-		$this->table_prefix           = $reserved_prefix . 'mysql_information_schema_';
-		$this->temporary_table_prefix = $reserved_prefix . 'mysql_information_schema_tmp_';
-		$this->mysql_version          = $mysql_version;
+		$this->connection                         = $connection;
+		$this->table_prefix                       = $reserved_prefix . 'mysql_information_schema_';
+		$this->temporary_table_prefix             = $reserved_prefix . 'mysql_information_schema_tmp_';
+		$this->no_default_columns_table           = $reserved_prefix . 'mysql_no_default_columns';
+		$this->temporary_no_default_columns_table = $reserved_prefix . 'mysql_tmp_no_default_columns';
+		$this->mysql_version                      = $mysql_version;
 	}
 
 	/**
@@ -412,6 +422,16 @@ class WP_SQLite_Information_Schema_Builder {
 	public function get_table_name( bool $table_is_temporary, string $information_schema_table_name ): string {
 		$prefix = $table_is_temporary ? $this->temporary_table_prefix : $this->table_prefix;
 		return $prefix . $information_schema_table_name;
+	}
+
+	/**
+	 * Get the SQLite table name for the private "no default" columns table.
+	 *
+	 * @param  bool $table_is_temporary Whether the table is for temporary tables.
+	 * @return string                   The SQLite table name.
+	 */
+	private function get_no_default_columns_table_name( bool $table_is_temporary ): string {
+		return $table_is_temporary ? $this->temporary_no_default_columns_table : $this->no_default_columns_table;
 	}
 
 	/**
@@ -543,7 +563,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return array();
 		}
 
-		$table = $this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE );
+		$table = $this->get_no_default_columns_table_name( $table_is_temporary );
 		$stmt  = $this->connection->query(
 			'SELECT LOWER(column_name) FROM ' . $this->connection->quote_identifier( $table ) . '
 			WHERE table_schema = ? AND table_name = ?',
@@ -1203,7 +1223,7 @@ class WP_SQLite_Information_Schema_Builder {
 		string $column_name
 	): void {
 		$this->ensure_no_default_columns_table( $table_is_temporary );
-		$table = $this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE );
+		$table = $this->get_no_default_columns_table_name( $table_is_temporary );
 		$this->connection->query(
 			sprintf(
 				'INSERT OR IGNORE INTO %s (table_schema, table_name, column_name) VALUES (?, ?, ?)',
@@ -1229,7 +1249,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return;
 		}
 		$this->delete_values(
-			$this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE ),
+			$this->get_no_default_columns_table_name( $table_is_temporary ),
 			array(
 				'table_schema' => self::SAVED_DATABASE_NAME,
 				'table_name'   => $table_name,
@@ -1252,7 +1272,7 @@ class WP_SQLite_Information_Schema_Builder {
 			return;
 		}
 		$this->delete_values(
-			$this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE ),
+			$this->get_no_default_columns_table_name( $table_is_temporary ),
 			array(
 				'table_schema' => self::SAVED_DATABASE_NAME,
 				'table_name'   => $table_name,
@@ -1268,7 +1288,7 @@ class WP_SQLite_Information_Schema_Builder {
 	private function ensure_no_default_columns_table( bool $table_is_temporary ): void {
 		$sqlite_version         = $this->connection->get_pdo()->getAttribute( PDO::ATTR_SERVER_VERSION ); // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
 		$supports_strict_tables = version_compare( $sqlite_version, '3.37.0', '>=' );
-		$table                  = $this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE );
+		$table                  = $this->get_no_default_columns_table_name( $table_is_temporary );
 		$this->connection->query(
 			sprintf(
 				'CREATE %sTABLE IF NOT EXISTS %s (%s)%s',
@@ -1288,7 +1308,7 @@ class WP_SQLite_Information_Schema_Builder {
 	 */
 	private function no_default_columns_table_exists( bool $table_is_temporary ): bool {
 		$master_table = $table_is_temporary ? 'sqlite_temp_master' : 'sqlite_master';
-		$table_name   = $this->get_table_name( $table_is_temporary, self::NO_DEFAULT_COLUMNS_TABLE );
+		$table_name   = $this->get_no_default_columns_table_name( $table_is_temporary );
 		$stmt         = $this->connection->query(
 			"SELECT 1 FROM $master_table WHERE type = 'table' AND name = ? COLLATE NOCASE",
 			array( $table_name )

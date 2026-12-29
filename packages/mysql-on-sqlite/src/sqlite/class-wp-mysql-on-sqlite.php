@@ -6519,12 +6519,13 @@ class WP_MySQL_On_SQLite extends PDO {
 		$select_list = array();
 		if ( 'insertQueryExpression' === $node->rule_name ) {
 			// When inserting from a SELECT query, we don't know the column names.
-			// Let's wrap the query with a "SELECT (...) LIMIT 0" to obtain them.
+			// Let's wrap the query with a "SELECT (...) LIMIT 1" to obtain them.
+			// execute_sqlite_query() already executes the statement; calling
+			// execute() again would re-evaluate non-deterministic expressions.
 			$expr = $node->get_first_child_node( 'queryExpressionOrParens' );
 			$stmt = $this->execute_sqlite_query(
 				'SELECT * FROM (' . $this->translate( $expr ) . ') LIMIT 1'
 			);
-			$stmt->execute();
 
 			for ( $i = 0; $i < $stmt->columnCount(); $i++ ) {
 				/*
@@ -6540,15 +6541,28 @@ class WP_MySQL_On_SQLite extends PDO {
 					if ( false === $column_meta ) {
 						// Due to a PDO bug in PHP < 7.3, we get no column metadata
 						// when no rows are returned. In that case, no data will be
-						// inserted, so we can bail out using a simple translation.
+						// inserted, so we can bail out without re-executing the source.
+						if ( null !== $missing_no_default_column ) {
+							return $this->build_empty_insert_body( $columns );
+						}
 						return $this->translate( $node );
 					}
 				}
 				$select_list[] = $stmt->getColumnMeta( $i )['name'];
 			}
 
-			if ( null !== $missing_no_default_column && false !== $stmt->fetch( PDO::FETCH_NUM ) ) {
-				throw $this->new_field_has_no_default_exception( $missing_no_default_column );
+			if ( null !== $missing_no_default_column ) {
+				if ( false !== $stmt->fetch( PDO::FETCH_NUM ) ) {
+					throw $this->new_field_has_no_default_exception( $missing_no_default_column );
+				}
+
+				/*
+				 * The single source evaluation yielded zero rows. Return an
+				 * empty INSERT body instead of re-executing the source SELECT,
+				 * which could produce a row for non-deterministic predicates
+				 * (e.g. RAND() < 0.5) and insert NULL instead of error 1364.
+				 */
+				return $this->build_empty_insert_body( $columns );
 			}
 		} else {
 			// When inserting from a VALUES list, SQLite uses a "columnN" naming.
@@ -6688,6 +6702,23 @@ class WP_MySQL_On_SQLite extends PDO {
 		$fragment .= ' FROM (' . $from . ') WHERE true';
 
 		return $fragment;
+	}
+
+	/**
+	 * Build an INSERT ... SELECT body that inserts zero rows without
+	 * re-evaluating the original SELECT query.
+	 *
+	 * @param  array  $columns The target table columns included in the INSERT.
+	 * @return string          The translated empty INSERT query body.
+	 */
+	private function build_empty_insert_body( array $columns ): string {
+		$column_names = array();
+		$null_values  = array();
+		foreach ( $columns as $column ) {
+			$column_names[] = $this->quote_sqlite_identifier( $column['COLUMN_NAME'] );
+			$null_values[]  = 'NULL';
+		}
+		return '(' . implode( ', ', $column_names ) . ') SELECT ' . implode( ', ', $null_values ) . ' WHERE false';
 	}
 
 	/**
