@@ -5980,6 +5980,33 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertNull( $this->assertQuery( 'SELECT v FROM t WHERE id = 2' )[0]->v );
 	}
 
+	public function testDropDefaultOnNullableColumnInsertSelectColumnCount(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, other INT, v INT DEFAULT 1)' );
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( "SET sql_mode = 'STRICT_TRANS_TABLES'" );
+
+		$expected_count_error = "SQLSTATE[21S01]: Insert value list does not match column list: 1136 Column count doesn't match value count at row 1";
+		$expected_error_info  = array( '21S01', 1136, "Column count doesn't match value count at row 1" );
+
+		// Too few or too many columns in a zero-row SELECT must still report error 1136.
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1 WHERE false', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1, 2, 3 WHERE false', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+
+		// Column-count validation also applies when the SELECT produces rows.
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+
+		// Matching zero-row SELECT succeeds without error 1364, while a matching row raises 1364.
+		$this->assertQuery( 'INSERT INTO t (id, other) SELECT 1, 2 WHERE false' );
+		$this->assertQueryError(
+			'INSERT INTO t (id, other) SELECT 1, 2',
+			"SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value"
+		);
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+	}
+
 	public function testAlterColumnDefaultWithQuotedIdentifiers(): void {
 		$this->assertQuery( 'CREATE TABLE `table``name` (`column``name` INT DEFAULT 1, id INT)' );
 		$this->assertQuery( 'ALTER TABLE `table``name` ALTER `column``name` SET DEFAULT NULL' );

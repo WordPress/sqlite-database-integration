@@ -6527,7 +6527,19 @@ class WP_MySQL_On_SQLite extends PDO {
 				'SELECT * FROM (' . $this->translate( $expr ) . ') LIMIT 1'
 			);
 
-			for ( $i = 0; $i < $stmt->columnCount(); $i++ ) {
+			// Validate column count before either empty-body return can mask a mismatch.
+			$source_column_count = $stmt->columnCount();
+			if ( null !== $missing_no_default_column && count( $insert_list ) !== $source_column_count ) {
+				$driver_message = "Column count doesn't match value count at row 1";
+				throw $this->new_driver_exception(
+					'SQLSTATE[21S01]: Insert value list does not match column list: 1136 ' . $driver_message,
+					'21S01',
+					null,
+					array( '21S01', 1136, $driver_message )
+				);
+			}
+
+			for ( $i = 0; $i < $source_column_count; $i++ ) {
 				/*
 				 * Workaround for PHP PDO SQLite bug (#79664) in PHP < 7.3.
 				 * See also: https://github.com/php/php-src/pull/5654
