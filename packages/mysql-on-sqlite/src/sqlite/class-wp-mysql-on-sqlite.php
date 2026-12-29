@@ -1481,6 +1481,10 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @return bool            True on success, false on failure.
 	 */
 	public function setAttribute( $attribute, $value ): bool {
+		if ( is_string( $attribute ) && is_numeric( $attribute ) ) {
+			$attribute = (int) $attribute;
+		}
+
 		// PDO reserves IDs starting at 1000 for driver-specific attributes.
 		// These differ for MySQL and SQLite and are currently not supported.
 		if ( is_int( $attribute ) && 1000 <= $attribute ) {
@@ -1539,6 +1543,10 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	#[ReturnTypeWillChange]
 	public function getAttribute( $attribute ) {
+		if ( is_string( $attribute ) && is_numeric( $attribute ) ) {
+			$attribute = (int) $attribute;
+		}
+
 		if ( PDO::ATTR_DRIVER_NAME === $attribute ) {
 			return 'mysql';
 		} elseif ( PDO::ATTR_CLIENT_VERSION === $attribute ) {

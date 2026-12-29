@@ -1544,11 +1544,33 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 				$this->assertStringContainsString( 'PDO::CASE_*', $exception->getMessage() );
 			}
 		} else {
-			$this->assertFalse( @$this->driver->setAttribute( PDO::ATTR_CASE, 999 ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			try {
+				$this->driver->setAttribute( PDO::ATTR_CASE, 999 );
+				$this->fail( 'Expected setAttribute() to throw PDOException.' );
+			} catch ( PDOException $exception ) {
+				$this->assertStringContainsString( 'invalid case folding mode', $exception->getMessage() );
+			}
 		}
 
 		$this->assertSame( PDO::CASE_UPPER, $this->driver->getAttribute( PDO::ATTR_CASE ) );
 		$this->assertSame( PDO::CASE_NATURAL, $this->driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_CASE ) );
+	}
+
+	public function test_numeric_string_attribute_ids_preserve_internal_queries(): void {
+		$this->assertTrue( $this->driver->setAttribute( (string) PDO::ATTR_CASE, PDO::CASE_UPPER ) );
+		$this->assertSame( PDO::CASE_UPPER, $this->driver->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::CASE_UPPER, $this->driver->getAttribute( (string) PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::CASE_NATURAL, $this->driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_CASE ) );
+
+		$this->assertTrue( $this->driver->setAttribute( (string) PDO::ATTR_ORACLE_NULLS, PDO::NULL_TO_STRING ) );
+		$this->assertSame( PDO::NULL_TO_STRING, $this->driver->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertSame( PDO::NULL_TO_STRING, $this->driver->getAttribute( (string) PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertSame( PDO::NULL_NATURAL, $this->driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+
+		$this->assertSame(
+			array( 'NOTE' => '' ),
+			$this->driver->query( 'SELECT NULL AS Note' )->fetch( PDO::FETCH_ASSOC )
+		);
 	}
 
 	public function test_attr_oracle_nulls_preserves_internal_queries_and_converts_results(): void {
