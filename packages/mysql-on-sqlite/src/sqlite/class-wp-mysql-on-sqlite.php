@@ -2475,7 +2475,8 @@ class WP_MySQL_On_SQLite extends PDO {
 			) {
 				$table_ref  = $node->get_first_child_node( 'tableRef' );
 				$table_name = $this->unquote_sqlite_identifier( $this->translate( $table_ref ) );
-				$parts[]    = $this->translate_insert_or_replace_body( $table_name, $child );
+				$is_ignore  = $node->has_child_token( WP_MySQL_Lexer::IGNORE_SYMBOL );
+				$parts[]    = $this->translate_insert_or_replace_body( $table_name, $child, $is_ignore );
 			} elseif ( $is_node && 'insertUpdateList' === $child->rule_name ) {
 				/*
 				 * Translate "ON DUPLICATE KEY UPDATE" to "ON CONFLICT DO UPDATE SET".
@@ -6348,18 +6349,21 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Here's a summary of the strict vs. non-strict IMPLICIT DEFAULT behavior:
 	 *
 	 * When STRICT_TRANS_TABLES or STRICT_ALL_TABLES is enabled:
-	 *   1. NULL + NO DEFAULT:     No value saves NULL, NULL saves NULL, DEFAULT saves NULL.
-	 *   2. NULL + DEFAULT:        No value saves DEFAULT, NULL saves NULL, DEFAULT saves DEFAULT.
-	 *   3. NOT NULL + NO DEFAULT: No value is rejected, NULL is rejected, DEFAULT is rejected.
-	 *   4. NOT NULL + DEFAULT:    No value saves DEFAULT, NULL is rejected, DEFAULT saves DEFAULT.
+	 *   1. NULL + DEFAULT NULL:   No value saves NULL, NULL saves NULL, DEFAULT saves NULL.
+	 *   2. NULL + NO DEFAULT:     After DROP DEFAULT, omitted value and DEFAULT are rejected
+	 *                             (error 1364) unless IGNORE is used; explicit NULL saves NULL.
+	 *   3. NULL + DEFAULT:        No value saves DEFAULT, NULL saves NULL, DEFAULT saves DEFAULT.
+	 *   4. NOT NULL + NO DEFAULT: No value is rejected, NULL is rejected, DEFAULT is rejected.
+	 *   5. NOT NULL + DEFAULT:    No value saves DEFAULT, NULL is rejected, DEFAULT saves DEFAULT.
 	 *
 	 * When STRICT_TRANS_TABLES and STRICT_ALL_TABLES are disabled:
-	 *   1. NULL + NO DEFAULT:     No value saves NULL, NULL saves NULL, DEFAULT saves NULL.
-	 *   2. NULL + DEFAULT:        No value saves DEFAULT, NULL saves NULL, DEFAULT saves DEFAULT.
-	 *   3. NOT NULL + NO DEFAULT: No value saves IMPLICIT DEFAULT.
+	 *   1. NULL + DEFAULT NULL:   No value saves NULL, NULL saves NULL, DEFAULT saves NULL.
+	 *   2. NULL + NO DEFAULT:     No value saves NULL (warning 1364 in MySQL), NULL saves NULL.
+	 *   3. NULL + DEFAULT:        No value saves DEFAULT, NULL saves NULL, DEFAULT saves DEFAULT.
+	 *   4. NOT NULL + NO DEFAULT: No value saves IMPLICIT DEFAULT.
 	 *                             NULL is rejected on INSERT, but saves IMPLICIT DEFAULT on UPDATE.
 	 *                             DEFAULT saves IMPLICIT DEFAULT.
-	 *   4. NOT NULL + DEFAULT:    No value saves DEFAULT.
+	 *   5. NOT NULL + DEFAULT:    No value saves DEFAULT.
 	 *                             NULL is rejected on INSERT, but saves IMPLICIT DEFAULT on UPDATE.
 	 *                             DEFAULT saves DEFAULT.
 	 *
@@ -6371,11 +6375,13 @@ class WP_MySQL_On_SQLite extends PDO {
 	 *
 	 * @param  string         $table_name The name of the target table.
 	 * @param  WP_Parser_Node $node       The "insertQueryExpression" or "insertValues" AST node.
+	 * @param  bool           $is_ignore  Whether the statement uses the IGNORE modifier.
 	 * @return string                     The translated INSERT query body.
 	 */
 	private function translate_insert_or_replace_body(
 		string $table_name,
-		WP_Parser_Node $node
+		WP_Parser_Node $node,
+		bool $is_ignore = false
 	): string {
 		// This method is always used with the main database.
 		$database = $this->get_saved_db_name( $this->main_db_name );
@@ -6391,7 +6397,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		$columns_table = $this->information_schema_builder->get_table_name( $is_temporary, 'columns' );
 		$columns       = $this->execute_sqlite_query(
 			'
-				SELECT LOWER(column_name) AS COLUMN_NAME, is_nullable, column_default, data_type, extra
+				SELECT column_name AS ORIGINAL_COLUMN_NAME, LOWER(column_name) AS COLUMN_NAME, is_nullable, column_default, data_type, extra
 				FROM ' . $this->quote_sqlite_identifier( $columns_table ) . '
 				WHERE table_schema = ?
 				AND table_name = ?
@@ -6444,6 +6450,38 @@ class WP_MySQL_On_SQLite extends PDO {
 
 		// Prepare a helper map of columns that are included in the INSERT list.
 		$insert_map = array_combine( $insert_list, $insert_list );
+
+		/*
+		 * In strict mode (without IGNORE), omitting a nullable column whose
+		 * default was removed via DROP DEFAULT fails with MySQL error 1364.
+		 */
+		$missing_no_default_column = null;
+		if ( $is_strict_mode && ! $is_ignore ) {
+			$omitted_nullable_columns = array_filter(
+				$columns,
+				function ( $column ) use ( $insert_map ) {
+					return (
+						! isset( $insert_map[ $column['COLUMN_NAME'] ] )
+						&& 'YES' === $column['IS_NULLABLE']
+						&& null === $column['COLUMN_DEFAULT']
+					);
+				}
+			);
+			if ( count( $omitted_nullable_columns ) > 0 ) {
+				$no_default_columns = $this->information_schema_builder->get_no_default_columns( $is_temporary, $table_name );
+				foreach ( $omitted_nullable_columns as $column ) {
+					if ( isset( $no_default_columns[ $column['COLUMN_NAME'] ] ) ) {
+						$missing_no_default_column = $column['ORIGINAL_COLUMN_NAME'];
+						break;
+					}
+				}
+			}
+		}
+
+		// Reject immediately for VALUES and SET; INSERT ... SELECT checks whether any row is produced below.
+		if ( null !== $missing_no_default_column && 'insertQueryExpression' !== $node->rule_name ) {
+			throw $this->new_field_has_no_default_exception( $missing_no_default_column );
+		}
 
 		/*
 		 * Filter out columns that were omitted in the INSERT list:
@@ -6507,6 +6545,10 @@ class WP_MySQL_On_SQLite extends PDO {
 					}
 				}
 				$select_list[] = $stmt->getColumnMeta( $i )['name'];
+			}
+
+			if ( null !== $missing_no_default_column && false !== $stmt->fetch( PDO::FETCH_NUM ) ) {
+				throw $this->new_field_has_no_default_exception( $missing_no_default_column );
 			}
 		} else {
 			// When inserting from a VALUES list, SQLite uses a "columnN" naming.
@@ -8031,6 +8073,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		// 6. Generate CREATE TABLE statement columns.
 		$rows               = array();
 		$has_auto_increment = false;
+		$no_default_columns = null;
 		foreach ( $column_info as $column ) {
 			$sql  = '  ';
 			$sql .= $this->quote_mysql_identifier( $column['COLUMN_NAME'] );
@@ -8060,7 +8103,12 @@ class WP_MySQL_On_SQLite extends PDO {
 					$sql .= ' DEFAULT ' . $this->format_mysql_column_default( $column );
 				}
 			} elseif ( 'YES' === $column['IS_NULLABLE'] ) {
-				$sql .= ' DEFAULT NULL';
+				if ( null === $no_default_columns ) {
+					$no_default_columns = $this->information_schema_builder->get_no_default_columns( $table_is_temporary, $table_name );
+				}
+				if ( ! isset( $no_default_columns[ strtolower( $column['COLUMN_NAME'] ) ] ) ) {
+					$sql .= ' DEFAULT NULL';
+				}
 			}
 
 			// Handle ON UPDATE CURRENT_TIMESTAMP.
@@ -8536,6 +8584,22 @@ class WP_MySQL_On_SQLite extends PDO {
 		return new WP_MySQL_On_SQLite_Exception(
 			$this,
 			sprintf( 'MySQL query not supported. Cause: %s', $cause )
+		);
+	}
+
+	/**
+	 * Create a MySQL-compatible error 1364 exception for a field without a default value.
+	 *
+	 * @param  string $column_name The column name.
+	 * @return WP_MySQL_On_SQLite_Exception
+	 */
+	private function new_field_has_no_default_exception( string $column_name ): WP_MySQL_On_SQLite_Exception {
+		$driver_message = sprintf( "Field '%s' doesn't have a default value", $column_name );
+		return $this->new_driver_exception(
+			'SQLSTATE[HY000]: General error: 1364 ' . $driver_message,
+			'HY000',
+			null,
+			array( 'HY000', 1364, $driver_message )
 		);
 	}
 

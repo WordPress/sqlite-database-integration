@@ -2335,12 +2335,15 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			$executed_queries = array_values( array_slice( $executed_queries, 1, -1, true ) );
 		}
 
-		// Remove temporary table existence checks.
+		// Remove internal table existence checks (temporary and lazy metadata tables).
 		$executed_queries = array_values(
 			array_filter(
 				$executed_queries,
 				function ( $query ) {
-					return "SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ? COLLATE NOCASE" !== $query;
+					return (
+						"SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ? COLLATE NOCASE" !== $query
+						&& "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE" !== $query
+					);
 				}
 			)
 		);
