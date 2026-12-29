@@ -2980,8 +2980,9 @@ class WP_MySQL_On_SQLite extends PDO {
 		$table_is_temporary = $subnode->has_child_token( WP_MySQL_Lexer::TEMPORARY_SYMBOL );
 
 		// Handle CREATE TABLE ... [AS] SELECT.
+		$is_like      = $subnode->has_child_token( WP_MySQL_Lexer::LIKE_SYMBOL );
 		$element_list = $subnode->get_first_child_node( 'tableElementList' );
-		if ( null === $element_list ) {
+		if ( null === $element_list && ! $is_like ) {
 			/*
 			 * While SQLite supports CREATE TABLE ... AS SELECT statements,
 			 * we need to somehow implement information schema support for
@@ -3028,10 +3029,32 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 
-		$this->validate_foreign_key_references( $node );
+		if ( $is_like ) {
+			$source_table_ref = $subnode->get_first_child_node( 'tableRef' );
+			$source_database  = $this->get_database_name( $source_table_ref );
+			if ( 'information_schema' === strtolower( $source_database ) ) {
+				throw $this->new_not_supported_exception(
+					'CREATE TABLE ... LIKE on information_schema tables is currently not supported'
+				);
+			}
 
-		// Save information to information schema tables.
-		$this->information_schema_builder->record_create_table( $node );
+			$source_table_name   = $this->unquote_sqlite_identifier( $this->translate( $source_table_ref ) );
+			$source_is_temporary = $this->information_schema_builder->temporary_table_exists( $source_table_name );
+			$source_table_found  = $this->information_schema_builder->record_create_table_like(
+				$source_is_temporary,
+				$source_table_name,
+				$table_is_temporary,
+				$table_name
+			);
+			if ( ! $source_table_found ) {
+				throw $this->new_table_not_found_exception( $source_table_name );
+			}
+		} else {
+			$this->validate_foreign_key_references( $node );
+
+			// Save information to information schema tables.
+			$this->information_schema_builder->record_create_table( $node );
+		}
 
 		// Generate CREATE TABLE statement from the information schema tables.
 		$queries            = $this->get_sqlite_create_table_statement( $table_is_temporary, $table_name );
@@ -3044,8 +3067,10 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->execute_sqlite_query( $query );
 		}
 
-		// Apply AUTO_INCREMENT = N table option, if any.
-		$this->apply_auto_increment_table_option( $table_is_temporary, $table_name, $node );
+		if ( ! $is_like ) {
+			// Apply AUTO_INCREMENT = N table option, if any.
+			$this->apply_auto_increment_table_option( $table_is_temporary, $table_name, $node );
+		}
 	}
 
 	/**

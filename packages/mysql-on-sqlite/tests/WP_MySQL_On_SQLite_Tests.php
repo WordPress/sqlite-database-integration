@@ -19266,4 +19266,183 @@ END;
 			'MySQL query not supported. Cause: GROUP_CONCAT() with DISTINCT and several expressions'
 		);
 	}
+
+	public function testCreateTableLike(): void {
+		$this->assertQuery(
+			'CREATE TABLE parent_tbl (
+				id INT PRIMARY KEY
+			) ENGINE=InnoDB'
+		);
+		$this->assertQuery( 'INSERT INTO parent_tbl (id) VALUES (1)' );
+
+		$this->assertQuery(
+			"CREATE TABLE orig_tbl (
+				id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+				parent_id INT NOT NULL,
+				slug VARCHAR(60) NOT NULL DEFAULT '',
+				age INT NOT NULL,
+				note VARCHAR(100) NULL DEFAULT 'hi' COMMENT 'note col',
+				PRIMARY KEY (id),
+				UNIQUE KEY uniq_slug (slug),
+				KEY idx_note (note(10) DESC),
+				CONSTRAINT fk_orig_parent FOREIGN KEY (parent_id) REFERENCES parent_tbl (id) ON DELETE CASCADE,
+				CONSTRAINT chk_orig_age CHECK (age >= 0)
+			) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci COMMENT='orig comment'"
+		);
+		$this->assertQuery( "INSERT INTO orig_tbl (id, parent_id, slug, age) VALUES (100, 1, 'a', 10)" );
+
+		// Basic CREATE TABLE ... LIKE copies structure, indexes, CHECK constraints, and table options,
+		// omits data and foreign keys, and resets AUTO_INCREMENT.
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE copy_tbl LIKE orig_tbl' ) );
+		$rows = $this->assertQuery( 'SELECT * FROM copy_tbl' );
+		$this->assertSame( array(), $rows );
+
+		// Verify AUTO_INCREMENT resets to 1 and FOREIGN KEY is not copied (parent_id 999 succeeds).
+		$this->assertQuery( "INSERT INTO copy_tbl (parent_id, slug, age) VALUES (999, 'first', 5)" );
+		$inserted = $this->assertQuery( 'SELECT id, parent_id, slug, age, note FROM copy_tbl' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id'        => '1',
+					'parent_id' => '999',
+					'slug'      => 'first',
+					'age'       => '5',
+					'note'      => 'hi',
+				),
+			),
+			$inserted
+		);
+
+		// Verify UNIQUE index is preserved.
+		$this->assertQueryError(
+			"INSERT INTO copy_tbl (parent_id, slug, age) VALUES (999, 'first', 6)",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: copy_tbl.slug'
+		);
+
+		// Verify CHECK constraint is copied and enforced with a newly generated name.
+		$this->assertQueryError(
+			"INSERT INTO copy_tbl (parent_id, slug, age) VALUES (999, 'neg', -1)",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: copy_tbl_chk_1'
+		);
+
+		$check_rows = $this->assertQuery(
+			"SELECT tc.CONSTRAINT_NAME, tc.ENFORCED, cc.CHECK_CLAUSE
+			FROM information_schema.table_constraints tc
+			JOIN information_schema.check_constraints cc
+				ON cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+			WHERE tc.TABLE_NAME = 'copy_tbl' AND tc.CONSTRAINT_TYPE = 'CHECK'"
+		);
+		$this->assertCount( 1, $check_rows );
+		$this->assertSame( 'copy_tbl_chk_1', $check_rows[0]->CONSTRAINT_NAME );
+		$this->assertSame( 'YES', $check_rows[0]->ENFORCED );
+		$this->assertSame( 'age >= 0', $check_rows[0]->CHECK_CLAUSE );
+
+		// Verify no FOREIGN KEY metadata was copied.
+		$fk_rows = $this->assertQuery(
+			"SELECT CONSTRAINT_NAME FROM information_schema.referential_constraints WHERE TABLE_NAME = 'copy_tbl'"
+		);
+		$this->assertSame( array(), $fk_rows );
+		$kcu_fk_rows = $this->assertQuery(
+			"SELECT CONSTRAINT_NAME FROM information_schema.key_column_usage
+			WHERE TABLE_NAME = 'copy_tbl' AND REFERENCED_COLUMN_NAME IS NOT NULL"
+		);
+		$this->assertSame( array(), $kcu_fk_rows );
+
+		// Verify PRIMARY KEY and UNIQUE rows were copied in key_column_usage.
+		$kcu_rows = $this->assertQuery(
+			"SELECT CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.key_column_usage
+			WHERE TABLE_NAME = 'copy_tbl' ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION"
+		);
+		$this->assertEquals(
+			array(
+				(object) array(
+					'CONSTRAINT_NAME' => 'PRIMARY',
+					'COLUMN_NAME'     => 'id',
+				),
+				(object) array(
+					'CONSTRAINT_NAME' => 'uniq_slug',
+					'COLUMN_NAME'     => 'slug',
+				),
+			),
+			$kcu_rows
+		);
+
+		// Verify SHOW CREATE TABLE preserves columns, indexes, prefix/DESC, comments, charset/collation, and resets AUTO_INCREMENT.
+		$show = $this->assertQuery( 'SHOW CREATE TABLE copy_tbl' );
+		$this->assertSame( 'copy_tbl', $show[0]->Table );
+		$ddl = $show[0]->{'Create Table'};
+		$this->assertStringContainsString( 'CREATE TABLE `copy_tbl`', $ddl );
+		$this->assertStringContainsString( "COMMENT 'note col'", $ddl );
+		$this->assertStringContainsString( 'UNIQUE KEY `uniq_slug` (`slug`)', $ddl );
+		$this->assertStringContainsString( 'KEY `idx_note` (`note`(10) DESC)', $ddl );
+		$this->assertStringContainsString( 'CONSTRAINT `copy_tbl_chk_1` CHECK (age >= 0)', $ddl );
+		$this->assertStringNotContainsString( 'FOREIGN KEY', $ddl );
+		$this->assertStringContainsString( 'DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci', $ddl );
+		$this->assertStringContainsString( "COMMENT='orig comment'", $ddl );
+
+		// Parenthesized syntax: CREATE TABLE copy_paren (LIKE orig_tbl).
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE copy_paren (LIKE orig_tbl)' ) );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM copy_paren' ) );
+
+		// Check constraint name collision avoidance: pre-occupy colliding_tbl_chk_1 on another table.
+		$this->assertQuery( 'CREATE TABLE other_chk (x INT, CONSTRAINT colliding_tbl_chk_1 CHECK (x > 0))' );
+		$this->assertQuery( 'CREATE TABLE colliding_tbl LIKE orig_tbl' );
+		$colliding_checks = $this->assertQuery(
+			"SELECT CONSTRAINT_NAME FROM information_schema.table_constraints
+			WHERE TABLE_NAME = 'colliding_tbl' AND CONSTRAINT_TYPE = 'CHECK'"
+		);
+		$this->assertSame( 'colliding_tbl_chk_2', $colliding_checks[0]->CONSTRAINT_NAME );
+
+		// IF NOT EXISTS is a no-op when target exists.
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE IF NOT EXISTS copy_tbl LIKE orig_tbl' ) );
+		$this->assertCount( 1, $this->assertQuery( 'SELECT * FROM copy_tbl' ) );
+
+		// Target already exists without IF NOT EXISTS throws 1050.
+		$duplicate_error = $this->assertQueryError(
+			'CREATE TABLE copy_tbl LIKE orig_tbl',
+			"SQLSTATE[42S01]: Base table or view already exists: 1050 Table 'copy_tbl' already exists"
+		);
+		$this->assertSame( array( '42S01', 1050, "Table 'copy_tbl' already exists" ), $duplicate_error->errorInfo );
+
+		// Self-clone without IF NOT EXISTS throws 1050.
+		$this->assertQueryError(
+			'CREATE TABLE orig_tbl LIKE orig_tbl',
+			"SQLSTATE[42S01]: Base table or view already exists: 1050 Table 'orig_tbl' already exists"
+		);
+
+		// Missing source table throws 1146.
+		$missing_error = $this->assertQueryError(
+			'CREATE TABLE from_missing LIKE does_not_exist',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'does_not_exist' doesn't exist"
+		);
+		$this->assertSame( array( '42S02', 1146, "Table 'does_not_exist' doesn't exist" ), $missing_error->errorInfo );
+
+		// Verify missing source table did not leave metadata behind.
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_NAME = 'from_missing'" )
+		);
+
+		// Temporary table shadowing persistent table via CREATE TEMPORARY TABLE orig_tbl LIKE orig_tbl.
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TEMPORARY TABLE orig_tbl LIKE orig_tbl' ) );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM orig_tbl' ) );
+		$this->assertQuery( "INSERT INTO orig_tbl (parent_id, slug, age) VALUES (999, 'tmp-row', 20)" );
+		$this->assertSame( '1', $this->assertQuery( 'SELECT id FROM orig_tbl' )[0]->id );
+
+		// Creating a persistent table from a temporary source creates a persistent table.
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE perm_from_tmp LIKE orig_tbl' ) );
+		$this->assertQuery( 'DROP TEMPORARY TABLE orig_tbl' );
+		$this->assertSame( '100', $this->assertQuery( 'SELECT id FROM orig_tbl' )[0]->id );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM perm_from_tmp' ) );
+
+		// Creating a table LIKE an information_schema table is rejected cleanly.
+		$this->assertQueryError(
+			'CREATE TABLE is_copy LIKE information_schema.tables',
+			'MySQL query not supported. Cause: CREATE TABLE ... LIKE on information_schema tables is currently not supported'
+		);
+		$this->assertQueryError(
+			'CREATE TABLE information_schema.bad_copy LIKE orig_tbl',
+			"Access denied for user 'root'@'%' to database 'information_schema'"
+		);
+	}
 }

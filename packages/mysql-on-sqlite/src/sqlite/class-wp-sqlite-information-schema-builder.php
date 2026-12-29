@@ -671,6 +671,206 @@ class WP_SQLite_Information_Schema_Builder {
 	}
 
 	/**
+	 * Copy an existing table's metadata in the information schema for CREATE TABLE ... LIKE.
+	 *
+	 * Mirrors MySQL 8.4 semantics: copies columns, indexes, table options, and
+	 * CHECK constraints (with newly generated schema-unique names), omits
+	 * FOREIGN KEY constraints, and resets AUTO_INCREMENT.
+	 *
+	 * @param  bool   $source_is_temporary Whether the source table is temporary.
+	 * @param  string $source_table_name   The source table name.
+	 * @param  bool   $target_is_temporary Whether the target table is temporary.
+	 * @param  string $target_table_name   The target table name.
+	 * @return bool                        True if the source table was found and copied, false if missing.
+	 * @throws WP_SQLite_Information_Schema_Exception When the target table already exists.
+	 */
+	public function record_create_table_like(
+		bool $source_is_temporary,
+		string $source_table_name,
+		bool $target_is_temporary,
+		string $target_table_name
+	): bool {
+		// 1. Look up source table metadata before touching target tables.
+		$source_tables_table = $this->get_table_name( $source_is_temporary, 'tables' );
+		$source_table        = $this->connection->query(
+			sprintf(
+				"SELECT *
+				FROM %s
+				WHERE table_type = 'BASE TABLE'
+				AND table_schema = ?
+				AND table_name = ?",
+				$this->connection->quote_identifier( $source_tables_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetch(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+
+		if ( false === $source_table ) {
+			return false;
+		}
+
+		if ( $target_is_temporary && ! $this->temporary_information_schema_exists ) {
+			$this->ensure_temporary_information_schema_tables();
+		}
+
+		// 2. Insert target table row with reset AUTO_INCREMENT and fresh timestamps.
+		$target_tables_table = $this->get_table_name( $target_is_temporary, 'tables' );
+		$table_data          = array(
+			'table_schema'    => self::SAVED_DATABASE_NAME,
+			'table_name'      => $target_table_name,
+			'table_type'      => 'BASE TABLE',
+			'engine'          => $source_table['ENGINE'],
+			'row_format'      => $source_table['ROW_FORMAT'],
+			'table_collation' => $source_table['TABLE_COLLATION'],
+			'create_options'  => $source_table['CREATE_OPTIONS'],
+			'table_comment'   => $source_table['TABLE_COMMENT'],
+		);
+
+		try {
+			$this->insert_values( $target_tables_table, $table_data );
+		} catch ( PDOException $e ) {
+			// Handle rolled-back temporary information schema tables.
+			if ( $target_is_temporary && str_contains( $e->getMessage(), 'no such table' ) ) {
+				$this->ensure_temporary_information_schema_tables();
+				try {
+					$e = null;
+					$this->insert_values( $target_tables_table, $table_data );
+				} catch ( PDOException $retry_exception ) {
+					$e = $retry_exception;
+				}
+			}
+
+			if ( $e ) {
+				if ( '23000' === $e->getCode() ) {
+					throw WP_SQLite_Information_Schema_Exception::duplicate_table_name( $target_table_name );
+				}
+				throw $e;
+			}
+		}
+
+		// 3. Copy columns.
+		$source_columns_table = $this->get_table_name( $source_is_temporary, 'columns' );
+		$target_columns_table = $this->get_table_name( $target_is_temporary, 'columns' );
+		$columns              = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position',
+				$this->connection->quote_identifier( $source_columns_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $columns as $column ) {
+			$column['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_columns_table, $column );
+		}
+
+		// 4. Copy indexes (statistics).
+		$source_statistics_table = $this->get_table_name( $source_is_temporary, 'statistics' );
+		$target_statistics_table = $this->get_table_name( $target_is_temporary, 'statistics' );
+		$statistics              = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? ORDER BY rowid',
+				$this->connection->quote_identifier( $source_statistics_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $statistics as $index_row ) {
+			$index_row['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_statistics_table, $index_row );
+		}
+
+		// 5. Copy PRIMARY KEY, UNIQUE, and CHECK constraints (omitting FOREIGN KEY).
+		$source_constraints_table = $this->get_table_name( $source_is_temporary, 'table_constraints' );
+		$target_constraints_table = $this->get_table_name( $target_is_temporary, 'table_constraints' );
+		$constraints              = $this->connection->query(
+			sprintf(
+				"SELECT * FROM %s WHERE table_schema = ? AND table_name = ? AND constraint_type != 'FOREIGN KEY' ORDER BY rowid",
+				$this->connection->quote_identifier( $source_constraints_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+
+		$source_check_table = $this->get_table_name( $source_is_temporary, 'check_constraints' );
+		$target_check_table = $this->get_table_name( $target_is_temporary, 'check_constraints' );
+		$used_check_names   = null;
+		$check_name_index   = 1;
+
+		foreach ( $constraints as $constraint ) {
+			$constraint['TABLE_NAME'] = $target_table_name;
+			if ( 'CHECK' === $constraint['CONSTRAINT_TYPE'] ) {
+				if ( null === $used_check_names ) {
+					$used_check_names = array();
+					$existing_checks  = $this->connection->query(
+						sprintf(
+							'SELECT constraint_name FROM %s WHERE constraint_schema = ?',
+							$this->connection->quote_identifier( $target_check_table )
+						),
+						array( self::SAVED_DATABASE_NAME )
+					)->fetchAll(
+						PDO::FETCH_COLUMN // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+					);
+					foreach ( $existing_checks as $existing_name ) {
+						$used_check_names[ strtolower( $existing_name ) ] = true;
+					}
+				}
+
+				$source_check_clause = $this->connection->query(
+					sprintf(
+						'SELECT check_clause FROM %s WHERE constraint_schema = ? AND constraint_name = ?',
+						$this->connection->quote_identifier( $source_check_table )
+					),
+					array( self::SAVED_DATABASE_NAME, $constraint['CONSTRAINT_NAME'] )
+				)->fetchColumn();
+
+				do {
+					$new_check_name = $target_table_name . '_chk_' . $check_name_index;
+					++$check_name_index;
+				} while ( isset( $used_check_names[ strtolower( $new_check_name ) ] ) );
+
+				$used_check_names[ strtolower( $new_check_name ) ] = true;
+				$constraint['CONSTRAINT_NAME']                     = $new_check_name;
+
+				$this->insert_values( $target_constraints_table, $constraint );
+				$this->insert_values(
+					$target_check_table,
+					array(
+						'constraint_schema' => self::SAVED_DATABASE_NAME,
+						'constraint_name'   => $new_check_name,
+						'check_clause'      => $source_check_clause,
+					)
+				);
+			} else {
+				$this->insert_values( $target_constraints_table, $constraint );
+			}
+		}
+
+		// 6. Copy PRIMARY KEY and UNIQUE key_column_usage rows (omitting FOREIGN KEY).
+		$source_kcu_table = $this->get_table_name( $source_is_temporary, 'key_column_usage' );
+		$target_kcu_table = $this->get_table_name( $target_is_temporary, 'key_column_usage' );
+		$key_column_usage = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? AND referenced_column_name IS NULL ORDER BY rowid',
+				$this->connection->quote_identifier( $source_kcu_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $key_column_usage as $kcu_row ) {
+			$kcu_row['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_kcu_table, $kcu_row );
+		}
+
+		return true;
+	}
+
+	/**
 	 * Analyze ALTER TABLE statement and record data in the information schema.
 	 *
 	 * @param WP_Parser_Node $node The "alterStatement" AST node with "alterTable" child.
