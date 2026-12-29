@@ -7568,12 +7568,9 @@ class WP_MySQL_On_SQLite extends PDO {
 		if ( ! $has_unhex ) {
 			return $translated_value;
 		}
-		return sprintf(
-			"CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS TEXT) ELSE %s END",
-			$translated_value,
-			$translated_value,
-			$translated_value
-		);
+
+		// The helper takes the value once, so that RAND() is not evaluated again.
+		return sprintf( '_helper_blob_to_text(%s)', $translated_value );
 	}
 
 	/**

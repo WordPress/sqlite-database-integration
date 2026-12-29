@@ -19023,6 +19023,24 @@ END;
 		);
 	}
 
+	public function testUnhexWithRandIsEvaluatedOnceWhenSaved(): void {
+		$rows = implode( ', ', array_fill( 0, 200, '(0, NULL)' ) );
+		$expr = "IF(RAND() < 0.5, UNHEX('3132'), 7)";
+
+		foreach ( array( 'INT', 'VARCHAR(20)' ) as $column_type ) {
+			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type, d $column_type DEFAULT ($expr))" );
+			$this->assertQuery( "INSERT INTO t (id, v) VALUES $rows" );
+
+			// A second RAND() could pick UNHEX() after the type check saw 7.
+			$this->assertQuery( "UPDATE t SET v = $expr" );
+			foreach ( array( 'v', 'd' ) as $column ) {
+				$result = $this->assertQuery( "SELECT COUNT(*) AS c FROM t WHERE $column IN ('12', '7')" );
+				$this->assertSame( '200', $result[0]->c, "$column_type $column" );
+			}
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
 	/**
 	 * @dataProvider getInvalidIntegerBytes
 	 */

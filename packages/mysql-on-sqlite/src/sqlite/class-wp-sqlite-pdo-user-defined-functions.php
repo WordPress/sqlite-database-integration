@@ -92,6 +92,7 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		// Internal helper functions.
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
 		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
+		'_helper_blob_to_text'         => '_helper_blob_to_text',
 	);
 
 	/**
@@ -1246,6 +1247,19 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			throw new Exception( 'BIT values that use the 64th bit are not supported.' );
 		}
 		return (string) $bit_value;
+	}
+
+	/**
+	 * Convert a BLOB value to TEXT, and keep values of other types unchanged.
+	 *
+	 * PDO SQLite passes both TEXT and BLOB arguments as PHP strings, and saves
+	 * a returned PHP string as TEXT. Returning the value is all that is needed.
+	 *
+	 * @param  int|float|string|null $value The value to convert.
+	 * @return int|float|string|null        The same value. SQLite reads a string as TEXT.
+	 */
+	public function _helper_blob_to_text( $value ) {
+		return $value;
 	}
 
 	/**
