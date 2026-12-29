@@ -1433,6 +1433,260 @@ class WP_MySQL_On_SQLite_PDO_API_Tests extends TestCase {
 		);
 	}
 
+	/**
+	 * @dataProvider data_attr_case_modes
+	 */
+	public function test_attr_case_preserves_internal_queries_and_folds_results( int $case_mode, array $expected_keys ): void {
+		$driver = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:path=:memory:;dbname=wp;',
+			null,
+			null,
+			array(
+				PDO::ATTR_CASE              => $case_mode,
+				PDO::ATTR_STRINGIFY_FETCHES => true,
+			)
+		);
+
+		$this->assertSame( $case_mode, $driver->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::CASE_NATURAL, $driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_CASE ) );
+
+		// DDL and internal INFORMATION_SCHEMA queries must still see canonical column names.
+		$driver->exec( 'CREATE TABLE mixed_case_table (Id INT PRIMARY KEY, Title VARCHAR(20))' );
+		$driver->exec( "INSERT INTO mixed_case_table VALUES (1, 'hello')" );
+
+		// SELECT respects the configured case mode across fetch modes and metadata.
+		$stmt = $driver->query( 'SELECT Id, Title AS ItemTitle FROM mixed_case_table' );
+		$this->assertSame(
+			array(
+				$expected_keys['id']         => '1',
+				$expected_keys['item_title'] => 'hello',
+			),
+			$stmt->fetch( PDO::FETCH_ASSOC )
+		);
+		$this->assertSame( $expected_keys['id'], $stmt->getColumnMeta( 0 )['name'] );
+		$this->assertSame( $expected_keys['item_title'], $stmt->getColumnMeta( 1 )['name'] );
+
+		$obj = $driver->query( 'SELECT Id, Title FROM mixed_case_table' )->fetch( PDO::FETCH_OBJ );
+		$this->assertSame( '1', $obj->{$expected_keys['id']} );
+		$this->assertSame( 'hello', $obj->{$expected_keys['title']} );
+
+		$both = $driver->query( 'SELECT Id FROM mixed_case_table' )->fetch( PDO::FETCH_BOTH );
+		$this->assertSame( '1', $both[0] );
+		$this->assertSame( '1', $both[ $expected_keys['id'] ] );
+
+		$named = $driver->query( 'SELECT 1 AS AbC, 2 AS AbC' )->fetch( PDO::FETCH_NAMED );
+		$this->assertSame( array( $expected_keys['abc'] => array( '1', '2' ) ), $named );
+
+		// SHOW, DESCRIBE, and synthesized result sets also fold column names.
+		$show_tables = $driver->query( 'SHOW TABLES' );
+		$this->assertSame( array( $expected_keys['tables_in_wp'] ), array_keys( $show_tables->fetch( PDO::FETCH_ASSOC ) ) );
+		$this->assertSame( $expected_keys['tables_in_wp'], $show_tables->getColumnMeta( 0 )['name'] );
+
+		$show_columns = $driver->query( 'SHOW COLUMNS FROM mixed_case_table' );
+		$this->assertSame( $expected_keys['field'], array_keys( $show_columns->fetch( PDO::FETCH_ASSOC ) )[0] );
+
+		$describe = $driver->query( 'DESCRIBE mixed_case_table' );
+		$this->assertSame( $expected_keys['field'], array_keys( $describe->fetch( PDO::FETCH_ASSOC ) )[0] );
+
+		$show_create = $driver->query( 'SHOW CREATE TABLE mixed_case_table' );
+		$create_row  = $show_create->fetch( PDO::FETCH_ASSOC );
+		$this->assertSame( array( $expected_keys['table'], $expected_keys['create_table'] ), array_keys( $create_row ) );
+		$this->assertSame( $expected_keys['table'], $show_create->getColumnMeta( 0 )['name'] );
+		$this->assertSame( $expected_keys['create_table'], $show_create->getColumnMeta( 1 )['name'] );
+		$this->assertStringContainsString( 'CREATE TABLE `mixed_case_table`', $create_row[ $expected_keys['create_table'] ] );
+
+		// Changing ATTR_CASE after query() must not alter an already-executed statement.
+		$driver->setAttribute( PDO::ATTR_CASE, PDO::CASE_NATURAL );
+		$this->assertSame( PDO::CASE_NATURAL, $driver->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( $expected_keys['table'], $show_create->getColumnMeta( 0 )['name'] );
+		$this->assertSame( array( 'Id' => '1' ), $driver->query( 'SELECT Id FROM mixed_case_table' )->fetch( PDO::FETCH_ASSOC ) );
+	}
+
+	public function data_attr_case_modes(): array {
+		return array(
+			'PDO::CASE_LOWER' => array(
+				PDO::CASE_LOWER,
+				array(
+					'id'           => 'id',
+					'title'        => 'title',
+					'item_title'   => 'itemtitle',
+					'abc'          => 'abc',
+					'tables_in_wp' => 'tables_in_wp',
+					'field'        => 'field',
+					'table'        => 'table',
+					'create_table' => 'create table',
+				),
+			),
+			'PDO::CASE_UPPER' => array(
+				PDO::CASE_UPPER,
+				array(
+					'id'           => 'ID',
+					'title'        => 'TITLE',
+					'item_title'   => 'ITEMTITLE',
+					'abc'          => 'ABC',
+					'tables_in_wp' => 'TABLES_IN_WP',
+					'field'        => 'FIELD',
+					'table'        => 'TABLE',
+					'create_table' => 'CREATE TABLE',
+				),
+			),
+		);
+	}
+
+	public function test_attr_case_rejects_invalid_mode_without_mutating_state(): void {
+		$this->driver->setAttribute( PDO::ATTR_CASE, PDO::CASE_UPPER );
+
+		if ( PHP_VERSION_ID >= 80000 ) {
+			try {
+				$this->driver->setAttribute( PDO::ATTR_CASE, 999 );
+				$this->fail( 'Expected setAttribute() to throw ValueError.' );
+			} catch ( ValueError $exception ) {
+				$this->assertStringContainsString( 'PDO::CASE_*', $exception->getMessage() );
+			}
+		} else {
+			$this->assertFalse( @$this->driver->setAttribute( PDO::ATTR_CASE, 999 ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		}
+
+		$this->assertSame( PDO::CASE_UPPER, $this->driver->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::CASE_NATURAL, $this->driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_CASE ) );
+	}
+
+	public function test_attr_oracle_nulls_preserves_internal_queries_and_converts_results(): void {
+		// Constructor option PDO::NULL_TO_STRING must not corrupt schema defaults.
+		$driver = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:path=:memory:;dbname=wp;',
+			null,
+			null,
+			array(
+				PDO::ATTR_ORACLE_NULLS      => PDO::NULL_TO_STRING,
+				PDO::ATTR_STRINGIFY_FETCHES => true,
+			)
+		);
+
+		$this->assertSame( PDO::NULL_TO_STRING, $driver->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertSame( PDO::NULL_NATURAL, $driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+
+		$driver->exec( 'CREATE TABLE null_test (id INT PRIMARY KEY, note VARCHAR(20))' );
+		$driver->exec( "INSERT INTO null_test VALUES (1, NULL), (2, '')" );
+
+		$create_sql = $driver->query( 'SHOW CREATE TABLE null_test' )->fetch( PDO::FETCH_ASSOC )['Create Table'];
+		$this->assertStringNotContainsString( "DEFAULT ''", $create_sql );
+		$this->assertStringContainsString( '`id` int NOT NULL', $create_sql );
+
+		// fetch(), fetchAll(), fetchColumn(), fetchObject(), bindColumn(), and iteration apply NULL_TO_STRING.
+		$this->assertSame(
+			array(
+				'id'   => '1',
+				'note' => '',
+			),
+			$driver->query( 'SELECT id, note FROM null_test WHERE id = 1' )->fetch( PDO::FETCH_ASSOC )
+		);
+		$this->assertSame(
+			array(
+				array(
+					'id'   => '1',
+					'note' => '',
+				),
+				array(
+					'id'   => '2',
+					'note' => '',
+				),
+			),
+			$driver->query( 'SELECT id, note FROM null_test ORDER BY id' )->fetchAll( PDO::FETCH_ASSOC )
+		);
+		$this->assertSame( '', $driver->query( 'SELECT NULL' )->fetchColumn() );
+		$this->assertSame( '', $driver->query( 'SELECT NULL AS note' )->fetchObject()->note );
+
+		$bound_stmt = $driver->query( 'SELECT NULL AS note' );
+		$bound_note = 'initial';
+		$bound_stmt->bindColumn( 'note', $bound_note );
+		$this->assertTrue( $bound_stmt->fetch( PDO::FETCH_BOUND ) );
+		$this->assertSame( '', $bound_note );
+
+		$iter_stmt = $driver->query( 'SELECT id, note FROM null_test ORDER BY id', PDO::FETCH_ASSOC );
+		$iter_rows = array();
+		foreach ( $iter_stmt as $index => $row ) {
+			if ( 0 === $index ) {
+				// Internal DDL inside iteration must still run with PDO::NULL_NATURAL.
+				$driver->exec( 'CREATE TABLE inside_iter (id INT PRIMARY KEY)' );
+			}
+			$iter_rows[ $index ] = $row;
+		}
+		$this->assertSame( '', $iter_rows[0]['note'] );
+		$this->assertSame( PDO::NULL_NATURAL, $driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertStringNotContainsString(
+			"DEFAULT ''",
+			$driver->query( 'SHOW CREATE TABLE inside_iter' )->fetch( PDO::FETCH_ASSOC )['Create Table']
+		);
+
+		// Runtime switch to PDO::NULL_EMPTY_STRING must keep SHOW CREATE TABLE working and convert '' to NULL.
+		$driver->setAttribute( PDO::ATTR_ORACLE_NULLS, PDO::NULL_EMPTY_STRING );
+		$this->assertSame( PDO::NULL_EMPTY_STRING, $driver->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertSame( PDO::NULL_NATURAL, $driver->get_sqlite_pdo()->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+
+		$driver->exec( 'CREATE TABLE empty_null_test (id INT PRIMARY KEY, label VARCHAR(20))' );
+		$this->assertStringContainsString(
+			'CREATE TABLE `empty_null_test`',
+			$driver->query( 'SHOW CREATE TABLE empty_null_test' )->fetch( PDO::FETCH_ASSOC )['Create Table']
+		);
+		$this->assertSame(
+			array(
+				array(
+					'id'   => '1',
+					'note' => null,
+				),
+				array(
+					'id'   => '2',
+					'note' => null,
+				),
+			),
+			$driver->query( 'SELECT id, note FROM null_test ORDER BY id' )->fetchAll( PDO::FETCH_ASSOC )
+		);
+		$this->assertNull( $driver->query( "SELECT ''" )->fetchColumn() );
+		$this->assertNull( $driver->query( "SELECT '' AS note" )->fetchObject()->note );
+
+		// Runtime switch back to PDO::NULL_NATURAL restores raw NULL and ''.
+		$driver->setAttribute( PDO::ATTR_ORACLE_NULLS, PDO::NULL_NATURAL );
+		$this->assertSame(
+			array(
+				array(
+					'id'   => '1',
+					'note' => null,
+				),
+				array(
+					'id'   => '2',
+					'note' => '',
+				),
+			),
+			$driver->query( 'SELECT id, note FROM null_test ORDER BY id' )->fetchAll( PDO::FETCH_ASSOC )
+		);
+	}
+
+	public function test_injected_sqlite_pdo_resets_case_and_oracle_nulls_for_internal_queries(): void {
+		$pdo_class = PHP_VERSION_ID >= 80400 ? Pdo\Sqlite::class : PDO::class;
+		$pdo       = new $pdo_class( 'sqlite::memory:' );
+		$pdo->setAttribute( PDO::ATTR_CASE, PDO::CASE_LOWER );
+		$pdo->setAttribute( PDO::ATTR_ORACLE_NULLS, PDO::NULL_TO_STRING );
+
+		$driver = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:dbname=wp',
+			null,
+			null,
+			array( 'sqlite_pdo' => $pdo )
+		);
+
+		$this->assertSame( PDO::CASE_NATURAL, $driver->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::NULL_NATURAL, $driver->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+		$this->assertSame( PDO::CASE_NATURAL, $pdo->getAttribute( PDO::ATTR_CASE ) );
+		$this->assertSame( PDO::NULL_NATURAL, $pdo->getAttribute( PDO::ATTR_ORACLE_NULLS ) );
+
+		$driver->exec( 'CREATE TABLE injected_test (Id INT PRIMARY KEY, Note VARCHAR(20))' );
+		$this->assertStringNotContainsString(
+			"DEFAULT ''",
+			$driver->query( 'SHOW CREATE TABLE injected_test' )->fetch( PDO::FETCH_ASSOC )['Create Table']
+		);
+	}
+
 	public function data_pdo_fetch_methods(): Generator {
 		// PDO::FETCH_BOTH
 		yield 'PDO::FETCH_BOTH' => array(
