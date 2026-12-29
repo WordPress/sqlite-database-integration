@@ -98,14 +98,18 @@ class WP_SQLite_Connection {
 			$pdo_class   = PHP_VERSION_ID >= 80400 ? Pdo\Sqlite::class : PDO::class;
 			$pdo_options = $options['pdo_options'] ?? array();
 
-			// Internal driver operations require exceptions regardless of the
-			// caller-visible WP_MySQL_On_SQLite::ATTR_ERRMODE setting.
-			$pdo_options[ PDO::ATTR_ERRMODE ] = PDO::ERRMODE_EXCEPTION;
-			$this->pdo                        = new $pdo_class( 'sqlite:' . $options['path'], null, null, $pdo_options );
+			// Internal driver operations require exceptions and natural case/null
+			// handling regardless of caller-visible WP_MySQL_On_SQLite attributes.
+			$pdo_options[ PDO::ATTR_ERRMODE ]      = PDO::ERRMODE_EXCEPTION;
+			$pdo_options[ PDO::ATTR_CASE ]         = PDO::CASE_NATURAL;
+			$pdo_options[ PDO::ATTR_ORACLE_NULLS ] = PDO::NULL_NATURAL;
+			$this->pdo                             = new $pdo_class( 'sqlite:' . $options['path'], null, null, $pdo_options );
 		}
 
-		// Throw exceptions on error.
+		// Keep internal SQLite operations insulated from caller-visible PDO attributes.
 		$this->pdo->setAttribute( PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION );
+		$this->pdo->setAttribute( PDO::ATTR_CASE, PDO::CASE_NATURAL );
+		$this->pdo->setAttribute( PDO::ATTR_ORACLE_NULLS, PDO::NULL_NATURAL );
 
 		// Configure SQLite busy timeout. SQLite stores it as a 32-bit signed integer.
 		$busy_timeout = $options['busy_timeout'] ?? self::DEFAULT_SQLITE_BUSY_TIMEOUT;

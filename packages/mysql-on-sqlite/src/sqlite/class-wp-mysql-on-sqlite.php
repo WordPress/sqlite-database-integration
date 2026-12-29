@@ -572,6 +572,26 @@ class WP_MySQL_On_SQLite extends PDO {
 	private $error_mode = PDO::ERRMODE_EXCEPTION;
 
 	/**
+	 * Caller-visible PDO column-name folding mode.
+	 *
+	 * The underlying SQLite connection always uses PDO::CASE_NATURAL so
+	 * internal queries keep canonical column names.
+	 *
+	 * @var int
+	 */
+	private $column_case = PDO::CASE_NATURAL;
+
+	/**
+	 * Caller-visible PDO NULL and empty-string conversion mode.
+	 *
+	 * The underlying SQLite connection always uses PDO::NULL_NATURAL so
+	 * internal queries keep canonical metadata values.
+	 *
+	 * @var int
+	 */
+	private $oracle_nulls = PDO::NULL_NATURAL;
+
+	/**
 	 * Whether fetched scalar values should be converted to strings.
 	 *
 	 * PDO SQLite cannot report PDO::ATTR_STRINGIFY_FETCHES on PHP 7.2–8.1,
@@ -1207,7 +1227,11 @@ class WP_MySQL_On_SQLite extends PDO {
 				$this->last_result_statement,
 				$query,
 				$this->create_column_meta_resolver( $this->last_column_meta ),
-				$reports_affected_rows ? $this->last_affected_rows : 0
+				$reports_affected_rows ? $this->last_affected_rows : 0,
+				$this->connection->get_pdo(),
+				function (): int {
+					return $this->oracle_nulls;
+				}
 			);
 			if ( null !== $fetch_mode ) {
 				$stmt->setFetchMode( $fetch_mode, ...$fetch_mode_args );
@@ -1457,6 +1481,10 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @return bool            True on success, false on failure.
 	 */
 	public function setAttribute( $attribute, $value ): bool {
+		if ( is_string( $attribute ) && is_numeric( $attribute ) ) {
+			$attribute = (int) $attribute;
+		}
+
 		// PDO reserves IDs starting at 1000 for driver-specific attributes.
 		// These differ for MySQL and SQLite and are currently not supported.
 		if ( is_int( $attribute ) && 1000 <= $attribute ) {
@@ -1472,6 +1500,27 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 			$this->error_mode = $pdo->getAttribute( PDO::ATTR_ERRMODE );
 			$pdo->setAttribute( PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION );
+			return true;
+		}
+
+		// Track caller-visible case and oracle-nulls modes while keeping internal SQLite queries natural.
+		if ( PDO::ATTR_CASE === $attribute || PDO::ATTR_ORACLE_NULLS === $attribute ) {
+			$pdo           = $this->connection->get_pdo();
+			$default_value = PDO::ATTR_CASE === $attribute ? PDO::CASE_NATURAL : PDO::NULL_NATURAL;
+			try {
+				$result = $pdo->setAttribute( $attribute, $value );
+				if ( ! $result ) {
+					return false;
+				}
+				$resolved_value = $pdo->getAttribute( $attribute );
+			} finally {
+				$pdo->setAttribute( $attribute, $default_value );
+			}
+			if ( PDO::ATTR_CASE === $attribute ) {
+				$this->column_case = $resolved_value;
+			} else {
+				$this->oracle_nulls = $resolved_value;
+			}
 			return true;
 		}
 
@@ -1494,6 +1543,10 @@ class WP_MySQL_On_SQLite extends PDO {
 	 */
 	#[ReturnTypeWillChange]
 	public function getAttribute( $attribute ) {
+		if ( is_string( $attribute ) && is_numeric( $attribute ) ) {
+			$attribute = (int) $attribute;
+		}
+
 		if ( PDO::ATTR_DRIVER_NAME === $attribute ) {
 			return 'mysql';
 		} elseif ( PDO::ATTR_CLIENT_VERSION === $attribute ) {
@@ -1503,6 +1556,10 @@ class WP_MySQL_On_SQLite extends PDO {
 		} elseif ( PDO::ATTR_ERRMODE === $attribute ) {
 			// Return the caller's error mode instead of the exception mode used internally.
 			return $this->error_mode;
+		} elseif ( PDO::ATTR_CASE === $attribute ) {
+			return $this->column_case;
+		} elseif ( PDO::ATTR_ORACLE_NULLS === $attribute ) {
+			return $this->oracle_nulls;
 		} elseif ( PDO::ATTR_STRINGIFY_FETCHES === $attribute && PHP_VERSION_ID < 80200 ) {
 			// PDO SQLite cannot report this attribute before PHP 8.2.
 			return $this->stringify_fetches;
@@ -1663,15 +1720,18 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * @return callable               The column metadata resolver.
 	 */
 	private function create_column_meta_resolver( array $raw_column_meta ): callable {
-		$db_name = $this->db_name;
-		return function ( $column ) use ( $raw_column_meta, $db_name ) {
+		$db_name     = $this->db_name;
+		$column_case = $this->column_case;
+		return function ( $column ) use ( $raw_column_meta, $db_name, $column_case ) {
 			if ( ! array_key_exists( $column, $raw_column_meta ) ) {
 				return false;
 			}
 
 			$last_sqlite_queries = $this->last_sqlite_queries;
 			try {
-				return $this->resolve_column_meta( $raw_column_meta[ $column ], $db_name );
+				$meta         = $this->resolve_column_meta( $raw_column_meta[ $column ], $db_name );
+				$meta['name'] = $this->fold_column_case( $meta['name'], $column_case );
+				return $meta;
 			} finally {
 				$this->last_sqlite_queries = $last_sqlite_queries;
 			}
@@ -2424,7 +2484,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		// Execute the query.
-		$stmt = $this->execute_sqlite_query( $query );
+		$stmt = $this->execute_result_sqlite_query( $query );
 
 		// Store column meta info. This must be done before fetching data, which
 		// seems to erase type information for expressions in the SELECT clause.
@@ -3463,7 +3523,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->get_mysql_server_version_comment(),
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3498,7 +3558,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$definition,
 			$condition ?? ''
 		);
-		$stmt  = $this->execute_sqlite_query( $query );
+		$stmt  = $this->execute_result_sqlite_query( $query );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = $query;
@@ -3532,7 +3592,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->main_db_name,
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3624,7 +3684,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$table_name,
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3711,7 +3771,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->get_saved_db_name( $database ),
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3762,7 +3822,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->get_saved_db_name( $database ),
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3854,7 +3914,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$table_name,
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -3893,7 +3953,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$table_name,
 		);
 
-		$stmt = $this->execute_sqlite_query( $query, $params );
+		$stmt = $this->execute_result_sqlite_query( $query, $params );
 		$this->store_last_column_meta_from_statement( $stmt );
 		$this->last_result_statement = $stmt;
 		$this->found_rows            = array( $query, $params );
@@ -8491,7 +8551,67 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 			$query .= ')';
 		}
-		return $pdo->query( $query );
+		return $this->with_column_case(
+			function () use ( $pdo, $query ) {
+				return $pdo->query( $query );
+			}
+		);
+	}
+
+	/**
+	 * Execute a caller-visible SQLite result query with the configured PDO::ATTR_CASE mode.
+	 *
+	 * @param  string $sql    The query to execute.
+	 * @param  array  $params The query parameters.
+	 * @throws PDOException   When the query execution fails.
+	 * @return PDOStatement   The PDO statement object.
+	 */
+	private function execute_result_sqlite_query( string $sql, array $params = array() ): PDOStatement {
+		return $this->with_column_case(
+			function () use ( $sql, $params ) {
+				return $this->execute_sqlite_query( $sql, $params );
+			}
+		);
+	}
+
+	/**
+	 * Execute a query callback with the caller-visible PDO::ATTR_CASE mode.
+	 *
+	 * PDO captures folded column names at statement execution time, so restoring
+	 * PDO::CASE_NATURAL immediately afterward preserves internal queries.
+	 *
+	 * @param  callable $callback Query operation to execute.
+	 * @return PDOStatement       The executed PDO statement.
+	 */
+	private function with_column_case( callable $callback ): PDOStatement {
+		if ( PDO::CASE_NATURAL === $this->column_case ) {
+			return $callback();
+		}
+
+		$pdo = $this->connection->get_pdo();
+		$pdo->setAttribute( PDO::ATTR_CASE, $this->column_case );
+		try {
+			return $callback();
+		} finally {
+			$pdo->setAttribute( PDO::ATTR_CASE, PDO::CASE_NATURAL );
+		}
+	}
+
+	/**
+	 * Fold a column name according to a PDO::CASE_* mode.
+	 *
+	 * @param  string $name        Column name to fold.
+	 * @param  int    $column_case PDO::CASE_* constant.
+	 * @return string              Folded column name.
+	 */
+	private function fold_column_case( string $name, int $column_case ): string {
+		if ( PDO::CASE_LOWER === $column_case ) {
+			return strtolower( $name );
+		}
+		if ( PDO::CASE_UPPER === $column_case ) {
+			return strtoupper( $name );
+		}
+		return $name;
 	}
 
 	/**

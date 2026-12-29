@@ -178,18 +178,36 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	private $affected_rows;
 
 	/**
+	 * Underlying PDO SQLite connection for scoped oracle-nulls fetches.
+	 *
+	 * @var PDO|null
+	 */
+	private $pdo;
+
+	/**
+	 * Resolves the caller-visible PDO::ATTR_ORACLE_NULLS mode at fetch time.
+	 *
+	 * @var callable|null
+	 */
+	private $oracle_nulls_resolver;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param PDOStatement $statement            The original PDO statement.
-	 * @param string       $query                The original MySQL query.
-	 * @param callable     $column_meta_resolver Resolves metadata by column index.
-	 * @param int|null     $affected_rows        The number of affected rows.
+	 * @param PDOStatement  $statement             The original PDO statement.
+	 * @param string        $query                 The original MySQL query.
+	 * @param callable      $column_meta_resolver  Resolves metadata by column index.
+	 * @param int|null      $affected_rows         The number of affected rows.
+	 * @param PDO|null      $pdo                   Underlying PDO SQLite connection.
+	 * @param callable|null $oracle_nulls_resolver Resolves caller-visible PDO::ATTR_ORACLE_NULLS.
 	 */
 	public function __construct(
 		PDOStatement $statement,
 		string $query,
 		callable $column_meta_resolver,
-		?int $affected_rows = null
+		?int $affected_rows = null,
+		?PDO $pdo = null,
+		?callable $oracle_nulls_resolver = null
 	) {
 		$this->statement = $statement;
 
@@ -197,8 +215,10 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 		if ( PHP_VERSION_ID >= 80100 ) {
 			$this->queryString = $query;
 		}
-		$this->column_meta_resolver = $column_meta_resolver;
-		$this->affected_rows        = $affected_rows;
+		$this->column_meta_resolver  = $column_meta_resolver;
+		$this->affected_rows         = $affected_rows;
+		$this->pdo                   = $pdo;
+		$this->oracle_nulls_resolver = $oracle_nulls_resolver;
 	}
 
 	/**
@@ -250,7 +270,11 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 		$cursorOrientation = 0,
 		$cursorOffset = 0
 	) {
-		return $this->statement->fetch( $mode, $cursorOrientation, $cursorOffset );
+		return $this->with_oracle_nulls(
+			function () use ( $mode, $cursorOrientation, $cursorOffset ) {
+				return $this->statement->fetch( $mode, $cursorOrientation, $cursorOffset );
+			}
+		);
 	}
 
 	/**
@@ -261,7 +285,11 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	 */
 	#[ReturnTypeWillChange]
 	public function fetchColumn( $column = 0 ) {
-		return $this->statement->fetchColumn( $column );
+		return $this->with_oracle_nulls(
+			function () use ( $column ) {
+				return $this->statement->fetchColumn( $column );
+			}
+		);
 	}
 
 	/**
@@ -273,7 +301,11 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	 */
 	#[ReturnTypeWillChange]
 	public function fetchObject( $class = 'stdClass', $constructorArgs = array() ) {
-		return $this->statement->fetchObject( $class, $constructorArgs );
+		return $this->with_oracle_nulls(
+			function () use ( $class, $constructorArgs ) {
+				return $this->statement->fetchObject( $class, $constructorArgs );
+			}
+		);
 	}
 
 	/**
@@ -330,7 +362,11 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	 * @return Iterator The iterator for the result set.
 	 */
 	public function getIterator(): Iterator {
-		yield from $this->statement;
+		$index = 0;
+		while ( false !== ( $row = $this->fetch() ) ) {
+			yield $index => $row;
+			++$index;
+		}
 	}
 
 	/**
@@ -430,7 +466,11 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	 * @return array       The result set as an array of rows.
 	 */
 	private function fetchAllRows( $mode = null, ...$args ): array {
-		return $this->statement->fetchAll( $mode, ...$args );
+		return $this->with_oracle_nulls(
+			function () use ( $mode, $args ) {
+				return $this->statement->fetchAll( $mode, ...$args );
+			}
+		);
 	}
 
 	/**
@@ -445,6 +485,30 @@ class WP_MySQL_On_SQLite_Statement extends PDOStatement implements IteratorAggre
 	 */
 	private function setDefaultFetchMode( $mode, ...$args ): bool {
 		return $this->statement->setFetchMode( $mode, ...$args );
+	}
+
+	/**
+	 * Run a fetch callback with the caller-visible PDO::ATTR_ORACLE_NULLS mode.
+	 *
+	 * @param  callable $callback Fetch operation to invoke on the wrapped statement.
+	 * @return mixed              Result returned by the fetch operation.
+	 */
+	private function with_oracle_nulls( callable $callback ) {
+		if ( null === $this->pdo || null === $this->oracle_nulls_resolver ) {
+			return $callback();
+		}
+
+		$oracle_nulls = ( $this->oracle_nulls_resolver )();
+		if ( PDO::NULL_NATURAL === $oracle_nulls ) {
+			return $callback();
+		}
+
+		$this->pdo->setAttribute( PDO::ATTR_ORACLE_NULLS, $oracle_nulls );
+		try {
+			return $callback();
+		} finally {
+			$this->pdo->setAttribute( PDO::ATTR_ORACLE_NULLS, PDO::NULL_NATURAL );
+		}
 	}
 }
 
