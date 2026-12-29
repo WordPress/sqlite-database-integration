@@ -18924,6 +18924,182 @@ END;
 		$this->assertSame( 'dGVzdA==', $result[0]->encoded );
 	}
 
+	public function testUnhexMatchesBinaryColumns(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, uuid BINARY(16), hex_uuid VARCHAR(32), name VARCHAR(10))' );
+		$this->assertQuery(
+			"INSERT INTO t (id, uuid, hex_uuid) VALUES
+				(1, X'00112233445566778899AABBCCDDEEFF', '00112233445566778899AABBCCDDEEFF'),
+				(2, X'FF112233445566778899AABBCCDDEEFF', 'FF112233445566778899AABBCCDDEEFF')"
+		);
+
+		$conditions = array(
+			"uuid = UNHEX(REPLACE('00112233-4455-6677-8899-aabbccddeeff', '-', ''))",
+			"UNHEX('00112233445566778899AABBCCDDEEFF') = uuid",
+			"uuid IN (UNHEX('00112233445566778899AABBCCDDEEFF'))",
+			"uuid NOT IN (UNHEX('FF112233445566778899AABBCCDDEEFF'))",
+			'uuid = UNHEX(hex_uuid) AND id = 1',
+		);
+		foreach ( $conditions as $condition ) {
+			$result = $this->assertQuery( "SELECT id FROM t WHERE $condition" );
+			$this->assertSame( array( '1' ), array_column( $result, 'id' ), $condition );
+		}
+
+		$this->assertQuery( "UPDATE t SET id = 3 WHERE uuid = UNHEX('FF112233445566778899AABBCCDDEEFF')" );
+		$this->assertSame( 1, $this->last_result );
+		$this->assertQuery( "DELETE FROM t WHERE uuid = UNHEX('00112233445566778899AABBCCDDEEFF')" );
+		$this->assertSame( 1, $this->last_result );
+
+		// The bytes can still be saved to a text column and read back.
+		$this->assertQuery( "UPDATE t SET name = UNHEX('4142')" );
+		$result = $this->assertQuery( "SELECT id, name FROM t WHERE name = 'AB'" );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id'   => '3',
+					'name' => 'AB',
+				),
+			),
+			$result
+		);
+	}
+
+	/**
+	 * @dataProvider getUnhexArguments
+	 */
+	public function testUnhexArguments( string $argument, ?string $expected ): void {
+		$result = $this->assertQuery( "SELECT UNHEX($argument) AS bytes" );
+		$this->assertSame( $expected, $result[0]->bytes );
+	}
+
+	public static function getUnhexArguments(): array {
+		return array(
+			'mixed case'       => array( "'4a4B'", 'JK' ),
+			'zero byte'        => array( "'610062'", "a\0b" ),
+			'not UTF-8'        => array( "'FF'", "\xFF" ),
+			// PDO SQLite returns an empty BLOB as NULL on PHP < 8.1.
+			'empty'            => array( "''", PHP_VERSION_ID < 80100 ? null : '' ),
+			'number'           => array( '41', 'A' ),
+			'odd length'       => array( "'123'", "\x01\x23" ),
+			'NULL'             => array( 'NULL', null ),
+			'invalid digit'    => array( "'4G'", null ),
+			'trailing newline' => array( "'41\\n'", null ),
+		);
+	}
+
+	/**
+	 * @dataProvider getUnhexSavedValues
+	 */
+	public function testUnhexSavedToNonBinaryColumns( string $column_type, string $hex, string $expected ): void {
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
+			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type DEFAULT (UNHEX('$hex')))" );
+			$this->assertQuery( "INSERT INTO t (id, v) VALUES (1, UNHEX('$hex'))" );
+			$this->assertQuery( "INSERT INTO t SET id = 2, v = UNHEX('$hex')" );
+			$this->assertQuery( "INSERT INTO t (id, v) SELECT 3, UNHEX('$hex')" );
+			$this->assertQuery( 'INSERT INTO t (id, v) VALUES (4, NULL)' );
+			$this->assertQuery( "UPDATE t SET v = UNHEX('$hex') WHERE id = 4" );
+			$this->assertQuery( 'INSERT INTO t (id) VALUES (5)' );
+
+			$result = $this->assertQuery( 'SELECT v FROM t ORDER BY id' );
+			$this->assertSame( array_fill( 0, 5, $expected ), array_map( 'strval', array_column( $result, 'v' ) ) );
+
+			// A value stored as BLOB would not be equal to a string.
+			$result = $this->assertQuery( "SELECT id FROM t WHERE v = '$expected'" );
+			$this->assertCount( 5, $result );
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
+	public static function getUnhexSavedValues(): array {
+		return array(
+			'INT'     => array( 'INT', '3132', '12' ),
+			'BIGINT'  => array( 'BIGINT', '2D35', '-5' ),
+			'DECIMAL' => array( 'DECIMAL(5,2)', '312E35', '1.5' ),
+			'DOUBLE'  => array( 'DOUBLE', '312E35', '1.5' ),
+			'VARCHAR' => array( 'VARCHAR(20)', '4142', 'AB' ),
+			'TEXT'    => array( 'TEXT', '4142', 'AB' ),
+			'DATE'    => array( 'DATE', '323032352D30312D3032', '2025-01-02' ),
+			'YEAR'    => array( 'YEAR', '32303235', '2025' ),
+		);
+	}
+
+	public function testUnhexWithRandIsEvaluatedOncePerSavedRow(): void {
+		$rows = implode( ', ', array_fill( 0, 200, '(0, NULL)' ) );
+		$expr = "IF(RAND() < 0.5, UNHEX('3132'), 7)";
+
+		foreach ( array( 'INT', 'VARCHAR(20)' ) as $column_type ) {
+			$this->assertQuery( "CREATE TABLE t (id INT, v $column_type)" );
+			$this->assertQuery( "INSERT INTO t (id, v) VALUES $rows" );
+			$this->assertQuery( "INSERT INTO t (id, v) SELECT 1, $expr FROM t" );
+			$this->assertQuery( "UPDATE t SET v = $expr WHERE id = 0" );
+
+			foreach ( array( 0, 1 ) as $id ) {
+				$result = $this->assertQuery( "SELECT v, COUNT(*) AS c FROM t WHERE id = $id GROUP BY v" );
+				$counts = array_column( $result, 'c', 'v' );
+				ksort( $counts );
+				$this->assertSame( array( 7, 12 ), array_keys( $counts ), "$column_type $id" );
+				$this->assertSame( 200, array_sum( $counts ), "$column_type $id" );
+			}
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
+	public function testSeededRandSavedNextToUnhexKeepsItsSequence(): void {
+		$this->assertQuery( 'CREATE TABLE s (id INT)' );
+		$this->assertQuery( 'INSERT INTO s (id) VALUES (1), (2), (3)' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, r DOUBLE, b VARBINARY(1))' );
+
+		// The saved numbers must be the same with and without UNHEX().
+		$this->assertQuery( "INSERT INTO t (id, r, b) SELECT 1, RAND(3), 'A' FROM s" );
+		$this->assertQuery( "INSERT INTO t (id, r, b) SELECT 2, RAND(3), UNHEX('41') FROM s" );
+		$expected = $this->assertQuery( 'SELECT r FROM t WHERE id = 1' );
+		$this->assertCount( 3, $expected );
+		$this->assertEquals( $expected, $this->assertQuery( 'SELECT r FROM t WHERE id = 2' ) );
+
+		$this->assertQuery( "UPDATE t SET r = IF(b = X'41', RAND(3), 0) WHERE id = 1" );
+		$this->assertQuery( "UPDATE t SET r = IF(b = UNHEX('41'), RAND(3), 0) WHERE id = 2" );
+		$expected = $this->assertQuery( 'SELECT r FROM t WHERE id = 1' );
+		$this->assertEquals( $expected, $this->assertQuery( 'SELECT r FROM t WHERE id = 2' ) );
+	}
+
+	public function testNumbersSavedNextToUnhexKeepTheirValue(): void {
+		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
+			$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
+			$this->assertQuery( 'CREATE TABLE t (id BIGINT, f DOUBLE, b VARBINARY(1), d BIGINT DEFAULT (IF(LENGTH(UNHEX(\'41\')) = 1, 4294967299, 0)))' );
+			$this->assertQuery( "INSERT INTO t (id, f, b) VALUES (4294967297, 0.1e0 + 0.2e0, UNHEX('41'))" );
+			$result = $this->assertQuery( 'SELECT id, d FROM t WHERE f = 0.1e0 + 0.2e0' );
+			$this->assertSame( '4294967297', (string) $result[0]->id );
+			$this->assertSame( '4294967299', (string) $result[0]->d );
+
+			$this->assertQuery( "UPDATE t SET id = IF(b = UNHEX('41'), 9223372036854775807, 0)" );
+			$result = $this->assertQuery( 'SELECT id FROM t' );
+			$this->assertSame( '9223372036854775807', (string) $result[0]->id );
+			$this->assertQuery( 'DROP TABLE t' );
+		}
+	}
+
+	/**
+	 * @dataProvider getInvalidIntegerBytes
+	 */
+	public function testInvalidBytesSavedToIntegerColumnInStrictMode( string $values ): void {
+		if ( version_compare( $this->engine->get_sqlite_version(), WP_MySQL_On_SQLite::MINIMUM_SQLITE_VERSION, '<' ) ) {
+			$this->markTestSkipped( 'SQLite < 3.37.0 has no STRICT tables, so it accepts any value.' );
+		}
+
+		$this->assertQuery( 'CREATE TABLE t (id INT, v INT, b BINARY(1))' );
+		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
+		$this->expectExceptionMessage( 'INTEGER column t.v' );
+		$this->assertQuery( "INSERT INTO t (id, v, b) VALUES $values" );
+	}
+
+	public static function getInvalidIntegerBytes(): array {
+		return array(
+			'not a number'          => array( "(1, UNHEX('4142'), NULL)" ),
+			// MySQL saves 49 here. Saving 1 would be wrong, so it stays an error.
+			'literal next to UNHEX' => array( "(1, 0x31, UNHEX('41'))" ),
+		);
+	}
+
 	public function testSubstringFunction(): void {
 		$result = $this->assertQuery( "SELECT SUBSTRING('abcdef', 1, 3) AS s" );
 		$this->assertSame( 'abc', $result[0]->s );

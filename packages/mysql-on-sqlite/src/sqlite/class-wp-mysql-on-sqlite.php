@@ -5511,6 +5511,17 @@ class WP_MySQL_On_SQLite extends PDO {
 				return 'LENGTH(' . $args[0] . ')';
 			case 'CONCAT':
 				return '(' . implode( ' || ', $args ) . ')';
+			case 'UNHEX':
+				/*
+				 * The UNHEX() user-defined function returns a PHP string, which
+				 * PDO SQLite hands back as TEXT. Binary columns hold BLOBs, and
+				 * SQLite never considers a TEXT value equal to a BLOB, so lookups
+				 * like "WHERE binary_col = UNHEX('...')" would never match.
+				 * Casting the result to BLOB keeps the bytes and fixes that.
+				 * It also makes UNHEX() consistent with hexadecimal literals,
+				 * which are translated to SQLite BLOB literals (x'...').
+				 */
+				return sprintf( 'CAST(UNHEX(%s) AS BLOB)', implode( ', ', $args ) );
 			case 'FOUND_ROWS':
 				$found_rows = $this->found_rows;
 				if ( is_int( $found_rows ) ) {
@@ -6547,7 +6558,8 @@ class WP_MySQL_On_SQLite extends PDO {
 				// When a column value is included, we need to apply type casting.
 				$position          = array_search( $column['COLUMN_NAME'], $insert_list, true );
 				$identifier        = $this->quote_sqlite_identifier( $select_list[ $position ] );
-				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $identifier );
+				$value             = $this->convert_unhex_value( $column['DATA_TYPE'], $identifier, $node, $identifier );
+				$value             = $this->cast_value_for_saving( $column['DATA_TYPE'], $value );
 				$is_auto_increment = str_contains( $column['EXTRA'], 'auto_increment' );
 
 				/*
@@ -6748,17 +6760,18 @@ class WP_MySQL_On_SQLite extends PDO {
 			$is_nullable = 'YES' === $column_info['IS_NULLABLE'];
 			$default     = $column_info['COLUMN_DEFAULT'];
 
+			$target_column = $this->quote_sqlite_identifier( $table_alias ?? $table_name ) . '.' . $this->translate( end( $column_ref_parts ) );
+
 			// Get the UPDATE value. It's either an expression or a DEFAULT keyword.
 			if ( null === $expr ) {
 				// Emulate "column = DEFAULT".
 				$value = null === $default ? 'NULL' : $this->format_sqlite_column_default( $column_info );
 			} else {
-				$value = $this->translate( $expr );
+				$value = $this->convert_unhex_value( $data_type, $this->translate( $expr ), $expr, $target_column );
 			}
 
 			// Apply type casting.
-			$target_column = $this->quote_sqlite_identifier( $table_alias ?? $table_name ) . '.' . $this->translate( end( $column_ref_parts ) );
-			$value         = $this->cast_value_for_saving( $data_type, $value, $target_column );
+			$value = $this->cast_value_for_saving( $data_type, $value, $target_column );
 
 			/*
 			 * In MySQL non-STRICT mode, when a column is declared as NOT NULL,
@@ -7517,6 +7530,74 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
+	 * Convert UNHEX() bytes to text when they are saved to a non-binary column.
+	 *
+	 * UNHEX() is translated to a BLOB value, which SQLite STRICT tables reject
+	 * in INTEGER, REAL, and TEXT columns. MySQL reads the bytes as a string, so
+	 * UNHEX('3132') is saved as 12 to an INT column.
+	 *
+	 * Hexadecimal and bit literals are BLOB values in SQLite as well, but MySQL
+	 * reads them as integers in a numeric context (0x3132 is 12594, not 12).
+	 * Expressions that contain them are therefore left unchanged.
+	 *
+	 * @param  string         $mysql_data_type  The MySQL data type of the target column.
+	 * @param  string         $translated_value The value, translated to SQLite.
+	 * @param  WP_Parser_Node $node             The AST node that the value comes from.
+	 * @param  string|null    $row_column       A column of the saved row, so that the value is evaluated
+	 *                                          for each row. NULL for a DEFAULT clause, which has no row.
+	 * @return string                           The converted value.
+	 */
+	private function convert_unhex_value( string $mysql_data_type, string $translated_value, WP_Parser_Node $node, ?string $row_column = null ): string {
+		$mysql_data_type = strtolower( $mysql_data_type );
+		if ( 'bit' === $mysql_data_type || 'BLOB' === self::DATA_TYPE_STRING_MAP[ $mysql_data_type ] ) {
+			return $translated_value;
+		}
+
+		// Avoid walking the AST for queries that don't use UNHEX() at all.
+		if (
+			false === strpos( $translated_value, 'UNHEX(' )
+			&& false === stripos( (string) $this->last_mysql_query, 'UNHEX' )
+		) {
+			return $translated_value;
+		}
+
+		$has_unhex = false;
+		foreach ( $node->get_descendant_tokens() as $token ) {
+			if ( WP_MySQL_Lexer::HEX_NUMBER === $token->id || WP_MySQL_Lexer::BIN_NUMBER === $token->id ) {
+				return $translated_value;
+			}
+			$has_unhex = $has_unhex || 0 === strcasecmp( 'UNHEX', $token->get_value() );
+		}
+		if ( ! $has_unhex ) {
+			return $translated_value;
+		}
+
+		/*
+		 * Evaluate the value only once. With RAND(), a second result could differ.
+		 * An INSERT value is itself a column of the source query. Don't repeat it,
+		 * because SQLite can replace each reference with the source expression.
+		 */
+		if ( null !== $row_column ) {
+			return sprintf(
+				"(
+					SELECT CASE WHEN typeof(value) = 'blob' THEN CAST(value AS TEXT) ELSE value END
+					FROM (SELECT %s AS value%s)
+				)",
+				$translated_value,
+				$row_column === $translated_value ? '' : ', ' . $row_column
+			);
+		}
+
+		// SQLite doesn't allow subqueries in a DEFAULT clause.
+		return sprintf(
+			"CASE WHEN typeof(%s) = 'blob' THEN CAST(%s AS TEXT) ELSE %s END",
+			$translated_value,
+			$translated_value,
+			$translated_value
+		);
+	}
+
+	/**
 	 * Get the database name as it is saved in the information schema tables.
 	 *
 	 * @param  string|null $db_name Optional. The database name to use. Defaults to the current database name.
@@ -7754,6 +7835,8 @@ class WP_MySQL_On_SQLite extends PDO {
 					if ( 'BLOB' === $type ) {
 						// STRICT tables reject a TEXT default in a BLOB column.
 						$default_clause = sprintf( 'CAST(%s AS BLOB)', $default_clause );
+					} else {
+						$default_clause = $this->convert_unhex_value( $column['DATA_TYPE'], $default_clause, $expr );
 					}
 					$query .= sprintf( ' DEFAULT (%s)', $default_clause );
 				} else {
