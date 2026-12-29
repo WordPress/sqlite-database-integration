@@ -359,7 +359,12 @@ SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2) AS two_from_left,
        SUBSTRING_INDEX('a.b.c', '.', '-1.6') AS quoted_negative,
        SUBSTRING_INDEX('a.b.c', '.', 18446744073709551616) AS huge_positive,
        SUBSTRING_INDEX('a.b.c', '.', -18446744073709551616) AS huge_negative,
-       SUBSTRING_INDEX('a.b.c', '.', '18446744073709551616') AS huge_quoted
+       SUBSTRING_INDEX('a.b.c', '.', '18446744073709551616') AS huge_quoted,
+       SUBSTRING_INDEX('www—mysql—com', '—', 2) AS utf8_delimiter,
+       SUBSTRING_INDEX('AaA', 'a', 1) AS case_sensitive_match,
+       SUBSTRING_INDEX('aXbXc', 'x', 2) AS case_sensitive_no_match,
+       SUBSTRING_INDEX('a.b.c', '.', -5) AS negative_past_last,
+       SUBSTRING_INDEX(BINARY 'a.b.c', '.', -5) AS negative_past_last_binary
 QUERY;
 
 		$this->assertQuery( $query );
@@ -383,6 +388,11 @@ QUERY;
 		$this->assertSame( 'a.b.c', $actual[0]->huge_positive );
 		$this->assertSame( 'a.b.c', $actual[0]->huge_negative );
 		$this->assertSame( 'a.b.c', $actual[0]->huge_quoted );
+		$this->assertSame( 'www—mysql', $actual[0]->utf8_delimiter );
+		$this->assertSame( 'A', $actual[0]->case_sensitive_match );
+		$this->assertSame( 'aXbXc', $actual[0]->case_sensitive_no_match );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last_binary );
 	}
 
 	public function testSubstringIndexArgumentCount() {
