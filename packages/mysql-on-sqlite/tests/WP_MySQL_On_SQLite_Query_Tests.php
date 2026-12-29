@@ -375,6 +375,12 @@ QUERY;
 		$this->assertSame( '', $actual[0]->empty_delimiter );
 	}
 
+	public function testSubstringIndexArgumentCount() {
+		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
+		$this->expectExceptionMessage( 'wrong number of arguments to function SUBSTRING_INDEX()' );
+		$this->assertQuery( "SELECT SUBSTRING_INDEX('a.b', '.', 1, 2)" );
+	}
+
 	public function testSubstringIndexDomainExtraction() {
 		$this->assertQuery(
 			"INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('_substring_index_probe', 'https://example.com/a?x=1', 'no');"

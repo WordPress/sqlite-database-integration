@@ -104,11 +104,13 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	 * @var array
 	 */
 	private $function_arities = array(
-		'regexp'         => array( 2, 3 ),
-		'regexp_like'    => array( 2, 3 ),
-		'regexp_replace' => array( 3, 4, 5, 6 ),
-		'regexp_substr'  => array( 2, 3, 4, 5 ),
-		'regexp_instr'   => array( 2, 3, 4, 5, 6 ),
+		'regexp'                      => array( 2, 3 ),
+		'regexp_like'                 => array( 2, 3 ),
+		'regexp_replace'              => array( 3, 4, 5, 6 ),
+		'regexp_substr'               => array( 2, 3, 4, 5 ),
+		'regexp_instr'                => array( 2, 3, 4, 5, 6 ),
+		'substring_index'             => array( 3 ),
+		'_helper_substr_index_binary' => array( 3 ),
 	);
 
 	/** @var string[] Compiled PCRE patterns, keyed by byte mode, "\G" variant, match type, and pattern. */
