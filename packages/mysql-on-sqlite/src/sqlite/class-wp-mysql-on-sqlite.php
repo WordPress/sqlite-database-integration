@@ -5511,7 +5511,7 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( isset( $argument_nodes[0] ) && $this->contains_binary_token( $argument_nodes[0] ) ) {
 					return sprintf( '_helper_substr_index_binary(%s)', implode( ', ', $args ) );
 				}
-				return $this->translate_sequence( $node->get_children() );
+				return sprintf( '%s(%s)', $name, implode( ', ', $args ) );
 			case 'CHAR_LENGTH':
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
