@@ -2980,8 +2980,9 @@ class WP_MySQL_On_SQLite extends PDO {
 		$table_is_temporary = $subnode->has_child_token( WP_MySQL_Lexer::TEMPORARY_SYMBOL );
 
 		// Handle CREATE TABLE ... [AS] SELECT.
+		$is_like      = $subnode->has_child_token( WP_MySQL_Lexer::LIKE_SYMBOL );
 		$element_list = $subnode->get_first_child_node( 'tableElementList' );
-		if ( null === $element_list ) {
+		if ( null === $element_list && ! $is_like ) {
 			/*
 			 * While SQLite supports CREATE TABLE ... AS SELECT statements,
 			 * we need to somehow implement information schema support for
@@ -3018,7 +3019,7 @@ class WP_MySQL_On_SQLite extends PDO {
 						'SELECT 1 FROM %s WHERE table_schema = ? AND table_name = ?',
 						$this->quote_sqlite_identifier( $tables_table )
 					),
-					array( $this->get_saved_db_name(), $table_name )
+					array( $this->get_saved_db_name( $database ), $table_name )
 				)->fetchColumn();
 			}
 
@@ -3028,13 +3029,59 @@ class WP_MySQL_On_SQLite extends PDO {
 			}
 		}
 
-		$this->validate_foreign_key_references( $node );
+		$check_clause_overrides   = null;
+		$default_clause_overrides = null;
+		if ( $is_like ) {
+			$source_table_ref = $subnode->get_first_child_node( 'tableRef' );
+			$source_database  = $this->get_database_name( $source_table_ref );
+			if ( 'information_schema' === strtolower( $source_database ) ) {
+				throw $this->new_not_supported_exception(
+					'CREATE TABLE ... LIKE on information_schema tables is currently not supported'
+				);
+			}
 
-		// Save information to information schema tables.
-		$this->information_schema_builder->record_create_table( $node );
+			$source_table_name   = $this->unquote_sqlite_identifier( $this->translate( $source_table_ref ) );
+			$source_is_temporary = $this->information_schema_builder->temporary_table_exists( $source_table_name );
+			$source_check_map    = $this->information_schema_builder->record_create_table_like(
+				$source_is_temporary,
+				$source_table_name,
+				$table_is_temporary,
+				$table_name,
+				$source_database
+			);
+			if ( null === $source_check_map ) {
+				throw $this->new_table_not_found_exception( $source_table_name );
+			}
+
+			$source_expressions       = $this->extract_sqlite_table_expressions( $source_is_temporary, $source_table_name );
+			$default_clause_overrides = $source_expressions['default'];
+			if ( count( $source_check_map ) > 0 ) {
+				$check_clause_overrides = array();
+				foreach ( $source_check_map as $target_check_name => $source_check_name ) {
+					if ( isset( $source_expressions['check'][ $source_check_name ] ) ) {
+						$check_clause_overrides[ $target_check_name ] = WP_SQLite_Information_Schema_Builder::strip_table_qualifier_in_expression(
+							$source_expressions['check'][ $source_check_name ],
+							$source_table_name,
+							true
+						);
+					}
+				}
+			}
+		} else {
+			$this->validate_foreign_key_references( $node );
+
+			// Save information to information schema tables.
+			$this->information_schema_builder->record_create_table( $node );
+		}
 
 		// Generate CREATE TABLE statement from the information schema tables.
-		$queries            = $this->get_sqlite_create_table_statement( $table_is_temporary, $table_name );
+		$queries            = $this->get_sqlite_create_table_statement(
+			$table_is_temporary,
+			$table_name,
+			null,
+			$check_clause_overrides,
+			$default_clause_overrides
+		);
 		$create_table_query = $queries[0];
 		$constraint_queries = array_slice( $queries, 1 );
 
@@ -3044,8 +3091,10 @@ class WP_MySQL_On_SQLite extends PDO {
 			$this->execute_sqlite_query( $query );
 		}
 
-		// Apply AUTO_INCREMENT = N table option, if any.
-		$this->apply_auto_increment_table_option( $table_is_temporary, $table_name, $node );
+		if ( ! $is_like ) {
+			// Apply AUTO_INCREMENT = N table option, if any.
+			$this->apply_auto_increment_table_option( $table_is_temporary, $table_name, $node );
+		}
 	}
 
 	/**
@@ -7559,16 +7608,20 @@ class WP_MySQL_On_SQLite extends PDO {
 	/**
 	 * Generate a SQLite CREATE TABLE statement from information schema data.
 	 *
-	 * @param  bool        $table_is_temporary Whether the table is temporary.
-	 * @param  string      $table_name         The name of the table to create.
-	 * @param  string|null $new_table_name     Override the original table name for ALTER TABLE emulation.
-	 * @return string[]                        Queries to create the table, indexes, and constraints.
-	 * @throws WP_MySQL_On_SQLite_Exception    When the table information is missing.
+	 * @param  bool                      $table_is_temporary       Whether the table is temporary.
+	 * @param  string                    $table_name               The name of the table to create.
+	 * @param  string|null               $new_table_name           Override the original table name for ALTER TABLE emulation.
+	 * @param  array<string,string>|null $check_clause_overrides   Optional map of lowercase constraint name to SQLite CHECK expression.
+	 * @param  array<string,string>|null $default_clause_overrides Optional map of lowercase column name to SQLite DEFAULT (...) expression.
+	 * @return string[]                                            Queries to create the table, indexes, and constraints.
+	 * @throws WP_MySQL_On_SQLite_Exception                         When the table information is missing.
 	 */
 	private function get_sqlite_create_table_statement(
 		bool $table_is_temporary,
 		string $table_name,
-		?string $new_table_name = null
+		?string $new_table_name = null,
+		?array $check_clause_overrides = null,
+		?array $default_clause_overrides = null
 	): array {
 		// This method is always used with the main database.
 		$database = $this->get_saved_db_name( $this->main_db_name );
@@ -7746,14 +7799,19 @@ class WP_MySQL_On_SQLite extends PDO {
 				) {
 					$query .= ' DEFAULT CURRENT_TIMESTAMP';
 				} elseif ( str_contains( $column['EXTRA'], 'DEFAULT_GENERATED' ) ) {
-					// Handle DEFAULT values with expressions (DEFAULT_GENERATED).
-					// Translate the default clause from MySQL to SQLite.
-					$ast            = $this->create_parser( 'SELECT ' . $column['COLUMN_DEFAULT'] )->parse();
-					$expr           = $ast->get_first_descendant_node( 'selectItem' )->get_first_child_node();
-					$default_clause = $this->translate( $expr );
-					if ( 'BLOB' === $type ) {
-						// STRICT tables reject a TEXT default in a BLOB column.
-						$default_clause = sprintf( 'CAST(%s AS BLOB)', $default_clause );
+					$column_key = strtolower( $column['COLUMN_NAME'] );
+					if ( isset( $default_clause_overrides[ $column_key ] ) ) {
+						$default_clause = $default_clause_overrides[ $column_key ];
+					} else {
+						// Handle DEFAULT values with expressions (DEFAULT_GENERATED).
+						// Translate the default clause from MySQL to SQLite.
+						$ast            = $this->create_parser( 'SELECT ' . $column['COLUMN_DEFAULT'] )->parse();
+						$expr           = $ast->get_first_descendant_node( 'selectItem' )->get_first_child_node();
+						$default_clause = $this->translate( $expr );
+						if ( 'BLOB' === $type ) {
+							// STRICT tables reject a TEXT default in a BLOB column.
+							$default_clause = sprintf( 'CAST(%s AS BLOB)', $default_clause );
+						}
 					}
 					$query .= sprintf( ' DEFAULT (%s)', $default_clause );
 				} else {
@@ -7765,6 +7823,7 @@ class WP_MySQL_On_SQLite extends PDO {
 
 		// 6. Generate CREATE TABLE statement constraints, collect indexes.
 		$create_index_queries = array();
+		$index_schema         = $this->quote_sqlite_identifier( $table_is_temporary ? 'temp' : 'main' );
 		foreach ( $grouped_constraints as $constraint ) {
 			ksort( $constraint );
 			$info = $constraint[1];
@@ -7796,7 +7855,8 @@ class WP_MySQL_On_SQLite extends PDO {
 					if ( count( $constraint ) > 1 ) {
 						$sqlite_index_name      = $this->get_sqlite_index_name( $table_name, 'primary' );
 						$create_index_queries[] = sprintf(
-							'CREATE UNIQUE INDEX %s ON %s (%s)',
+							'CREATE UNIQUE INDEX %s.%s ON %s (%s)',
+							$index_schema,
 							$this->quote_sqlite_identifier( self::RESERVED_PREFIX . $sqlite_index_name ),
 							$this->quote_sqlite_identifier( $table_name ),
 							implode( ', ', $column_list )
@@ -7820,8 +7880,9 @@ class WP_MySQL_On_SQLite extends PDO {
 				$sqlite_index_name = $this->get_sqlite_index_name( $table_name, $info['INDEX_NAME'] );
 
 				$create_index_queries[] = sprintf(
-					'CREATE %sINDEX %s ON %s (%s)',
+					'CREATE %sINDEX %s.%s ON %s (%s)',
 					$is_unique ? 'UNIQUE ' : '',
+					$index_schema,
 					$this->quote_sqlite_identifier( $sqlite_index_name ),
 					$this->quote_sqlite_identifier( $table_name ),
 					implode( ', ', $column_list )
@@ -7870,10 +7931,15 @@ class WP_MySQL_On_SQLite extends PDO {
 				continue;
 			}
 
-			// Translate the check clause from MySQL to SQLite.
-			$ast          = $this->create_parser( 'SELECT ' . $check_constraint['CHECK_CLAUSE'] )->parse();
-			$expr         = $ast->get_first_descendant_node( 'selectItem' )->get_first_child_node();
-			$check_clause = $this->translate( $expr );
+			$constraint_key = strtolower( $check_constraint['CONSTRAINT_NAME'] );
+			if ( isset( $check_clause_overrides[ $constraint_key ] ) ) {
+				$check_clause = $check_clause_overrides[ $constraint_key ];
+			} else {
+				// Translate the check clause from MySQL to SQLite.
+				$ast          = $this->create_parser( 'SELECT ' . $check_constraint['CHECK_CLAUSE'] )->parse();
+				$expr         = $ast->get_first_descendant_node( 'selectItem' )->get_first_child_node();
+				$check_clause = $this->translate( $expr );
+			}
 
 			$sql    = sprintf(
 				'  CONSTRAINT %s CHECK (%s)',
@@ -7897,6 +7963,364 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		return array_merge( array( $create_table_query ), $create_index_queries );
+	}
+
+	/**
+	 * Extract translated SQLite CHECK and DEFAULT (...) expressions from a table's CREATE TABLE SQL.
+	 *
+	 * @param  bool   $table_is_temporary Whether the table is temporary.
+	 * @param  string $table_name         The name of the table.
+	 * @return array{check: array<string, string>, default: array<string, string>}
+	 */
+	private function extract_sqlite_table_expressions( bool $table_is_temporary, string $table_name ): array {
+		$expressions = array(
+			'check'   => array(),
+			'default' => array(),
+		);
+		$schema      = $table_is_temporary ? 'temp' : 'main';
+		$sql         = $this->execute_sqlite_query(
+			sprintf(
+				"SELECT sql FROM %s.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+				$schema
+			),
+			array( $table_name )
+		)->fetchColumn();
+
+		if ( ! is_string( $sql ) ) {
+			return $expressions;
+		}
+
+		$length    = strlen( $sql );
+		$body_open = null;
+		for ( $i = 0; $i < $length; ++$i ) {
+			$char = $sql[ $i ];
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$i = $this->skip_sqlite_quoted_token( $sql, $i, $char );
+				if ( null === $i ) {
+					return $expressions;
+				}
+				continue;
+			}
+			if ( '[' === $char ) {
+				$close = strpos( $sql, ']', $i + 1 );
+				if ( false === $close ) {
+					return $expressions;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( '(' === $char ) {
+				$body_open = $i;
+				break;
+			}
+		}
+
+		if ( null === $body_open ) {
+			return $expressions;
+		}
+
+		$body_close = $this->find_matching_sqlite_paren( $sql, $body_open );
+		if ( null === $body_close ) {
+			return $expressions;
+		}
+
+		$element_start = $body_open + 1;
+		for ( $i = $element_start; $i <= $body_close; ++$i ) {
+			$char = $sql[ $i ];
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$i = $this->skip_sqlite_quoted_token( $sql, $i, $char );
+				if ( null === $i ) {
+					return $expressions;
+				}
+				continue;
+			}
+			if ( '[' === $char ) {
+				$close = strpos( $sql, ']', $i + 1 );
+				if ( false === $close ) {
+					return $expressions;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( '-' === $char && '-' === ( $sql[ $i + 1 ] ?? '' ) ) {
+				$newline = strpos( $sql, "\n", $i + 2 );
+				if ( false === $newline ) {
+					break;
+				}
+				$i = $newline;
+				continue;
+			}
+			if ( '/' === $char && '*' === ( $sql[ $i + 1 ] ?? '' ) ) {
+				$end_comment = strpos( $sql, '*/', $i + 2 );
+				if ( false === $end_comment ) {
+					break;
+				}
+				$i = $end_comment + 1;
+				continue;
+			}
+			if ( '(' === $char ) {
+				$close = $this->find_matching_sqlite_paren( $sql, $i );
+				if ( null === $close ) {
+					return $expressions;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( ',' === $char || $i === $body_close ) {
+				$element = trim( substr( $sql, $element_start, $i - $element_start ) );
+				$parsed  = $this->parse_sqlite_check_constraint( $element );
+				if ( null !== $parsed ) {
+					$expressions['check'][ $parsed[0] ] = $parsed[1];
+				} else {
+					$default = $this->parse_sqlite_default_expression( $element );
+					if ( null !== $default ) {
+						$expressions['default'][ $default[0] ] = $default[1];
+					}
+				}
+				$element_start = $i + 1;
+			}
+		}
+
+		return $expressions;
+	}
+
+	/**
+	 * Parse a single SQLite column-definition element for DEFAULT (<expr>).
+	 *
+	 * @param  string               $element Trimmed table element SQL.
+	 * @return array{string,string}|null     Pair of [lowercase column name, raw DEFAULT expression], or null.
+	 */
+	private function parse_sqlite_default_expression( string $element ): ?array {
+		$length     = strlen( $element );
+		$first_char = $element[0] ?? '';
+		if ( '`' === $first_char || '"' === $first_char ) {
+			$end = $this->skip_sqlite_quoted_token( $element, 0, $first_char );
+			if ( null === $end ) {
+				return null;
+			}
+			$column_name = $this->unquote_sqlite_identifier( substr( $element, 0, $end + 1 ) );
+			$pos         = $end + 1;
+		} elseif ( '[' === $first_char ) {
+			$end = strpos( $element, ']', 1 );
+			if ( false === $end ) {
+				return null;
+			}
+			$column_name = substr( $element, 1, $end - 1 );
+			$pos         = $end + 1;
+		} else {
+			$len = strcspn( $element, " \t\r\n(", 0 );
+			if ( 0 === $len ) {
+				return null;
+			}
+			$column_name = substr( $element, 0, $len );
+			if ( in_array( strtoupper( $column_name ), array( 'CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN' ), true ) ) {
+				return null;
+			}
+			$pos = $len;
+		}
+
+		for ( $i = $pos; $i < $length; ++$i ) {
+			$char = $element[ $i ];
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$i = $this->skip_sqlite_quoted_token( $element, $i, $char );
+				if ( null === $i ) {
+					return null;
+				}
+				continue;
+			}
+			if ( '[' === $char ) {
+				$close = strpos( $element, ']', $i + 1 );
+				if ( false === $close ) {
+					return null;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( '-' === $char && '-' === ( $element[ $i + 1 ] ?? '' ) ) {
+				$newline = strpos( $element, "\n", $i + 2 );
+				if ( false === $newline ) {
+					return null;
+				}
+				$i = $newline;
+				continue;
+			}
+			if ( '/' === $char && '*' === ( $element[ $i + 1 ] ?? '' ) ) {
+				$end_comment = strpos( $element, '*/', $i + 2 );
+				if ( false === $end_comment ) {
+					return null;
+				}
+				$i = $end_comment + 1;
+				continue;
+			}
+			if ( '(' === $char ) {
+				$close = $this->find_matching_sqlite_paren( $element, $i );
+				if ( null === $close ) {
+					return null;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( ( $i + 7 ) <= $length && 0 === substr_compare( $element, 'DEFAULT', $i, 7, true ) ) {
+				$prev = $i > 0 ? $element[ $i - 1 ] : ' ';
+				$next = $element[ $i + 7 ] ?? '';
+				if (
+					1 !== preg_match( '/[A-Za-z0-9_\x80-\xff]/', $prev )
+					&& 1 !== preg_match( '/[A-Za-z0-9_\x80-\xff]/', $next )
+				) {
+					$j = $i + 7;
+					while ( $j < $length && ctype_space( $element[ $j ] ) ) {
+						++$j;
+					}
+					if ( '(' === ( $element[ $j ] ?? '' ) ) {
+						$close_pos = $this->find_matching_sqlite_paren( $element, $j );
+						if ( null === $close_pos ) {
+							return null;
+						}
+						return array(
+							strtolower( $column_name ),
+							substr( $element, $j + 1, $close_pos - $j - 1 ),
+						);
+					}
+					return null;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Parse a single SQLite table-constraint element for CONSTRAINT <name> CHECK (<expr>).
+	 *
+	 * @param  string               $element Trimmed table element SQL.
+	 * @return array{string,string}|null     Pair of [lowercase constraint name, raw CHECK expression], or null.
+	 */
+	private function parse_sqlite_check_constraint( string $element ): ?array {
+		if ( 1 !== preg_match( '/^CONSTRAINT\s+/i', $element, $match ) ) {
+			return null;
+		}
+
+		$pos        = strlen( $match[0] );
+		$first_char = $element[ $pos ] ?? '';
+		if ( '`' === $first_char || '"' === $first_char ) {
+			$end = $this->skip_sqlite_quoted_token( $element, $pos, $first_char );
+			if ( null === $end ) {
+				return null;
+			}
+			$constraint_name = $this->unquote_sqlite_identifier( substr( $element, $pos, $end - $pos + 1 ) );
+			$pos             = $end + 1;
+		} elseif ( '[' === $first_char ) {
+			$end = strpos( $element, ']', $pos + 1 );
+			if ( false === $end ) {
+				return null;
+			}
+			$constraint_name = substr( $element, $pos + 1, $end - $pos - 1 );
+			$pos             = $end + 1;
+		} else {
+			$len = strcspn( $element, " \t\r\n(", $pos );
+			if ( 0 === $len ) {
+				return null;
+			}
+			$constraint_name = substr( $element, $pos, $len );
+			$pos            += $len;
+		}
+
+		if ( 1 !== preg_match( '/^\s+CHECK\s*\(/i', substr( $element, $pos ), $check_match ) ) {
+			return null;
+		}
+
+		$open_pos  = $pos + strlen( $check_match[0] ) - 1;
+		$close_pos = $this->find_matching_sqlite_paren( $element, $open_pos );
+		if ( null === $close_pos ) {
+			return null;
+		}
+
+		return array(
+			strtolower( $constraint_name ),
+			substr( $element, $open_pos + 1, $close_pos - $open_pos - 1 ),
+		);
+	}
+
+	/**
+	 * Find the closing parenthesis matching the one at $open_pos in SQLite SQL.
+	 *
+	 * Skips quoted strings, quoted identifiers, and SQL comments.
+	 *
+	 * @param  string   $sql      The SQLite SQL string.
+	 * @param  int      $open_pos Byte offset of the opening '('.
+	 * @return int|null           Byte offset of the matching ')', or null if unmatched.
+	 */
+	private function find_matching_sqlite_paren( string $sql, int $open_pos ): ?int {
+		$length = strlen( $sql );
+		$depth  = 0;
+
+		for ( $i = $open_pos; $i < $length; ++$i ) {
+			$char = $sql[ $i ];
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$i = $this->skip_sqlite_quoted_token( $sql, $i, $char );
+				if ( null === $i ) {
+					return null;
+				}
+				continue;
+			}
+			if ( '[' === $char ) {
+				$close = strpos( $sql, ']', $i + 1 );
+				if ( false === $close ) {
+					return null;
+				}
+				$i = $close;
+				continue;
+			}
+			if ( '-' === $char && '-' === ( $sql[ $i + 1 ] ?? '' ) ) {
+				$newline = strpos( $sql, "\n", $i + 2 );
+				if ( false === $newline ) {
+					return null;
+				}
+				$i = $newline;
+				continue;
+			}
+			if ( '/' === $char && '*' === ( $sql[ $i + 1 ] ?? '' ) ) {
+				$end_comment = strpos( $sql, '*/', $i + 2 );
+				if ( false === $end_comment ) {
+					return null;
+				}
+				$i = $end_comment + 1;
+				continue;
+			}
+
+			if ( '(' === $char ) {
+				++$depth;
+			} elseif ( ')' === $char ) {
+				--$depth;
+				if ( 0 === $depth ) {
+					return $i;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Advance past a quoted SQLite string or identifier token.
+	 *
+	 * @param  string   $sql   The SQLite SQL string.
+	 * @param  int      $start Byte offset of the opening quote.
+	 * @param  string   $quote Quote character ("'", '"', or '`').
+	 * @return int|null        Byte offset of the closing quote, or null if unterminated.
+	 */
+	private function skip_sqlite_quoted_token( string $sql, int $start, string $quote ): ?int {
+		$length = strlen( $sql );
+		for ( $i = $start + 1; $i < $length; ++$i ) {
+			if ( $sql[ $i ] === $quote ) {
+				if ( ( $sql[ $i + 1 ] ?? '' ) === $quote ) {
+					++$i;
+					continue;
+				}
+				return $i;
+			}
+		}
+		return null;
 	}
 
 	/**

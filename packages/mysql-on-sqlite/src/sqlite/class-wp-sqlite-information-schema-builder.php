@@ -671,6 +671,221 @@ class WP_SQLite_Information_Schema_Builder {
 	}
 
 	/**
+	 * Copy an existing table's metadata in the information schema for CREATE TABLE ... LIKE.
+	 *
+	 * Mirrors MySQL 8.4 semantics: copies columns, indexes, table options, and
+	 * CHECK constraints (with newly generated schema-unique names), omits
+	 * FOREIGN KEY constraints, and resets AUTO_INCREMENT.
+	 *
+	 * @param  bool        $source_is_temporary Whether the source table is temporary.
+	 * @param  string      $source_table_name   The source table name.
+	 * @param  bool        $target_is_temporary Whether the target table is temporary.
+	 * @param  string      $target_table_name   The target table name.
+	 * @param  string|null $source_database     Optional. The source database name for matching 3-part CHECK qualifiers.
+	 * @return array<string, string>|null       Map of lowercase target CHECK constraint name to lowercase source name, or null if missing.
+	 * @throws WP_SQLite_Information_Schema_Exception When the target table already exists.
+	 */
+	public function record_create_table_like(
+		bool $source_is_temporary,
+		string $source_table_name,
+		bool $target_is_temporary,
+		string $target_table_name,
+		?string $source_database = null
+	): ?array {
+		// 1. Look up source table metadata before touching target tables.
+		$source_tables_table = $this->get_table_name( $source_is_temporary, 'tables' );
+		$source_table        = $this->connection->query(
+			sprintf(
+				"SELECT *
+				FROM %s
+				WHERE table_type = 'BASE TABLE'
+				AND table_schema = ?
+				AND table_name = ?",
+				$this->connection->quote_identifier( $source_tables_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetch(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+
+		if ( false === $source_table ) {
+			return null;
+		}
+
+		if ( $target_is_temporary && ! $this->temporary_information_schema_exists ) {
+			$this->ensure_temporary_information_schema_tables();
+		}
+
+		// 2. Insert target table row with reset AUTO_INCREMENT and fresh timestamps.
+		$target_tables_table = $this->get_table_name( $target_is_temporary, 'tables' );
+		$table_data          = array(
+			'table_schema'    => self::SAVED_DATABASE_NAME,
+			'table_name'      => $target_table_name,
+			'table_type'      => 'BASE TABLE',
+			'engine'          => $source_table['ENGINE'],
+			'row_format'      => $source_table['ROW_FORMAT'],
+			'table_collation' => $source_table['TABLE_COLLATION'],
+			'create_options'  => $source_table['CREATE_OPTIONS'],
+			'table_comment'   => $source_table['TABLE_COMMENT'],
+		);
+
+		try {
+			$this->insert_values( $target_tables_table, $table_data );
+		} catch ( PDOException $e ) {
+			// Handle rolled-back temporary information schema tables.
+			if ( $target_is_temporary && str_contains( $e->getMessage(), 'no such table' ) ) {
+				$this->ensure_temporary_information_schema_tables();
+				try {
+					$e = null;
+					$this->insert_values( $target_tables_table, $table_data );
+				} catch ( PDOException $retry_exception ) {
+					$e = $retry_exception;
+				}
+			}
+
+			if ( $e ) {
+				if ( '23000' === $e->getCode() ) {
+					throw WP_SQLite_Information_Schema_Exception::duplicate_table_name( $target_table_name );
+				}
+				throw $e;
+			}
+		}
+
+		// 3. Copy columns.
+		$source_columns_table = $this->get_table_name( $source_is_temporary, 'columns' );
+		$target_columns_table = $this->get_table_name( $target_is_temporary, 'columns' );
+		$columns              = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position',
+				$this->connection->quote_identifier( $source_columns_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $columns as $column ) {
+			$column['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_columns_table, $column );
+		}
+
+		// 4. Copy indexes (statistics).
+		$source_statistics_table = $this->get_table_name( $source_is_temporary, 'statistics' );
+		$target_statistics_table = $this->get_table_name( $target_is_temporary, 'statistics' );
+		$statistics              = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? ORDER BY rowid',
+				$this->connection->quote_identifier( $source_statistics_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $statistics as $index_row ) {
+			$index_row['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_statistics_table, $index_row );
+		}
+
+		// 5. Copy PRIMARY KEY, UNIQUE, and CHECK constraints (omitting FOREIGN KEY).
+		$source_constraints_table = $this->get_table_name( $source_is_temporary, 'table_constraints' );
+		$target_constraints_table = $this->get_table_name( $target_is_temporary, 'table_constraints' );
+		$constraints              = $this->connection->query(
+			sprintf(
+				"SELECT * FROM %s WHERE table_schema = ? AND table_name = ? AND constraint_type != 'FOREIGN KEY' ORDER BY rowid",
+				$this->connection->quote_identifier( $source_constraints_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+
+		$source_check_table   = $this->get_table_name( $source_is_temporary, 'check_constraints' );
+		$target_check_table   = $this->get_table_name( $target_is_temporary, 'check_constraints' );
+		$used_check_names     = null;
+		$check_name_index     = 1;
+		$check_constraint_map = array();
+
+		foreach ( $constraints as $constraint ) {
+			$constraint['TABLE_NAME'] = $target_table_name;
+			if ( 'CHECK' === $constraint['CONSTRAINT_TYPE'] ) {
+				if ( null === $used_check_names ) {
+					$used_check_names = array();
+					$existing_checks  = $this->connection->query(
+						sprintf(
+							'SELECT constraint_name FROM %s WHERE constraint_schema = ?',
+							$this->connection->quote_identifier( $target_check_table )
+						),
+						array( self::SAVED_DATABASE_NAME )
+					)->fetchAll(
+						PDO::FETCH_COLUMN // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+					);
+					foreach ( $existing_checks as $existing_name ) {
+						$used_check_names[ strtolower( $existing_name ) ] = true;
+					}
+				}
+
+				$source_check_name   = $constraint['CONSTRAINT_NAME'];
+				$source_check_clause = $this->connection->query(
+					sprintf(
+						'SELECT check_clause FROM %s WHERE constraint_schema = ? AND constraint_name = ?',
+						$this->connection->quote_identifier( $source_check_table )
+					),
+					array( self::SAVED_DATABASE_NAME, $source_check_name )
+				)->fetchColumn();
+
+				do {
+					$new_check_name = $target_table_name . '_chk_' . $check_name_index;
+					++$check_name_index;
+				} while ( isset( $used_check_names[ strtolower( $new_check_name ) ] ) );
+
+				$used_check_names[ strtolower( $new_check_name ) ] = true;
+				$constraint['CONSTRAINT_NAME']                     = $new_check_name;
+
+				if ( 'NO' !== $constraint['ENFORCED'] ) {
+					$check_constraint_map[ strtolower( $new_check_name ) ] = strtolower( $source_check_name );
+				}
+
+				$normalized_check_clause = self::strip_table_qualifier_in_expression(
+					$source_check_clause,
+					$source_table_name,
+					false,
+					$source_database
+				);
+
+				$this->insert_values( $target_constraints_table, $constraint );
+				$this->insert_values(
+					$target_check_table,
+					array(
+						'constraint_schema' => self::SAVED_DATABASE_NAME,
+						'constraint_name'   => $new_check_name,
+						'check_clause'      => $normalized_check_clause,
+					)
+				);
+			} else {
+				$this->insert_values( $target_constraints_table, $constraint );
+			}
+		}
+
+		// 6. Copy PRIMARY KEY and UNIQUE key_column_usage rows (omitting FOREIGN KEY).
+		$source_kcu_table = $this->get_table_name( $source_is_temporary, 'key_column_usage' );
+		$target_kcu_table = $this->get_table_name( $target_is_temporary, 'key_column_usage' );
+		$key_column_usage = $this->connection->query(
+			sprintf(
+				'SELECT * FROM %s WHERE table_schema = ? AND table_name = ? AND referenced_column_name IS NULL ORDER BY rowid',
+				$this->connection->quote_identifier( $source_kcu_table )
+			),
+			array( self::SAVED_DATABASE_NAME, $source_table_name )
+		)->fetchAll(
+			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
+		);
+		foreach ( $key_column_usage as $kcu_row ) {
+			$kcu_row['TABLE_NAME'] = $target_table_name;
+			$this->insert_values( $target_kcu_table, $kcu_row );
+		}
+
+		return $check_constraint_map;
+	}
+
+	/**
 	 * Analyze ALTER TABLE statement and record data in the information schema.
 	 *
 	 * @param WP_Parser_Node $node The "alterStatement" AST node with "alterTable" child.
@@ -852,6 +1067,20 @@ class WP_SQLite_Information_Schema_Builder {
 			);
 			$this->delete_values(
 				$this->get_table_name( $table_is_temporary, 'table_constraints' ),
+				array(
+					'table_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'   => $table_name,
+				)
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'referential_constraints' ),
+				array(
+					'constraint_schema' => self::SAVED_DATABASE_NAME,
+					'table_name'        => $table_name,
+				)
+			);
+			$this->delete_values(
+				$this->get_table_name( $table_is_temporary, 'key_column_usage' ),
 				array(
 					'table_schema' => self::SAVED_DATABASE_NAME,
 					'table_name'   => $table_name,
@@ -3510,6 +3739,262 @@ class WP_SQLite_Information_Schema_Builder {
 			$last_no_space = $no_space || WP_MySQL_Lexer::AT_AT_SIGN_SYMBOL === $token->id;
 		}
 		return $value;
+	}
+
+	/**
+	 * Remove own-table qualifiers referencing $source_table inside an expression and backtick-quote the column.
+	 *
+	 * Handles 2-part (table.col) and 3-part (db.table.col) column references while leaving
+	 * string literals, comments, unqualified column names matching $source_table, and 3-part
+	 * database qualifiers untouched. Stripping (rather than rebinding to the target name)
+	 * matches MySQL 8.4 and keeps subsequent ALTER TABLE rebuilds using temporary table names
+	 * valid. Backtick-quoting preserves numeric column identifiers such as `1` (e.g. wp.order.1).
+	 *
+	 * @param  string      $expression      The SQL expression (MySQL CHECK_CLAUSE or SQLite CHECK expression).
+	 * @param  string      $source_table    The source table name to match case-insensitively.
+	 * @param  bool        $is_sqlite       Whether to scan using SQLite quoting/comment rules.
+	 * @param  string|null $source_database Optional. When provided, 3-part qualifiers must match this database.
+	 * @return string                       The expression with source-table qualifiers removed.
+	 */
+	public static function strip_table_qualifier_in_expression(
+		string $expression,
+		string $source_table,
+		bool $is_sqlite = false,
+		?string $source_database = null
+	): string {
+		$source_lower = strtolower( $source_table );
+		$db_lower     = null !== $source_database ? strtolower( $source_database ) : null;
+		$length       = strlen( $expression );
+		$tokens       = array();
+		$significant  = array();
+		$i            = 0;
+
+		while ( $i < $length ) {
+			$char = $expression[ $i ];
+
+			// Whitespace.
+			if ( ctype_space( $char ) ) {
+				$start = $i;
+				while ( $i < $length && ctype_space( $expression[ $i ] ) ) {
+					++$i;
+				}
+				$tokens[] = array(
+					'type' => 'ws',
+					'text' => substr( $expression, $start, $i - $start ),
+				);
+				continue;
+			}
+
+			// Comments: "-- ...", "/* ... */", and "#" (MySQL).
+			if ( '-' === $char && '-' === ( $expression[ $i + 1 ] ?? '' ) ) {
+				$newline  = strpos( $expression, "\n", $i + 2 );
+				$end      = false === $newline ? $length : $newline + 1;
+				$tokens[] = array(
+					'type' => 'comment',
+					'text' => substr( $expression, $i, $end - $i ),
+				);
+				$i        = $end;
+				continue;
+			}
+			if ( ! $is_sqlite && '#' === $char ) {
+				$newline  = strpos( $expression, "\n", $i + 1 );
+				$end      = false === $newline ? $length : $newline + 1;
+				$tokens[] = array(
+					'type' => 'comment',
+					'text' => substr( $expression, $i, $end - $i ),
+				);
+				$i        = $end;
+				continue;
+			}
+			if ( '/' === $char && '*' === ( $expression[ $i + 1 ] ?? '' ) ) {
+				$end_comment = strpos( $expression, '*/', $i + 2 );
+				$end         = false === $end_comment ? $length : $end_comment + 2;
+				$tokens[]    = array(
+					'type' => 'comment',
+					'text' => substr( $expression, $i, $end - $i ),
+				);
+				$i           = $end;
+				continue;
+			}
+
+			// Single-quoted string literal.
+			if ( "'" === $char ) {
+				$start = $i;
+				++$i;
+				while ( $i < $length ) {
+					if ( ! $is_sqlite && '\\' === $expression[ $i ] && $i + 1 < $length ) {
+						$i += 2;
+						continue;
+					}
+					if ( "'" === $expression[ $i ] ) {
+						if ( "'" === ( $expression[ $i + 1 ] ?? '' ) ) {
+							$i += 2;
+							continue;
+						}
+						++$i;
+						break;
+					}
+					++$i;
+				}
+				$tokens[] = array(
+					'type' => 'string',
+					'text' => substr( $expression, $start, $i - $start ),
+				);
+				continue;
+			}
+
+			// Backtick-quoted or double-quoted identifier (doubled quotes escape themselves).
+			if ( '`' === $char || '"' === $char ) {
+				$start    = $i;
+				$unquoted = '';
+				++$i;
+				while ( $i < $length ) {
+					if ( ! $is_sqlite && '"' === $char && '\\' === $expression[ $i ] && $i + 1 < $length ) {
+						$unquoted .= $expression[ $i + 1 ];
+						$i        += 2;
+						continue;
+					}
+					if ( $expression[ $i ] === $char ) {
+						if ( ( $expression[ $i + 1 ] ?? '' ) === $char ) {
+							$unquoted .= $char;
+							$i        += 2;
+							continue;
+						}
+						++$i;
+						break;
+					}
+					$unquoted .= $expression[ $i ];
+					++$i;
+				}
+				$significant[] = count( $tokens );
+				$tokens[]      = array(
+					'type'     => 'ident',
+					'text'     => substr( $expression, $start, $i - $start ),
+					'unquoted' => $unquoted,
+				);
+				continue;
+			}
+
+			// Bracket-quoted identifier (SQLite).
+			if ( $is_sqlite && '[' === $char ) {
+				$close = strpos( $expression, ']', $i + 1 );
+				if ( false === $close ) {
+					$tokens[] = array(
+						'type' => 'other',
+						'text' => substr( $expression, $i ),
+					);
+					break;
+				}
+				$significant[] = count( $tokens );
+				$tokens[]      = array(
+					'type'     => 'ident',
+					'text'     => substr( $expression, $i, $close - $i + 1 ),
+					'unquoted' => substr( $expression, $i + 1, $close - $i - 1 ),
+				);
+				$i             = $close + 1;
+				continue;
+			}
+
+			// Dot separator.
+			if ( '.' === $char ) {
+				$significant[] = count( $tokens );
+				$tokens[]      = array(
+					'type' => 'dot',
+					'text' => '.',
+				);
+				++$i;
+				continue;
+			}
+
+			// Unquoted identifier.
+			if ( 1 === preg_match( '/[A-Za-z_\x80-\xff]/', $char ) ) {
+				$start = $i;
+				++$i;
+				while ( $i < $length && 1 === preg_match( '/[A-Za-z0-9_$\x80-\xff]/', $expression[ $i ] ) ) {
+					++$i;
+				}
+				$word          = substr( $expression, $start, $i - $start );
+				$significant[] = count( $tokens );
+				$tokens[]      = array(
+					'type'     => 'ident',
+					'text'     => $word,
+					'unquoted' => $word,
+				);
+				continue;
+			}
+
+			// Numeric token (supports unquoted numeric column names such as wp.order.1).
+			if ( $char >= '0' && $char <= '9' ) {
+				$start = $i;
+				while ( $i < $length && $expression[ $i ] >= '0' && $expression[ $i ] <= '9' ) {
+					++$i;
+				}
+				$significant[] = count( $tokens );
+				$tokens[]      = array(
+					'type' => 'number',
+					'text' => substr( $expression, $start, $i - $start ),
+				);
+				continue;
+			}
+
+			$significant[] = count( $tokens );
+			$tokens[]      = array(
+				'type' => 'other',
+				'text' => $char,
+			);
+			++$i;
+		}
+
+		$sig_count = count( $significant );
+		for ( $k = 0; $k < $sig_count; ++$k ) {
+			$token_index = $significant[ $k ];
+			$tok         = $tokens[ $token_index ];
+			if ( 'ident' !== $tok['type'] || strtolower( $tok['unquoted'] ) !== $source_lower ) {
+				continue;
+			}
+
+			$next  = isset( $significant[ $k + 1 ] ) ? $tokens[ $significant[ $k + 1 ] ] : null;
+			$next2 = isset( $significant[ $k + 2 ] ) ? $tokens[ $significant[ $k + 2 ] ] : null;
+			$next3 = isset( $significant[ $k + 3 ] ) ? $tokens[ $significant[ $k + 3 ] ] : null;
+			if (
+				null === $next
+				|| 'dot' !== $next['type']
+				|| null === $next2
+				|| ( 'ident' !== $next2['type'] && 'number' !== $next2['type'] )
+				|| ( null !== $next3 && 'dot' === $next3['type'] )
+			) {
+				continue;
+			}
+
+			$prev  = $k >= 1 ? $tokens[ $significant[ $k - 1 ] ] : null;
+			$prev2 = $k >= 2 ? $tokens[ $significant[ $k - 2 ] ] : null;
+			$prev3 = $k >= 3 ? $tokens[ $significant[ $k - 3 ] ] : null;
+
+			$is_two_part   = null === $prev || 'dot' !== $prev['type'];
+			$is_three_part = null !== $prev
+				&& 'dot' === $prev['type']
+				&& null !== $prev2
+				&& 'ident' === $prev2['type']
+				&& ( null === $prev3 || 'dot' !== $prev3['type'] )
+				&& ( null === $db_lower || strtolower( $prev2['unquoted'] ) === $db_lower );
+
+			if ( $is_two_part || $is_three_part ) {
+				$remove_from  = $is_three_part ? $significant[ $k - 2 ] : $token_index;
+				$col_index    = $significant[ $k + 2 ];
+				$col_unquoted = 'ident' === $next2['type'] ? $next2['unquoted'] : $next2['text'];
+				for ( $j = $remove_from; $j < $col_index; ++$j ) {
+					$tokens[ $j ]['text'] = '';
+				}
+				$tokens[ $col_index ]['text'] = '`' . str_replace( '`', '``', $col_unquoted ) . '`';
+				$k                           += 2;
+			}
+		}
+
+		$result = '';
+		foreach ( $tokens as $token ) {
+			$result .= $token['text'];
+		}
+		return $result;
 	}
 
 	/**
