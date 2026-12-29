@@ -19445,4 +19445,106 @@ END;
 			"Access denied for user 'root'@'%' to database 'information_schema'"
 		);
 	}
+
+	public function testCreateTableLikeWithShadowedTargetQualifiesIndexes(): void {
+		$this->assertQuery(
+			'CREATE TABLE src_shadow (
+				id INT AUTO_INCREMENT,
+				x INT,
+				y INT,
+				PRIMARY KEY (id, y),
+				UNIQUE KEY ux (x),
+				KEY idx_y (y)
+			)'
+		);
+
+		// Shadow persistent target name with a temporary table.
+		$this->assertQuery( 'CREATE TEMPORARY TABLE dst_shadow (x INT)' );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_shadow LIKE src_shadow' ) );
+		$this->assertQuery( 'DROP TEMPORARY TABLE dst_shadow' );
+
+		// Persistent clone must still enforce UNIQUE(x) and compound PK UNIQUE(id, y).
+		$this->assertQuery( 'INSERT INTO dst_shadow (id, x, y) VALUES (1, 10, 100)' );
+		$this->assertQueryError(
+			'INSERT INTO dst_shadow (id, x, y) VALUES (2, 10, 200)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: dst_shadow.x'
+		);
+		$this->assertQueryError(
+			'INSERT INTO dst_shadow (id, x, y) VALUES (1, 20, 100)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: dst_shadow.id'
+		);
+
+		// Shadowing in the opposite direction: temporary clone alongside persistent table.
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TEMPORARY TABLE dst_shadow LIKE src_shadow' ) );
+		$this->assertQuery( 'INSERT INTO dst_shadow (id, x, y) VALUES (1, 50, 500)' );
+		$this->assertQueryError(
+			'INSERT INTO dst_shadow (id, x, y) VALUES (2, 50, 600)',
+			'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: dst_shadow.x'
+		);
+		$this->assertQuery( 'DROP TEMPORARY TABLE dst_shadow' );
+		$this->assertSame( '10', $this->assertQuery( 'SELECT x FROM dst_shadow' )[0]->x );
+	}
+
+	public function testCreateTableLikePreservesCheckClauseAcrossSqlModes(): void {
+		// Create source with ANSI_QUOTES disabled so "b" is a string literal.
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery(
+			'CREATE TABLE src_chk_mode (
+				a VARCHAR(10),
+				b VARCHAR(10),
+				CONSTRAINT chk_dq CHECK (a <> "b"),
+				CONSTRAINT `chk``paren` CHECK (a <> \'c)d\')
+			)'
+		);
+
+		// Switch to ANSI_QUOTES and clone via both LIKE forms plus a chained clone.
+		$this->assertQuery( "SET sql_mode = 'ANSI_QUOTES'" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_chk_mode LIKE src_chk_mode' ) );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_chk_paren (LIKE src_chk_mode)' ) );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_chk_chain LIKE dst_chk_mode' ) );
+
+		foreach ( array( 'dst_chk_mode', 'dst_chk_paren', 'dst_chk_chain' ) as $target ) {
+			$this->assertQueryError(
+				"INSERT INTO $target (a, b) VALUES ('b', 'c')",
+				"SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: {$target}_chk_1"
+			);
+			$this->assertQueryError(
+				"INSERT INTO $target (a, b) VALUES ('c)d', 'x')",
+				"SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: {$target}_chk_2"
+			);
+			$this->assertQuery( "INSERT INTO $target (a, b) VALUES ('x', 'b')" );
+		}
+
+		// Reverse direction: ANSI_QUOTES active on create ("b" is column b), disabled on LIKE.
+		$this->assertQuery( 'CREATE TABLE src_chk_ansi (a VARCHAR(10), b VARCHAR(10), CHECK (a <> "b"))' );
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_chk_ansi LIKE src_chk_ansi' ) );
+		$this->assertQueryError(
+			"INSERT INTO dst_chk_ansi (a, b) VALUES ('b', 'b')",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: dst_chk_ansi_chk_1'
+		);
+		$this->assertQuery( "INSERT INTO dst_chk_ansi (a, b) VALUES ('b', 'c')" );
+
+		// PIPES_AS_CONCAT active on create (|| is concatenation), disabled on LIKE.
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+		$this->assertQuery( "CREATE TABLE src_chk_pipes (a VARCHAR(10), b VARCHAR(10), CHECK ((a || b) <> 'xy'))" );
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE dst_chk_pipes LIKE src_chk_pipes' ) );
+		$this->assertQueryError(
+			"INSERT INTO dst_chk_pipes (a, b) VALUES ('x', 'y')",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: dst_chk_pipes_chk_1'
+		);
+		$this->assertQuery( "INSERT INTO dst_chk_pipes (a, b) VALUES ('x', 'z')" );
+
+		// Temporary source table across ANSI_QUOTES mode change.
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery( 'CREATE TEMPORARY TABLE tmp_chk_src (a VARCHAR(10), b VARCHAR(10), CHECK (a <> "b"))' );
+		$this->assertQuery( "SET sql_mode = 'ANSI_QUOTES'" );
+		$this->assertSame( 0, $this->assertQuery( 'CREATE TABLE perm_from_tmp_chk LIKE tmp_chk_src' ) );
+		$this->assertQueryError(
+			"INSERT INTO perm_from_tmp_chk (a, b) VALUES ('b', 'c')",
+			'SQLSTATE[23000]: Integrity constraint violation: 19 CHECK constraint failed: perm_from_tmp_chk_chk_1'
+		);
+		$this->assertQuery( "INSERT INTO perm_from_tmp_chk (a, b) VALUES ('x', 'b')" );
+	}
 }

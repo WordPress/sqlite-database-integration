@@ -780,8 +780,8 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'CREATE TABLE `t` ( `id` INTEGER, `name` TEXT COLLATE NOCASE )' . $this->strict_suffix,
-				'CREATE UNIQUE INDEX `t__id` ON `t` (`id`)',
-				'CREATE UNIQUE INDEX `t__name` ON `t` (`name`)',
+				'CREATE UNIQUE INDEX `main`.`t__id` ON `t` (`id`)',
+				'CREATE UNIQUE INDEX `main`.`t__name` ON `t` (`name`)',
 			),
 			'CREATE TABLE t (id INT UNIQUE, name TEXT UNIQUE)'
 		);
@@ -819,8 +819,8 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			array(
 				'CREATE TABLE `t` ( `id` INTEGER, `name` TEXT COLLATE NOCASE )' . $this->strict_suffix,
-				'CREATE UNIQUE INDEX `t__id` ON `t` (`id`)',
-				'CREATE UNIQUE INDEX `t__name` ON `t` (`name`)',
+				'CREATE UNIQUE INDEX `main`.`t__id` ON `t` (`id`)',
+				'CREATE UNIQUE INDEX `main`.`t__name` ON `t` (`name`)',
 			),
 			'CREATE TABLE t (id INT, name VARCHAR(100), UNIQUE (id), UNIQUE (name))'
 		);

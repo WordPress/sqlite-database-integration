@@ -681,7 +681,7 @@ class WP_SQLite_Information_Schema_Builder {
 	 * @param  string $source_table_name   The source table name.
 	 * @param  bool   $target_is_temporary Whether the target table is temporary.
 	 * @param  string $target_table_name   The target table name.
-	 * @return bool                        True if the source table was found and copied, false if missing.
+	 * @return array<string, string>|null  Map of lowercase target CHECK constraint name to lowercase source name, or null if missing.
 	 * @throws WP_SQLite_Information_Schema_Exception When the target table already exists.
 	 */
 	public function record_create_table_like(
@@ -689,7 +689,7 @@ class WP_SQLite_Information_Schema_Builder {
 		string $source_table_name,
 		bool $target_is_temporary,
 		string $target_table_name
-	): bool {
+	): ?array {
 		// 1. Look up source table metadata before touching target tables.
 		$source_tables_table = $this->get_table_name( $source_is_temporary, 'tables' );
 		$source_table        = $this->connection->query(
@@ -707,7 +707,7 @@ class WP_SQLite_Information_Schema_Builder {
 		);
 
 		if ( false === $source_table ) {
-			return false;
+			return null;
 		}
 
 		if ( $target_is_temporary && ! $this->temporary_information_schema_exists ) {
@@ -796,10 +796,11 @@ class WP_SQLite_Information_Schema_Builder {
 			PDO::FETCH_ASSOC // phpcs:ignore WordPress.DB.RestrictedClasses.mysql__PDO
 		);
 
-		$source_check_table = $this->get_table_name( $source_is_temporary, 'check_constraints' );
-		$target_check_table = $this->get_table_name( $target_is_temporary, 'check_constraints' );
-		$used_check_names   = null;
-		$check_name_index   = 1;
+		$source_check_table   = $this->get_table_name( $source_is_temporary, 'check_constraints' );
+		$target_check_table   = $this->get_table_name( $target_is_temporary, 'check_constraints' );
+		$used_check_names     = null;
+		$check_name_index     = 1;
+		$check_constraint_map = array();
 
 		foreach ( $constraints as $constraint ) {
 			$constraint['TABLE_NAME'] = $target_table_name;
@@ -820,12 +821,13 @@ class WP_SQLite_Information_Schema_Builder {
 					}
 				}
 
+				$source_check_name   = $constraint['CONSTRAINT_NAME'];
 				$source_check_clause = $this->connection->query(
 					sprintf(
 						'SELECT check_clause FROM %s WHERE constraint_schema = ? AND constraint_name = ?',
 						$this->connection->quote_identifier( $source_check_table )
 					),
-					array( self::SAVED_DATABASE_NAME, $constraint['CONSTRAINT_NAME'] )
+					array( self::SAVED_DATABASE_NAME, $source_check_name )
 				)->fetchColumn();
 
 				do {
@@ -835,6 +837,10 @@ class WP_SQLite_Information_Schema_Builder {
 
 				$used_check_names[ strtolower( $new_check_name ) ] = true;
 				$constraint['CONSTRAINT_NAME']                     = $new_check_name;
+
+				if ( 'NO' !== $constraint['ENFORCED'] ) {
+					$check_constraint_map[ strtolower( $new_check_name ) ] = strtolower( $source_check_name );
+				}
 
 				$this->insert_values( $target_constraints_table, $constraint );
 				$this->insert_values(
@@ -867,7 +873,7 @@ class WP_SQLite_Information_Schema_Builder {
 			$this->insert_values( $target_kcu_table, $kcu_row );
 		}
 
-		return true;
+		return $check_constraint_map;
 	}
 
 	/**
