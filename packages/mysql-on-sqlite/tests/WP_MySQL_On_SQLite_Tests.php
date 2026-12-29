@@ -5577,7 +5577,13 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
 		$this->assertQuery( "ALTER TABLE t ALTER $column_keyword n SET DEFAULT 5" );
 		$this->assertQuery( "ALTER TABLE t ALTER $column_keyword v DROP DEFAULT" );
+		$this->assertQueryError(
+			'INSERT INTO t (id) VALUES (2)',
+			"SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value"
+		);
+		$this->assertQuery( "SET sql_mode = ''" );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
+		$this->assertQuery( 'SET sql_mode = DEFAULT' );
 
 		$result = $this->assertQuery( 'SELECT * FROM t ORDER BY id' );
 		$this->assertEquals(
@@ -5598,7 +5604,8 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 
 		$result = $this->assertQuery( 'SHOW CREATE TABLE t' );
 		$this->assertStringContainsString( "`n` int NOT NULL DEFAULT '5'", $result[0]->{'Create Table'} );
-		$this->assertStringContainsString( '`v` varchar(10) DEFAULT NULL', $result[0]->{'Create Table'} );
+		$this->assertStringContainsString( "`v` varchar(10)\n", $result[0]->{'Create Table'} );
+		$this->assertStringNotContainsString( '`v` varchar(10) DEFAULT NULL', $result[0]->{'Create Table'} );
 
 		$result = $this->assertQuery( 'SHOW COLUMNS FROM t' );
 		$this->assertSame( '5', $result[1]->Default );
@@ -5608,7 +5615,7 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$result = $this->assertQuery( 'SHOW CREATE TABLE t' );
 		$this->assertStringContainsString( "`n` int NOT NULL,\n", $result[0]->{'Create Table'} );
 		$this->assertQueryError(
-			'INSERT INTO t (id) VALUES (3)',
+			'INSERT INTO t (id, v) VALUES (3, NULL)',
 			'SQLSTATE[23000]: Integrity constraint violation: 19 NOT NULL constraint failed: t.n'
 		);
 	}
@@ -5651,6 +5658,14 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 
 		$this->assertQuery( 'ALTER TABLE t ALTER value DROP DEFAULT' );
 		$this->assertEquals( array( $original ), $this->assertQuery( $metadata_query ) );
+		$result = $this->assertQuery( 'SHOW CREATE TABLE t' );
+		$this->assertStringContainsString( "`value` $type COMMENT 'keep'", $result[0]->{'Create Table'} );
+		$this->assertStringNotContainsString( "`value` $type DEFAULT NULL", $result[0]->{'Create Table'} );
+		$this->assertQueryError(
+			'INSERT INTO t (id) VALUES (2)',
+			"SQLSTATE[HY000]: General error: 1364 Field 'value' doesn't have a default value"
+		);
+		$this->assertQuery( "SET sql_mode = ''" );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
 		$result = $this->assertQuery( 'SELECT value FROM t ORDER BY id' );
 		$this->assertSame( $inserted_value, $result[0]->value );
@@ -5700,6 +5715,11 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$result = $this->assertQuery( 'SHOW COLUMNS FROM t' );
 		$this->assertNull( $result[1]->Default );
 		$this->assertSame( 'on update CURRENT_TIMESTAMP', $result[1]->Extra );
+		$this->assertQueryError(
+			'INSERT INTO t (id) VALUES (2)',
+			"SQLSTATE[HY000]: General error: 1364 Field 'value' doesn't have a default value"
+		);
+		$this->assertQuery( "SET sql_mode = ''" );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
 		$result = $this->assertQuery( 'SELECT value FROM t WHERE id = 2' );
 		$this->assertNull( $result[0]->value );
@@ -5712,6 +5732,11 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( "CREATE TABLE t (id INT, n INT DEFAULT 1, v VARCHAR(10) DEFAULT 'x')" );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
 		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN N SET DEFAULT 5, ALTER v DROP DEFAULT, ALTER id SET VISIBLE, ADD added INT DEFAULT 9' );
+		$this->assertQueryError(
+			'INSERT INTO t (id) VALUES (2)',
+			"SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value"
+		);
+		$this->assertQuery( "SET sql_mode = ''" );
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
 		$result = $this->assertQuery( 'SELECT * FROM t ORDER BY id' );
 		$this->assertEquals(
@@ -5744,6 +5769,242 @@ class WP_MySQL_On_SQLite_Tests extends TestCase {
 		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
 		$result = $this->assertQuery( 'SELECT value FROM t' );
 		$this->assertSame( '1', $result[0]->value );
+	}
+
+	public function testDropDefaultOnNullableColumnStrictAndNonStrict(): void {
+		$this->assertQuery( "CREATE TABLE t (id INT, MyCol VARCHAR(10) DEFAULT 'x')" );
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN mycol DROP DEFAULT' );
+
+		$create_table = $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'};
+		$this->assertStringContainsString( '`id` int DEFAULT NULL', $create_table );
+		$this->assertStringContainsString( "`MyCol` varchar(10)\n", $create_table );
+		$this->assertStringNotContainsString( '`MyCol` varchar(10) DEFAULT NULL', $create_table );
+
+		$columns = $this->assertQuery( 'SHOW COLUMNS FROM t' );
+		$this->assertSame( 'YES', $columns[1]->Null );
+		$this->assertNull( $columns[1]->Default );
+
+		$info_columns = $this->assertQuery( "SELECT COLUMN_DEFAULT, IS_NULLABLE FROM information_schema.columns WHERE table_schema = 'wp' AND table_name = 't' AND column_name = 'MyCol'" );
+		$this->assertCount( 1, $info_columns );
+		$this->assertNull( $info_columns[0]->COLUMN_DEFAULT );
+		$this->assertSame( 'YES', $info_columns[0]->IS_NULLABLE );
+
+		$info_tables      = $this->assertQuery( "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = 'wp'" );
+		$info_table_names = array_column( $info_tables, 'TABLE_NAME' );
+		$private_table    = $this->sqlite
+			->query( "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_wp_sqlite_mysql_no_default_columns'" )
+			->fetchColumn();
+		$this->assertSame( '_wp_sqlite_mysql_no_default_columns', $private_table );
+		$this->assertNotContains( 'no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_tmp_no_default_columns', $info_table_names );
+		$this->assertNotContains( '_wp_sqlite_mysql_information_schema_no_default_columns', $info_table_names );
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'no_default_columns' doesn't exist"
+		);
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.tmp_no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'tmp_no_default_columns' doesn't exist"
+		);
+
+		$expected_error = "SQLSTATE[HY000]: General error: 1364 Field 'MyCol' doesn't have a default value";
+		foreach ( array( 'STRICT_TRANS_TABLES', 'STRICT_ALL_TABLES' ) as $mode ) {
+			$this->assertQuery( "SET sql_mode = '$mode'" );
+			$this->assertQueryError( 'INSERT INTO t (id) VALUES (1)', $expected_error );
+			$this->assertSame( array( 'HY000', 1364, "Field 'MyCol' doesn't have a default value" ), $this->engine->errorInfo() );
+			$this->assertQueryError( 'INSERT INTO t (id) SELECT 2', $expected_error );
+			$this->assertQueryError( 'REPLACE INTO t (id) VALUES (3)', $expected_error );
+			$this->assertQueryError( 'INSERT INTO t SET id = 4', $expected_error );
+		}
+
+		// Zero-row SELECT should not raise error 1364.
+		$this->assertQuery( 'INSERT INTO t (id) SELECT 2 WHERE 1 = 0' );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+
+		// Non-deterministic SELECT predicates must be evaluated only once so strict mode never inserts NULL.
+		$predicate_calls  = 0;
+		$predicate_return = array();
+		$predicate        = function () use ( &$predicate_calls, &$predicate_return ): int {
+			++$predicate_calls;
+			return $predicate_return[ $predicate_calls - 1 ] ?? 1;
+		};
+		if ( method_exists( $this->sqlite, 'createFunction' ) ) {
+			$this->sqlite->createFunction( 'test_flaky_predicate', $predicate, 0 );
+		} else {
+			$this->sqlite->sqliteCreateFunction( 'test_flaky_predicate', $predicate, 0 );
+		}
+		$this->assertQuery( "SET sql_mode = 'STRICT_TRANS_TABLES'" );
+		$predicate_calls  = 0;
+		$predicate_return = array( 0, 0, 1 );
+		$this->assertQuery( 'INSERT INTO t (id) SELECT 2 WHERE test_flaky_predicate()' );
+		$this->assertSame( 1, $predicate_calls );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+
+		$predicate_calls  = 0;
+		$predicate_return = array( 1, 0, 0 );
+		$this->assertQueryError( 'INSERT INTO t (id) SELECT 2 WHERE test_flaky_predicate()', $expected_error );
+		$this->assertSame( 1, $predicate_calls );
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
+
+		// Explicit NULL and INSERT IGNORE (including INSERT IGNORE ... SELECT) succeed in strict mode.
+		$this->assertQuery( 'INSERT INTO t (id, MyCol) VALUES (5, NULL)' );
+		$this->assertQuery( 'INSERT IGNORE INTO t (id) VALUES (6)' );
+		$this->assertQuery( 'INSERT IGNORE INTO t (id) SELECT 10' );
+
+		// Non-strict mode inserts NULL for omitted nullable columns with no default.
+		$this->assertQuery( "SET sql_mode = ''" );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (7)' );
+		$this->assertQuery( 'INSERT INTO t (id) SELECT 8' );
+		$this->assertQuery( 'REPLACE INTO t (id) VALUES (9)' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id'    => '5',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '6',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '7',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '8',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '9',
+					'MyCol' => null,
+				),
+				(object) array(
+					'id'    => '10',
+					'MyCol' => null,
+				),
+			),
+			$this->assertQuery( 'SELECT * FROM t ORDER BY id' )
+		);
+	}
+
+	public function testDropDefaultOnNullableColumnLifecycle(): void {
+		$expected_error = "SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value";
+
+		// Preserved across table rebuild (ADD COLUMN triggers rebuild).
+		$this->assertQuery( "CREATE TABLE t (id INT, v VARCHAR(10) DEFAULT 'x')" );
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN extra INT' );
+		$this->assertStringNotContainsString( '`v` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQueryError( 'INSERT INTO t (id) VALUES (1)', $expected_error );
+
+		// Cleared by SET DEFAULT NULL.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v SET DEFAULT NULL' );
+		$this->assertStringContainsString( '`v` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v FROM t WHERE id = 1' )[0]->v );
+
+		// Cleared by SET DEFAULT literal.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'" );
+		$this->assertStringContainsString( "`v` varchar(10) DEFAULT 'y'", $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
+		$this->assertSame( 'y', $this->assertQuery( 'SELECT v FROM t WHERE id = 2' )[0]->v );
+
+		// Cleared by MODIFY COLUMN.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( 'ALTER TABLE t MODIFY COLUMN v VARCHAR(20)' );
+		$this->assertStringContainsString( '`v` varchar(20) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (3)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v FROM t WHERE id = 3' )[0]->v );
+
+		// Cleared by CHANGE COLUMN.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( 'ALTER TABLE t CHANGE COLUMN v v2 VARCHAR(20)' );
+		$this->assertStringContainsString( '`v2` varchar(20) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (4)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v2 FROM t WHERE id = 4' )[0]->v2 );
+
+		// Multi-action ordering: DROP DEFAULT then MODIFY clears; MODIFY then DROP DEFAULT sets.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v2 DROP DEFAULT, MODIFY COLUMN v2 VARCHAR(25)' );
+		$this->assertStringContainsString( '`v2` varchar(25) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'ALTER TABLE t MODIFY COLUMN v2 VARCHAR(30), ALTER COLUMN v2 DROP DEFAULT' );
+		$this->assertStringNotContainsString( '`v2` varchar(30) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQueryError( 'INSERT INTO t (id) VALUES (5)', "SQLSTATE[HY000]: General error: 1364 Field 'v2' doesn't have a default value" );
+
+		// Cleared by DROP COLUMN.
+		$this->assertQuery( 'ALTER TABLE t DROP COLUMN v2' );
+		$this->assertQuery( 'ALTER TABLE t ADD COLUMN v2 VARCHAR(10)' );
+		$this->assertStringContainsString( '`v2` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (5)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v2 FROM t WHERE id = 5' )[0]->v2 );
+
+		// Cleared by DROP TABLE.
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v2 DROP DEFAULT' );
+		$this->assertQuery( 'DROP TABLE t' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, v2 VARCHAR(10))' );
+		$this->assertStringContainsString( '`v2` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v2 FROM t WHERE id = 1' )[0]->v2 );
+	}
+
+	public function testDropDefaultOnShadowingTemporaryTable(): void {
+		$this->assertQuery( "CREATE TABLE t (id INT, v VARCHAR(10) DEFAULT 'p')" );
+		$this->assertQuery( "CREATE TEMPORARY TABLE t (id INT, v VARCHAR(10) DEFAULT 't')" );
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+
+		$tmp_private_table = $this->sqlite
+			->query( "SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = '_wp_sqlite_mysql_tmp_no_default_columns'" )
+			->fetchColumn();
+		$this->assertSame( '_wp_sqlite_mysql_tmp_no_default_columns', $tmp_private_table );
+		$this->assertQueryError(
+			'SELECT * FROM information_schema.tmp_no_default_columns',
+			"SQLSTATE[42S02]: Base table or view not found: 1146 Table 'tmp_no_default_columns' doesn't exist"
+		);
+
+		$this->assertStringNotContainsString( '`v` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQueryError(
+			'INSERT INTO t (id) VALUES (1)',
+			"SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value"
+		);
+
+		$this->assertQuery( 'DROP TEMPORARY TABLE t' );
+		$this->assertStringContainsString( "`v` varchar(10) DEFAULT 'p'", $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (1)' );
+		$this->assertSame( 'p', $this->assertQuery( 'SELECT v FROM t WHERE id = 1' )[0]->v );
+
+		// Recreating the temporary table should start with DEFAULT NULL again.
+		$this->assertQuery( 'CREATE TEMPORARY TABLE t (id INT, v VARCHAR(10))' );
+		$this->assertStringContainsString( '`v` varchar(10) DEFAULT NULL', $this->assertQuery( 'SHOW CREATE TABLE t' )[0]->{'Create Table'} );
+		$this->assertQuery( 'INSERT INTO t (id) VALUES (2)' );
+		$this->assertNull( $this->assertQuery( 'SELECT v FROM t WHERE id = 2' )[0]->v );
+	}
+
+	public function testDropDefaultOnNullableColumnInsertSelectColumnCount(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, other INT, v INT DEFAULT 1)' );
+		$this->assertQuery( 'ALTER TABLE t ALTER COLUMN v DROP DEFAULT' );
+		$this->assertQuery( "SET sql_mode = 'STRICT_TRANS_TABLES'" );
+
+		$expected_count_error = "SQLSTATE[21S01]: Insert value list does not match column list: 1136 Column count doesn't match value count at row 1";
+		$expected_error_info  = array( '21S01', 1136, "Column count doesn't match value count at row 1" );
+
+		// Too few or too many columns in a zero-row SELECT must still report error 1136.
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1 WHERE false', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1, 2, 3 WHERE false', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+
+		// Column-count validation also applies when the SELECT produces rows.
+		$this->assertQueryError( 'INSERT INTO t (id, other) SELECT 1', $expected_count_error );
+		$this->assertSame( $expected_error_info, $this->engine->errorInfo() );
+
+		// Matching zero-row SELECT succeeds without error 1364, while a matching row raises 1364.
+		$this->assertQuery( 'INSERT INTO t (id, other) SELECT 1, 2 WHERE false' );
+		$this->assertQueryError(
+			'INSERT INTO t (id, other) SELECT 1, 2',
+			"SQLSTATE[HY000]: General error: 1364 Field 'v' doesn't have a default value"
+		);
+		$this->assertSame( array(), $this->assertQuery( 'SELECT * FROM t' ) );
 	}
 
 	public function testAlterColumnDefaultWithQuotedIdentifiers(): void {
