@@ -5508,10 +5508,26 @@ class WP_MySQL_On_SQLite extends PDO {
 				return sprintf( 'STRFTIME(%s, %s)', $format, $date );
 			case 'SUBSTRING_INDEX':
 				$argument_nodes = isset( $nodes[1] ) ? $nodes[1]->get_child_nodes() : array();
-				if ( isset( $argument_nodes[0] ) && $this->contains_binary_token( $argument_nodes[0] ) ) {
-					return sprintf( '_helper_substr_index_binary(%s)', implode( ', ', $args ) );
+				$args_sql       = implode( ', ', $args );
+				$is_binary      = isset( $argument_nodes[0] ) ? $this->substring_index_arg_is_binary( $argument_nodes[0] ) : null;
+				if ( true === $is_binary ) {
+					return sprintf( '_helper_substr_index_binary(%s)', $args_sql );
 				}
-				return sprintf( '%s(%s)', $name, implode( ', ', $args ) );
+				if ( false === $is_binary || ! isset( $args[0] ) ) {
+					return sprintf( '%s(%s)', $name, $args_sql );
+				}
+				/*
+				 * The syntax does not determine the type, such as a BINARY or
+				 * VARBINARY column. Those values are blobs in SQLite, so the
+				 * storage type decides at runtime.
+				 */
+				return sprintf(
+					"CASE WHEN typeof(%s) = 'blob' THEN _helper_substr_index_binary(%s) ELSE %s(%s) END",
+					$args[0],
+					$args_sql,
+					$name,
+					$args_sql
+				);
 			case 'CHAR_LENGTH':
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
@@ -5552,18 +5568,59 @@ class WP_MySQL_On_SQLite extends PDO {
 	}
 
 	/**
-	 * Check whether an expression contains the MySQL BINARY operator or type.
+	 * Determine whether a SUBSTRING_INDEX() first argument is a binary string.
 	 *
-	 * @param WP_Parser_Node $node The expression to inspect.
-	 * @return bool Whether the expression contains a BINARY token.
+	 * Only the outermost form counts: the BINARY operator and casts to BINARY
+	 * or VARBINARY are binary, while a cast to any other type is not, even
+	 * when the value inside the cast is binary. A parenthesized argument
+	 * takes the determination of the expression inside the parentheses.
+	 *
+	 * @param WP_Parser_Node $node The first argument expression to inspect.
+	 * @return bool|null True when the outermost form is binary, false when it
+	 *                   is not, and null when the syntax does not determine
+	 *                   it, such as a column reference. The caller decides
+	 *                   the null case from the SQLite storage type.
 	 */
-	private function contains_binary_token( WP_Parser_Node $node ): bool {
-		foreach ( $node->get_descendants() as $descendant ) {
-			if ( $descendant instanceof WP_Parser_Token && WP_MySQL_Lexer::BINARY_SYMBOL === $descendant->id ) {
-				return true;
+	private function substring_index_arg_is_binary( WP_Parser_Node $node ): ?bool {
+		$current = $node;
+		while ( 'simpleExprBody' !== $current->rule_name ) {
+			$children = $current->get_child_nodes();
+			if ( 1 !== count( $children ) ) {
+				return null;
 			}
+			$current = $children[0];
 		}
-		return false;
+		$first_token = $current->get_first_child_token();
+		if ( null === $first_token ) {
+			return null;
+		}
+		switch ( $first_token->id ) {
+			case WP_MySQL_Lexer::BINARY_SYMBOL:
+				return true;
+			case WP_MySQL_Lexer::CAST_SYMBOL:
+			case WP_MySQL_Lexer::CONVERT_SYMBOL:
+				$cast_type = $current->get_first_child_node( 'castType' );
+				if ( null !== $cast_type ) {
+					$type_token = $cast_type->get_first_child_token();
+					if ( null === $type_token ) {
+						return null;
+					}
+					return WP_MySQL_Lexer::BINARY_SYMBOL === $type_token->id
+						|| WP_MySQL_Lexer::VARBINARY_SYMBOL === $type_token->id;
+				}
+				// CONVERT(expr USING charset) without a cast type.
+				$introducer = $current->get_first_child_token( WP_MySQL_Lexer::UNDERSCORE_CHARSET );
+				if ( null === $introducer ) {
+					return null;
+				}
+				return '_binary' === strtolower( $introducer->get_value() );
+			case WP_MySQL_Lexer::OPEN_PAR_SYMBOL:
+				$expr_list = $current->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				return 1 === count( $exprs ) ? $this->substring_index_arg_is_binary( $exprs[0] ) : null;
+			default:
+				return null;
+		}
 	}
 
 	/**

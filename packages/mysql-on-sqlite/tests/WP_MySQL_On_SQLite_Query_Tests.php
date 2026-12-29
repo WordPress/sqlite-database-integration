@@ -391,6 +391,39 @@ QUERY;
 		$this->assertQuery( "SELECT SUBSTRING_INDEX('a.b', '.', 1, 2)" );
 	}
 
+	public function testSubstringIndexBinaryArguments() {
+		$this->assertQuery(
+			'CREATE TABLE wp_substring_index_probe (id INT PRIMARY KEY, bin_col VARBINARY(10), txt_col VARCHAR(10));'
+		);
+		$this->assertQuery(
+			"INSERT INTO wp_substring_index_probe (id, bin_col, txt_col) VALUES (1, 'aaaaa', 'aaaaa');"
+		);
+		$query = <<<'QUERY'
+SELECT SUBSTRING_INDEX(bin_col, 'aa', -2) AS binary_column,
+       SUBSTRING_INDEX(wp_substring_index_probe.bin_col, 'aa', -2) AS qualified_binary_column,
+       SUBSTRING_INDEX(txt_col, 'aa', -2) AS text_column,
+       SUBSTRING_INDEX(CAST('aaaaa' AS BINARY), 'aa', -2) AS binary_cast_literal,
+       SUBSTRING_INDEX(CAST(txt_col AS BINARY), 'aa', -2) AS binary_cast_column,
+       SUBSTRING_INDEX(CAST(BINARY 'aaaaa' AS CHAR), 'aa', -2) AS cast_back_to_char,
+       SUBSTRING_INDEX(CAST(bin_col AS CHAR), 'aa', -2) AS binary_column_cast_to_char,
+       SUBSTRING_INDEX(_binary 'aaaaa', 'aa', -2) AS binary_introducer_literal,
+       SUBSTRING_INDEX((BINARY 'aaaaa'), 'aa', -2) AS parenthesized_binary
+FROM wp_substring_index_probe
+QUERY;
+
+		$this->assertQuery( $query );
+		$actual = $this->last_result;
+		$this->assertSame( 'aa', $actual[0]->binary_column );
+		$this->assertSame( 'aa', $actual[0]->qualified_binary_column );
+		$this->assertSame( 'aaa', $actual[0]->text_column );
+		$this->assertSame( 'aa', $actual[0]->binary_cast_literal );
+		$this->assertSame( 'aa', $actual[0]->binary_cast_column );
+		$this->assertSame( 'aaa', $actual[0]->cast_back_to_char );
+		$this->assertSame( 'aaa', $actual[0]->binary_column_cast_to_char );
+		$this->assertSame( 'aa', $actual[0]->binary_introducer_literal );
+		$this->assertSame( 'aa', $actual[0]->parenthesized_binary );
+	}
+
 	public function testSubstringIndexDomainExtraction() {
 		$this->assertQuery(
 			"INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('_substring_index_probe', 'https://example.com/a?x=1', 'no');"
