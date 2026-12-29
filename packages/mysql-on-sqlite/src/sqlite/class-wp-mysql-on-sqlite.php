@@ -7572,15 +7572,19 @@ class WP_MySQL_On_SQLite extends PDO {
 			return $translated_value;
 		}
 
-		// Evaluate the value only once. With RAND(), a second result could differ.
+		/*
+		 * Evaluate the value only once. With RAND(), a second result could differ.
+		 * An INSERT value is itself a column of the source query. Don't repeat it,
+		 * because SQLite can replace each reference with the source expression.
+		 */
 		if ( null !== $row_column ) {
 			return sprintf(
 				"(
 					SELECT CASE WHEN typeof(value) = 'blob' THEN CAST(value AS TEXT) ELSE value END
-					FROM (SELECT %s AS value, %s)
+					FROM (SELECT %s AS value%s)
 				)",
 				$translated_value,
-				$row_column
+				$row_column === $translated_value ? '' : ', ' . $row_column
 			);
 		}
 

@@ -19044,6 +19044,24 @@ END;
 		}
 	}
 
+	public function testSeededRandSavedNextToUnhexKeepsItsSequence(): void {
+		$this->assertQuery( 'CREATE TABLE s (id INT)' );
+		$this->assertQuery( 'INSERT INTO s (id) VALUES (1), (2), (3)' );
+		$this->assertQuery( 'CREATE TABLE t (id INT, r DOUBLE, b VARBINARY(1))' );
+
+		// The saved numbers must be the same with and without UNHEX().
+		$this->assertQuery( "INSERT INTO t (id, r, b) SELECT 1, RAND(3), 'A' FROM s" );
+		$this->assertQuery( "INSERT INTO t (id, r, b) SELECT 2, RAND(3), UNHEX('41') FROM s" );
+		$expected = $this->assertQuery( 'SELECT r FROM t WHERE id = 1' );
+		$this->assertCount( 3, $expected );
+		$this->assertEquals( $expected, $this->assertQuery( 'SELECT r FROM t WHERE id = 2' ) );
+
+		$this->assertQuery( "UPDATE t SET r = IF(b = X'41', RAND(3), 0) WHERE id = 1" );
+		$this->assertQuery( "UPDATE t SET r = IF(b = UNHEX('41'), RAND(3), 0) WHERE id = 2" );
+		$expected = $this->assertQuery( 'SELECT r FROM t WHERE id = 1' );
+		$this->assertEquals( $expected, $this->assertQuery( 'SELECT r FROM t WHERE id = 2' ) );
+	}
+
 	public function testNumbersSavedNextToUnhexKeepTheirValue(): void {
 		foreach ( array( 'STRICT_TRANS_TABLES', '' ) as $sql_mode ) {
 			$this->assertQuery( "SET SESSION sql_mode = '$sql_mode'" );
