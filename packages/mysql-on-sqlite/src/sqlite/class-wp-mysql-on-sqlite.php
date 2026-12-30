@@ -5609,6 +5609,15 @@ class WP_MySQL_On_SQLite extends PDO {
 						|| WP_MySQL_Lexer::VARBINARY_SYMBOL === $type_token->id;
 				}
 				// CONVERT(expr USING charset) without a cast type.
+				$charset = $current->get_first_child_node( 'charsetName' );
+				if ( null !== $charset ) {
+					$charset_token = $charset->get_first_child_token();
+					if ( null === $charset_token ) {
+						return null;
+					}
+					return WP_MySQL_Lexer::BINARY_SYMBOL === $charset_token->id
+						|| 'binary' === strtolower( $charset_token->get_value() );
+				}
 				$introducer = $current->get_first_child_token( WP_MySQL_Lexer::UNDERSCORE_CHARSET );
 				if ( null === $introducer ) {
 					return null;

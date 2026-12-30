@@ -417,7 +417,9 @@ SELECT SUBSTRING_INDEX(bin_col, 'aa', -2) AS binary_column,
        SUBSTRING_INDEX(CAST(BINARY 'aaaaa' AS CHAR), 'aa', -2) AS cast_back_to_char,
        SUBSTRING_INDEX(CAST(bin_col AS CHAR), 'aa', -2) AS binary_column_cast_to_char,
        SUBSTRING_INDEX(_binary 'aaaaa', 'aa', -2) AS binary_introducer_literal,
-       SUBSTRING_INDEX((BINARY 'aaaaa'), 'aa', -2) AS parenthesized_binary
+       SUBSTRING_INDEX((BINARY 'aaaaa'), 'aa', -2) AS parenthesized_binary,
+       SUBSTRING_INDEX(CONVERT('aaaaa' USING binary), 'aa', -2) AS convert_using_binary,
+       SUBSTRING_INDEX(CONVERT('aaaaa' USING utf8mb4), 'aa', -2) AS convert_using_utf8mb4
 FROM wp_substring_index_probe
 QUERY;
 
@@ -432,6 +434,8 @@ QUERY;
 		$this->assertSame( 'aaa', $actual[0]->binary_column_cast_to_char );
 		$this->assertSame( 'aa', $actual[0]->binary_introducer_literal );
 		$this->assertSame( 'aa', $actual[0]->parenthesized_binary );
+		$this->assertSame( 'aa', $actual[0]->convert_using_binary );
+		$this->assertSame( 'aaa', $actual[0]->convert_using_utf8mb4 );
 	}
 
 	public function testSubstringIndexDomainExtraction() {
