@@ -5508,8 +5508,22 @@ class WP_MySQL_On_SQLite extends PDO {
 				return sprintf( 'STRFTIME(%s, %s)', $format, $date );
 			case 'SUBSTRING_INDEX':
 				$argument_nodes = isset( $nodes[1] ) ? $nodes[1]->get_child_nodes() : array();
-				$args_sql       = implode( ', ', $args );
-				$is_binary      = isset( $argument_nodes[0] ) ? $this->substring_index_arg_is_binary( $argument_nodes[0] ) : null;
+				/*
+				 * Pass integer and decimal literal subjects and delimiters in
+				 * their original text form. As SQLite numbers they would lose
+				 * their scale and, for large integers, their digits.
+				 */
+				foreach ( array( 0, 1 ) as $literal_index ) {
+					if ( ! isset( $argument_nodes[ $literal_index ] ) ) {
+						continue;
+					}
+					$literal = $this->substring_index_numeric_literal( $argument_nodes[ $literal_index ] );
+					if ( null !== $literal ) {
+						$args[ $literal_index ] = $this->quote_sqlite_value( $literal[0] );
+					}
+				}
+				$args_sql  = implode( ', ', $args );
+				$is_binary = isset( $argument_nodes[0] ) ? $this->substring_index_arg_is_binary( $argument_nodes[0] ) : null;
 				if ( true === $is_binary ) {
 					return sprintf( '_helper_substr_index_binary(%s)', $args_sql );
 				}
@@ -5648,6 +5662,71 @@ class WP_MySQL_On_SQLite extends PDO {
 				return 1 === count( $exprs ) ? $this->substring_index_arg_is_binary( $exprs[0] ) : null;
 			default:
 				return null;
+		}
+	}
+
+	/**
+	 * Read an optionally signed integer or decimal literal argument.
+	 *
+	 * Parentheses around the literal are unwound. Exponent-form literals
+	 * are not decimal literals and do not qualify.
+	 *
+	 * @param WP_Parser_Node $node The argument expression to inspect.
+	 * @return array|null Array of the literal text with any leading minus
+	 *                    sign, and whether it is an integer literal. Null
+	 *                    when the argument is not such a literal.
+	 */
+	private function substring_index_numeric_literal( WP_Parser_Node $node ): ?array {
+		$current = $node;
+		$sign    = '';
+		while ( true ) {
+			while ( 'simpleExprBody' !== $current->rule_name ) {
+				$children = $current->get_child_nodes();
+				if ( 1 !== count( $children ) ) {
+					return null;
+				}
+				$current = $children[0];
+			}
+			$children = $current->get_children();
+			$first    = $children[0] ?? null;
+			if ( $first instanceof WP_Parser_Token
+				&& ( WP_MySQL_Lexer::MINUS_OPERATOR === $first->id || WP_MySQL_Lexer::PLUS_OPERATOR === $first->id )
+			) {
+				if ( WP_MySQL_Lexer::MINUS_OPERATOR === $first->id ) {
+					$sign = '-';
+				}
+				$current = $children[1] ?? null;
+				if ( ! $current instanceof WP_Parser_Node ) {
+					return null;
+				}
+				continue;
+			}
+			if ( $first instanceof WP_Parser_Token && WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $first->id ) {
+				$expr_list = $current->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				if ( 1 !== count( $exprs ) ) {
+					return null;
+				}
+				$current = $exprs[0];
+				continue;
+			}
+			if ( ! $first instanceof WP_Parser_Node || 'literal' !== $first->rule_name ) {
+				return null;
+			}
+			$number_node = $first->get_first_child_node( 'numLiteral' );
+			$token       = null !== $number_node ? $number_node->get_first_child_token() : null;
+			if ( null === $token ) {
+				return null;
+			}
+			$is_integer = in_array(
+				$token->id,
+				array( WP_MySQL_Lexer::INT_NUMBER, WP_MySQL_Lexer::LONG_NUMBER, WP_MySQL_Lexer::ULONGLONG_NUMBER ),
+				true
+			);
+			if ( ! $is_integer && WP_MySQL_Lexer::DECIMAL_NUMBER !== $token->id ) {
+				return null;
+			}
+			return array( $sign . str_replace( '_', '', $token->get_value() ), $is_integer );
 		}
 	}
 

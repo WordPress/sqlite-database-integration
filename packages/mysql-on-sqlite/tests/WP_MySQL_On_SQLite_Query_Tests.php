@@ -364,7 +364,12 @@ SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2) AS two_from_left,
        SUBSTRING_INDEX('AaA', 'a', 1) AS case_sensitive_match,
        SUBSTRING_INDEX('aXbXc', 'x', 2) AS case_sensitive_no_match,
        SUBSTRING_INDEX('a.b.c', '.', -5) AS negative_past_last,
-       SUBSTRING_INDEX(BINARY 'a.b.c', '.', -5) AS negative_past_last_binary
+       SUBSTRING_INDEX(BINARY 'a.b.c', '.', -5) AS negative_past_last_binary,
+       SUBSTRING_INDEX(1.20, '.', -1) AS decimal_subject,
+       SUBSTRING_INDEX(123456789012345.0, '.', 1) AS large_decimal_subject,
+       SUBSTRING_INDEX(-1.20, '.', -1) AS signed_decimal_subject,
+       SUBSTRING_INDEX((1.20), '.', -1) AS parenthesized_decimal_subject,
+       SUBSTRING_INDEX('a1.20b1.20c', 1.20, -1) AS decimal_delimiter
 QUERY;
 
 		$this->assertQuery( $query );
@@ -393,6 +398,11 @@ QUERY;
 		$this->assertSame( 'aXbXc', $actual[0]->case_sensitive_no_match );
 		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last );
 		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last_binary );
+		$this->assertSame( '20', $actual[0]->decimal_subject );
+		$this->assertSame( '123456789012345', $actual[0]->large_decimal_subject );
+		$this->assertSame( '20', $actual[0]->signed_decimal_subject );
+		$this->assertSame( '20', $actual[0]->parenthesized_decimal_subject );
+		$this->assertSame( 'c', $actual[0]->decimal_delimiter );
 	}
 
 	public function testSubstringIndexArgumentCount() {
