@@ -1401,6 +1401,16 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 			),
 			$get_column_keys( 't9' )
 		);
+
+		// A table-level index may reference a column defined later in CREATE TABLE.
+		$this->assertQuery( 'CREATE TABLE t10 (a INT, UNIQUE KEY u (b), b INT NOT NULL)' );
+		$this->assertSame(
+			array(
+				'a' => '',
+				'b' => 'PRI',
+			),
+			$get_column_keys( 't10' )
+		);
 	}
 
 	private function assertTableEmpty( $table_name, $empty_var ) {

@@ -579,18 +579,36 @@ class WP_SQLite_Information_Schema_Builder {
 		}
 
 		// 2. Columns, constraints, and indexes in definition order.
-		$table_element_list         = $node->get_first_descendant_node( 'tableElementList' );
-		$column_position            = 1;
-		$has_inline_unique_not_null = false;
-		$table_elements             = null !== $table_element_list
+		$table_element_list          = $node->get_first_descendant_node( 'tableElementList' );
+		$column_position             = 1;
+		$has_inline_unique_not_null  = false;
+		$seen_constraint             = false;
+		$has_column_after_constraint = false;
+		$table_elements              = null !== $table_element_list
 			? $table_element_list->get_descendant_nodes( 'tableElement' )
 			: array();
 		foreach ( $table_elements as $table_element ) {
-			$column_node = $table_element->get_first_child_node( 'columnDefinition' );
-			if ( null !== $column_node ) {
-				$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
+			if ( null !== $table_element->get_first_child_node( 'tableConstraintDef' ) ) {
+				$seen_constraint = true;
+			} elseif ( $seen_constraint && null !== $table_element->get_first_child_node( 'columnDefinition' ) ) {
+				$has_column_after_constraint = true;
+				break;
+			}
+		}
 
-				// Column definition.
+		$column_nullability = array();
+		if ( $has_column_after_constraint ) {
+			/*
+			 * A table-level constraint or index may reference a column declared
+			 * later in CREATE TABLE. Record all columns first so lookups succeed,
+			 * then record inline and table-level indexes in AST definition order.
+			 */
+			foreach ( $table_elements as $table_element ) {
+				$column_node = $table_element->get_first_child_node( 'columnDefinition' );
+				if ( null === $column_node ) {
+					continue;
+				}
+				$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
 				$column_data = $this->extract_column_data(
 					$table_name,
 					$column_name,
@@ -610,12 +628,49 @@ class WP_SQLite_Information_Schema_Builder {
 					throw $e;
 				}
 
+				$column_nullability[ strtolower( $column_name ) ] = 'YES' === $column_data['is_nullable'];
+				$column_position                                 += 1;
+			}
+		}
+
+		foreach ( $table_elements as $table_element ) {
+			$column_node = $table_element->get_first_child_node( 'columnDefinition' );
+			if ( null !== $column_node ) {
+				$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
+
+				if ( $has_column_after_constraint ) {
+					$is_nullable = $column_nullability[ strtolower( $column_name ) ];
+				} else {
+					// Column definition.
+					$column_data = $this->extract_column_data(
+						$table_name,
+						$column_name,
+						$column_node,
+						$column_position
+					);
+
+					try {
+						$this->insert_values(
+							$this->get_table_name( $table_is_temporary, 'columns' ),
+							$column_data
+						);
+					} catch ( PDOException $e ) {
+						if ( '23000' === $e->getCode() ) {
+							throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
+						}
+						throw $e;
+					}
+
+					$is_nullable      = 'YES' === $column_data['is_nullable'];
+					$column_position += 1;
+				}
+
 				// Extract inline column constraints and indexes.
 				$index_data                  = $this->extract_column_statistics_data(
 					$table_name,
 					$column_name,
 					$column_node,
-					'YES' === $column_data['is_nullable']
+					$is_nullable
 				);
 				$constraint_data             = $this->extract_table_constraint_data(
 					$column_node,
@@ -671,7 +726,6 @@ class WP_SQLite_Information_Schema_Builder {
 					);
 				}
 
-				$column_position += 1;
 				continue;
 			}
 
