@@ -922,28 +922,30 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	/**
 	 * Method to dummy out MySQL GET_LOCK() function.
 	 *
-	 * This function is meaningless in SQLite, so we do nothing.
+	 * This function is meaningless in SQLite, so we do nothing and always
+	 * report success. MySQL returns the integer 1 in that case.
 	 *
 	 * @param string  $name    Not used.
 	 * @param integer $timeout Not used.
 	 *
-	 * @return string
+	 * @return int
 	 */
 	public function get_lock( $name, $timeout ) {
-		return '1=1';
+		return 1;
 	}
 
 	/**
 	 * Method to dummy out MySQL RELEASE_LOCK() function.
 	 *
-	 * This function is meaningless in SQLite, so we do nothing.
+	 * This function is meaningless in SQLite, so we do nothing and always
+	 * report success. MySQL returns the integer 1 in that case.
 	 *
 	 * @param string $name Not used.
 	 *
-	 * @return string
+	 * @return int
 	 */
 	public function release_lock( $name ) {
-		return '1=1';
+		return 1;
 	}
 
 	/**
