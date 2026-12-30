@@ -339,6 +339,148 @@ QUERY;
 		$this->assertEquals( 0, count( $actual ) );
 	}
 
+	public function testSubstringIndex() {
+		$query = <<<'QUERY'
+SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2) AS two_from_left,
+       SUBSTRING_INDEX('www.mysql.com', '.', -2) AS two_from_right,
+       SUBSTRING_INDEX('www.mysql.com', '.', 7) AS beyond_last,
+       SUBSTRING_INDEX('nosuchdelim', '.', 3) AS no_match,
+       SUBSTRING_INDEX('a--b--c', '--', -1) AS multi_char,
+       SUBSTRING_INDEX('a.b.c', '.', 1.6) AS fractional_positive,
+       SUBSTRING_INDEX('a.b.c', '.', -1.6) AS fractional_negative,
+       SUBSTRING_INDEX('aaaaa', 'aa', -2) AS overlapping_multibyte,
+       SUBSTRING_INDEX(BINARY 'aaaaa', 'aa', -2) AS overlapping_binary,
+       SUBSTRING_INDEX(NULL, '.', 1) AS null_string,
+       SUBSTRING_INDEX('a.b', NULL, 1) AS null_delimiter,
+       SUBSTRING_INDEX('a.b', '.', NULL) AS null_count,
+       SUBSTRING_INDEX('a.b', '.', 0) AS zero_count,
+       SUBSTRING_INDEX('a.b', '', 1) AS empty_delimiter,
+       SUBSTRING_INDEX('a.b.c', '.', '1.6') AS quoted_positive,
+       SUBSTRING_INDEX('a.b.c', '.', '-1.6') AS quoted_negative,
+       SUBSTRING_INDEX('a.b.c', '.', 18446744073709551616) AS huge_positive,
+       SUBSTRING_INDEX('a.b.c', '.', -18446744073709551616) AS huge_negative,
+       SUBSTRING_INDEX('a.b.c', '.', '18446744073709551616') AS huge_quoted,
+       SUBSTRING_INDEX('www—mysql—com', '—', 2) AS utf8_delimiter,
+       SUBSTRING_INDEX('AaA', 'a', 1) AS case_sensitive_match,
+       SUBSTRING_INDEX('aXbXc', 'x', 2) AS case_sensitive_no_match,
+       SUBSTRING_INDEX('a.b.c', '.', -5) AS negative_past_last,
+       SUBSTRING_INDEX(BINARY 'a.b.c', '.', -5) AS negative_past_last_binary,
+       SUBSTRING_INDEX(1.20, '.', -1) AS decimal_subject,
+       SUBSTRING_INDEX(123456789012345.0, '.', 1) AS large_decimal_subject,
+       SUBSTRING_INDEX(-1.20, '.', -1) AS signed_decimal_subject,
+       SUBSTRING_INDEX((1.20), '.', -1) AS parenthesized_decimal_subject,
+       SUBSTRING_INDEX('a1.20b1.20c', 1.20, -1) AS decimal_delimiter,
+       SUBSTRING_INDEX('a.b.c', '.', 4294967296) AS huge_int_count,
+       SUBSTRING_INDEX(BINARY 'a.b.c', '.', 4294967296) AS huge_int_count_binary,
+       SUBSTRING_INDEX('a.b.c', '.', -4294967296) AS negative_huge_int_count,
+       SUBSTRING_INDEX('a.b.c', '.', 2) AS int_count
+QUERY;
+
+		$this->assertQuery( $query );
+		$actual = $this->last_result;
+		$this->assertEquals( 'www.mysql', $actual[0]->two_from_left );
+		$this->assertEquals( 'mysql.com', $actual[0]->two_from_right );
+		$this->assertEquals( 'www.mysql.com', $actual[0]->beyond_last );
+		$this->assertEquals( 'nosuchdelim', $actual[0]->no_match );
+		$this->assertEquals( 'c', $actual[0]->multi_char );
+		$this->assertSame( 'a.b', $actual[0]->fractional_positive );
+		$this->assertSame( 'b.c', $actual[0]->fractional_negative );
+		$this->assertSame( 'aaa', $actual[0]->overlapping_multibyte );
+		$this->assertSame( 'aa', $actual[0]->overlapping_binary );
+		$this->assertNull( $actual[0]->null_string );
+		$this->assertNull( $actual[0]->null_delimiter );
+		$this->assertNull( $actual[0]->null_count );
+		$this->assertSame( '', $actual[0]->zero_count );
+		$this->assertSame( '', $actual[0]->empty_delimiter );
+		$this->assertSame( 'a', $actual[0]->quoted_positive );
+		$this->assertSame( 'c', $actual[0]->quoted_negative );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_positive );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_negative );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_quoted );
+		$this->assertSame( 'www—mysql', $actual[0]->utf8_delimiter );
+		$this->assertSame( 'A', $actual[0]->case_sensitive_match );
+		$this->assertSame( 'aXbXc', $actual[0]->case_sensitive_no_match );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_past_last_binary );
+		$this->assertSame( '20', $actual[0]->decimal_subject );
+		$this->assertSame( '123456789012345', $actual[0]->large_decimal_subject );
+		$this->assertSame( '20', $actual[0]->signed_decimal_subject );
+		$this->assertSame( '20', $actual[0]->parenthesized_decimal_subject );
+		$this->assertSame( 'c', $actual[0]->decimal_delimiter );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_int_count );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_int_count_binary );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_huge_int_count );
+		$this->assertSame( 'a.b', $actual[0]->int_count );
+	}
+
+	public function testSubstringIndexArgumentCount() {
+		$this->expectException( WP_MySQL_On_SQLite_Exception::class );
+		$this->expectExceptionMessage( 'wrong number of arguments to function SUBSTRING_INDEX()' );
+		$this->assertQuery( "SELECT SUBSTRING_INDEX('a.b', '.', 1, 2)" );
+	}
+
+	public function testSubstringIndexBinaryArguments() {
+		$this->assertQuery(
+			'CREATE TABLE wp_substring_index_probe (id INT PRIMARY KEY, bin_col VARBINARY(10), txt_col VARCHAR(10));'
+		);
+		$this->assertQuery(
+			"INSERT INTO wp_substring_index_probe (id, bin_col, txt_col) VALUES (1, 'aaaaa', 'aaaaa');"
+		);
+		$query = <<<'QUERY'
+SELECT SUBSTRING_INDEX(bin_col, 'aa', -2) AS binary_column,
+       SUBSTRING_INDEX(wp_substring_index_probe.bin_col, 'aa', -2) AS qualified_binary_column,
+       SUBSTRING_INDEX(txt_col, 'aa', -2) AS text_column,
+       SUBSTRING_INDEX(CAST('aaaaa' AS BINARY), 'aa', -2) AS binary_cast_literal,
+       SUBSTRING_INDEX(CAST(txt_col AS BINARY), 'aa', -2) AS binary_cast_column,
+       SUBSTRING_INDEX(CAST(BINARY 'aaaaa' AS CHAR), 'aa', -2) AS cast_back_to_char,
+       SUBSTRING_INDEX(CAST(bin_col AS CHAR), 'aa', -2) AS binary_column_cast_to_char,
+       SUBSTRING_INDEX(_binary 'aaaaa', 'aa', -2) AS binary_introducer_literal,
+       SUBSTRING_INDEX((BINARY 'aaaaa'), 'aa', -2) AS parenthesized_binary,
+       SUBSTRING_INDEX(CONVERT('aaaaa' USING binary), 'aa', -2) AS convert_using_binary,
+       SUBSTRING_INDEX(CONVERT('aaaaa' USING utf8mb4), 'aa', -2) AS convert_using_utf8mb4,
+       SUBSTRING_INDEX(SUBSTRING_INDEX(BINARY 'aaaaa', '.', 1), 'aa', -2) AS nested_binary,
+       SUBSTRING_INDEX(SUBSTRING_INDEX('aaaaa', '.', 1), 'aa', -2) AS nested_text,
+       SUBSTRING_INDEX(SUBSTRING_INDEX(CAST(BINARY 'aaaaa' AS CHAR), '.', 1), 'aa', -2) AS nested_cast_back_to_char,
+       SUBSTRING_INDEX(SUBSTRING_INDEX(bin_col, '.', 1), 'aa', -2) AS nested_binary_column,
+       SUBSTRING_INDEX(SUBSTRING_INDEX(txt_col, '.', 1), 'aa', -2) AS nested_text_column
+FROM wp_substring_index_probe
+QUERY;
+
+		$this->assertQuery( $query );
+		$actual = $this->last_result;
+		$this->assertSame( 'aa', $actual[0]->binary_column );
+		$this->assertSame( 'aa', $actual[0]->qualified_binary_column );
+		$this->assertSame( 'aaa', $actual[0]->text_column );
+		$this->assertSame( 'aa', $actual[0]->binary_cast_literal );
+		$this->assertSame( 'aa', $actual[0]->binary_cast_column );
+		$this->assertSame( 'aaa', $actual[0]->cast_back_to_char );
+		$this->assertSame( 'aaa', $actual[0]->binary_column_cast_to_char );
+		$this->assertSame( 'aa', $actual[0]->binary_introducer_literal );
+		$this->assertSame( 'aa', $actual[0]->parenthesized_binary );
+		$this->assertSame( 'aa', $actual[0]->convert_using_binary );
+		$this->assertSame( 'aaa', $actual[0]->convert_using_utf8mb4 );
+		$this->assertSame( 'aa', $actual[0]->nested_binary );
+		$this->assertSame( 'aaa', $actual[0]->nested_text );
+		$this->assertSame( 'aaa', $actual[0]->nested_cast_back_to_char );
+		$this->assertSame( 'aa', $actual[0]->nested_binary_column );
+		$this->assertSame( 'aaa', $actual[0]->nested_text_column );
+	}
+
+	public function testSubstringIndexDomainExtraction() {
+		$this->assertQuery(
+			"INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('_substring_index_probe', 'https://example.com/a?x=1', 'no');"
+		);
+		$query = <<<'QUERY'
+SELECT DISTINCT SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(option_value, '/', 3), '://', -1), '/', 1) AS domain
+FROM wp_options WHERE option_name = '_substring_index_probe'
+QUERY;
+
+		$this->assertQuery( $query );
+		$actual = $this->last_result;
+		$this->assertEquals( 1, count( $actual ) );
+		$this->assertEquals( 'example.com', $actual[0]->domain );
+	}
+
 	public function testCharLengthComplex() {
 		$query = <<<'QUERY'
 SELECT option_name,

@@ -99,6 +99,25 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		);
 	}
 
+	public function testSubstringIndexNestedCallsDoNotExpand(): void {
+		$expr = "'a.b.c'";
+		for ( $i = 0; $i < 6; $i++ ) {
+			$expr = "SUBSTRING_INDEX($expr, '.', -1)";
+		}
+		$this->driver->query( "SELECT $expr" );
+		$sql = '';
+		foreach ( $this->driver->get_last_sqlite_queries() as $query ) {
+			if ( false !== stripos( $query['sql'], 'substring_index' ) ) {
+				$sql = $query['sql'];
+			}
+		}
+		$this->assertNotSame( '', $sql );
+		// The innermost subject is bound once; its only other appearance is
+		// inside the column alias derived from the whole expression.
+		$this->assertSame( 1, substr_count( $sql, "'a.b.c' AS v" ) );
+		$this->assertLessThan( 2000, strlen( $sql ) );
+	}
+
 	public function testConvert(): void {
 		// CONVERT(expr, type) → CAST(expr AS type)
 		$this->assertQuery(

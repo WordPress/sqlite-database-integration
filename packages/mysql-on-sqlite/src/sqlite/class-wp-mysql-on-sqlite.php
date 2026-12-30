@@ -5506,6 +5506,84 @@ class WP_MySQL_On_SQLite extends PDO {
 					return sprintf( 'CAST(STRFTIME(%s, %s) AS FLOAT)', $format, $date );
 				}
 				return sprintf( 'STRFTIME(%s, %s)', $format, $date );
+			case 'SUBSTRING_INDEX':
+				$argument_nodes = isset( $nodes[1] ) ? $nodes[1]->get_child_nodes() : array();
+				/*
+				 * Pass integer and decimal literal subjects and delimiters in
+				 * their original text form. As SQLite numbers they would lose
+				 * their scale and, for large integers, their digits.
+				 */
+				foreach ( array( 0, 1 ) as $literal_index ) {
+					if ( ! isset( $argument_nodes[ $literal_index ] ) ) {
+						continue;
+					}
+					$literal = $this->substring_index_numeric_literal( $argument_nodes[ $literal_index ] );
+					if ( null !== $literal ) {
+						$args[ $literal_index ] = $this->quote_sqlite_value( $literal[0] );
+					}
+				}
+				/*
+				 * Pass integer literal counts as text. PDO SQLite before
+				 * PHP 8.4 narrows integer callback arguments to 32 bits.
+				 * Decimal counts stay numeric, so they still round.
+				 */
+				if ( isset( $argument_nodes[2], $args[2] ) ) {
+					$literal = $this->substring_index_numeric_literal( $argument_nodes[2] );
+					if ( null !== $literal && $literal[1] ) {
+						$digits = ltrim( $literal[0], '+-' );
+						$limit  = '-' === substr( $literal[0], 0, 1 )
+							? substr( (string) PHP_INT_MIN, 1 )
+							: (string) PHP_INT_MAX;
+						/*
+						 * Only literals that SQLite stores as integers cast
+						 * to their exact digits as text. Larger ones are
+						 * already reals, passed as doubles for the count
+						 * converter to saturate.
+						 */
+						if ( strlen( $digits ) < strlen( $limit )
+							|| ( strlen( $digits ) === strlen( $limit ) && strcmp( $digits, $limit ) <= 0 )
+						) {
+							$args[2] = sprintf( 'CAST(%s AS TEXT)', $args[2] );
+						}
+					}
+				}
+				$args_sql  = implode( ', ', $args );
+				$is_binary = isset( $argument_nodes[0] ) ? $this->substring_index_arg_is_binary( $argument_nodes[0] ) : null;
+				if ( true === $is_binary ) {
+					return sprintf( '_helper_substr_index_binary(%s)', $args_sql );
+				}
+				if ( false === $is_binary || 3 !== count( $args ) ) {
+					return sprintf( '%s(%s)', $name, $args_sql );
+				}
+				/*
+				 * The syntax does not determine the type, such as a BINARY or
+				 * VARBINARY column. Those values are blobs in SQLite, so the
+				 * storage type decides at runtime. Bind the arguments once, so
+				 * that nested calls do not multiply the emitted SQL.
+				 */
+				$innermost = $this->substring_index_innermost_arg( $argument_nodes[0] );
+				if ( $innermost !== $argument_nodes[0] ) {
+					/*
+					 * The value is a nested SUBSTRING_INDEX() result, which is
+					 * text in SQLite either way. Dispatch on the storage type
+					 * of the innermost argument instead, bound alongside.
+					 */
+					return sprintf(
+						"(SELECT CASE WHEN f = 'blob' THEN _helper_substr_index_binary(v, d, c) ELSE %s(v, d, c) END FROM (SELECT %s AS v, %s AS d, %s AS c, typeof(%s) AS f))",
+						$name,
+						$args[0],
+						$args[1],
+						$args[2],
+						$this->translate( $innermost )
+					);
+				}
+				return sprintf(
+					"(SELECT CASE WHEN typeof(v) = 'blob' THEN _helper_substr_index_binary(v, d, c) ELSE %s(v, d, c) END FROM (SELECT %s AS v, %s AS d, %s AS c))",
+					$name,
+					$args[0],
+					$args[1],
+					$args[2]
+				);
 			case 'CHAR_LENGTH':
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
@@ -5542,6 +5620,199 @@ class WP_MySQL_On_SQLite extends PDO {
 				return sprintf( '%s(%s)', $name, implode( ', ', $args ) );
 			default:
 				return $this->translate_sequence( $node->get_children() );
+		}
+	}
+
+	/**
+	 * Determine whether a SUBSTRING_INDEX() first argument is a binary string.
+	 *
+	 * Only the outermost form counts: the BINARY operator and casts to BINARY
+	 * or VARBINARY are binary, while a cast to any other type is not, even
+	 * when the value inside the cast is binary. A parenthesized argument
+	 * takes the determination of the expression inside the parentheses, and
+	 * a nested SUBSTRING_INDEX() call takes the determination of its own
+	 * first argument.
+	 *
+	 * @param WP_Parser_Node $node The first argument expression to inspect.
+	 * @return bool|null True when the outermost form is binary, false when it
+	 *                   is not, and null when the syntax does not determine
+	 *                   it, such as a column reference. The caller decides
+	 *                   the null case from the SQLite storage type.
+	 */
+	private function substring_index_arg_is_binary( WP_Parser_Node $node ): ?bool {
+		$current = $node;
+		while ( 'simpleExprBody' !== $current->rule_name ) {
+			$children = $current->get_child_nodes();
+			if ( 1 !== count( $children ) ) {
+				return null;
+			}
+			$current = $children[0];
+		}
+		$call = $current->get_first_child_node( 'functionCall' );
+		if ( null !== $call ) {
+			/*
+			 * A nested SUBSTRING_INDEX() call takes the classification of its
+			 * own first argument. Its result is text in SQLite either way, so
+			 * the storage type cannot recover the inner classification.
+			 */
+			$name_node  = $call->get_first_child_node( 'pureIdentifier' );
+			$name_token = null !== $name_node ? $name_node->get_first_child_token() : null;
+			if ( null === $name_token || 'SUBSTRING_INDEX' !== strtoupper( trim( $name_token->get_value(), '`' ) ) ) {
+				return null;
+			}
+			$list       = $call->get_first_child_node( 'udfExprList' );
+			$inner_args = null !== $list ? $list->get_child_nodes() : array();
+			return isset( $inner_args[0] ) ? $this->substring_index_arg_is_binary( $inner_args[0] ) : null;
+		}
+		$first_token = $current->get_first_child_token();
+		if ( null === $first_token ) {
+			return null;
+		}
+		switch ( $first_token->id ) {
+			case WP_MySQL_Lexer::BINARY_SYMBOL:
+				return true;
+			case WP_MySQL_Lexer::CAST_SYMBOL:
+			case WP_MySQL_Lexer::CONVERT_SYMBOL:
+				$cast_type = $current->get_first_child_node( 'castType' );
+				if ( null !== $cast_type ) {
+					$type_token = $cast_type->get_first_child_token();
+					if ( null === $type_token ) {
+						return null;
+					}
+					return WP_MySQL_Lexer::BINARY_SYMBOL === $type_token->id
+						|| WP_MySQL_Lexer::VARBINARY_SYMBOL === $type_token->id;
+				}
+				// CONVERT(expr USING charset) without a cast type.
+				$charset = $current->get_first_child_node( 'charsetName' );
+				if ( null !== $charset ) {
+					$charset_token = $charset->get_first_child_token();
+					if ( null === $charset_token ) {
+						return null;
+					}
+					return WP_MySQL_Lexer::BINARY_SYMBOL === $charset_token->id
+						|| 'binary' === strtolower( $charset_token->get_value() );
+				}
+				$introducer = $current->get_first_child_token( WP_MySQL_Lexer::UNDERSCORE_CHARSET );
+				if ( null === $introducer ) {
+					return null;
+				}
+				return '_binary' === strtolower( $introducer->get_value() );
+			case WP_MySQL_Lexer::OPEN_PAR_SYMBOL:
+				$expr_list = $current->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				return 1 === count( $exprs ) ? $this->substring_index_arg_is_binary( $exprs[0] ) : null;
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Find the innermost first argument through nested SUBSTRING_INDEX() calls.
+	 *
+	 * Parentheses around a call are unwound. When the argument is not a
+	 * nested SUBSTRING_INDEX() call, the argument node itself is returned.
+	 *
+	 * @param WP_Parser_Node $node The first argument expression to inspect.
+	 * @return WP_Parser_Node The innermost first argument node.
+	 */
+	private function substring_index_innermost_arg( WP_Parser_Node $node ): WP_Parser_Node {
+		$current = $node;
+		while ( true ) {
+			$body = $current;
+			while ( 'simpleExprBody' !== $body->rule_name ) {
+				$children = $body->get_child_nodes();
+				if ( 1 !== count( $children ) ) {
+					return $current;
+				}
+				$body = $children[0];
+			}
+			$first_token = $body->get_first_child_token();
+			if ( null !== $first_token && WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $first_token->id ) {
+				$expr_list = $body->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				if ( 1 !== count( $exprs ) ) {
+					return $current;
+				}
+				$current = $exprs[0];
+				continue;
+			}
+			$call       = $body->get_first_child_node( 'functionCall' );
+			$name_node  = null !== $call ? $call->get_first_child_node( 'pureIdentifier' ) : null;
+			$name_token = null !== $name_node ? $name_node->get_first_child_token() : null;
+			if ( null === $name_token || 'SUBSTRING_INDEX' !== strtoupper( trim( $name_token->get_value(), '`' ) ) ) {
+				return $current;
+			}
+			$list       = $call->get_first_child_node( 'udfExprList' );
+			$inner_args = null !== $list ? $list->get_child_nodes() : array();
+			if ( ! isset( $inner_args[0] ) ) {
+				return $current;
+			}
+			$current = $inner_args[0];
+		}
+	}
+
+	/**
+	 * Read an optionally signed integer or decimal literal argument.
+	 *
+	 * Parentheses around the literal are unwound. Exponent-form literals
+	 * are not decimal literals and do not qualify.
+	 *
+	 * @param WP_Parser_Node $node The argument expression to inspect.
+	 * @return array|null Array of the literal text with any leading minus
+	 *                    sign, and whether it is an integer literal. Null
+	 *                    when the argument is not such a literal.
+	 */
+	private function substring_index_numeric_literal( WP_Parser_Node $node ): ?array {
+		$current = $node;
+		$sign    = '';
+		while ( true ) {
+			while ( 'simpleExprBody' !== $current->rule_name ) {
+				$children = $current->get_child_nodes();
+				if ( 1 !== count( $children ) ) {
+					return null;
+				}
+				$current = $children[0];
+			}
+			$children = $current->get_children();
+			$first    = $children[0] ?? null;
+			if ( $first instanceof WP_Parser_Token
+				&& ( WP_MySQL_Lexer::MINUS_OPERATOR === $first->id || WP_MySQL_Lexer::PLUS_OPERATOR === $first->id )
+			) {
+				if ( WP_MySQL_Lexer::MINUS_OPERATOR === $first->id ) {
+					$sign = '-';
+				}
+				$current = $children[1] ?? null;
+				if ( ! $current instanceof WP_Parser_Node ) {
+					return null;
+				}
+				continue;
+			}
+			if ( $first instanceof WP_Parser_Token && WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $first->id ) {
+				$expr_list = $current->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				if ( 1 !== count( $exprs ) ) {
+					return null;
+				}
+				$current = $exprs[0];
+				continue;
+			}
+			if ( ! $first instanceof WP_Parser_Node || 'literal' !== $first->rule_name ) {
+				return null;
+			}
+			$number_node = $first->get_first_child_node( 'numLiteral' );
+			$token       = null !== $number_node ? $number_node->get_first_child_token() : null;
+			if ( null === $token ) {
+				return null;
+			}
+			$is_integer = in_array(
+				$token->id,
+				array( WP_MySQL_Lexer::INT_NUMBER, WP_MySQL_Lexer::LONG_NUMBER, WP_MySQL_Lexer::ULONGLONG_NUMBER ),
+				true
+			);
+			if ( ! $is_integer && WP_MySQL_Lexer::DECIMAL_NUMBER !== $token->id ) {
+				return null;
+			}
+			return array( $sign . str_replace( '_', '', $token->get_value() ), $is_integer );
 		}
 	}
 

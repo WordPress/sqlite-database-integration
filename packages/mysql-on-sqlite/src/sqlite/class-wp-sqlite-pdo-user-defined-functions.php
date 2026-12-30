@@ -88,8 +88,10 @@ class WP_SQLite_PDO_User_Defined_Functions {
 		'utc_timestamp'                => 'utc_timestamp',
 		'version'                      => 'version',
 		'reverse'                      => 'reverse',
+		'substring_index'              => 'substring_index',
 
 		// Internal helper functions.
+		'_helper_substr_index_binary'  => 'substring_index_binary',
 		'_helper_like_to_glob_pattern' => '_helper_like_to_glob_pattern',
 		'_helper_binary_to_bit_value'  => '_helper_binary_to_bit_value',
 	);
@@ -102,11 +104,13 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	 * @var array
 	 */
 	private $function_arities = array(
-		'regexp'         => array( 2, 3 ),
-		'regexp_like'    => array( 2, 3 ),
-		'regexp_replace' => array( 3, 4, 5, 6 ),
-		'regexp_substr'  => array( 2, 3, 4, 5 ),
-		'regexp_instr'   => array( 2, 3, 4, 5, 6 ),
+		'regexp'                      => array( 2, 3 ),
+		'regexp_like'                 => array( 2, 3 ),
+		'regexp_replace'              => array( 3, 4, 5, 6 ),
+		'regexp_substr'               => array( 2, 3, 4, 5 ),
+		'regexp_instr'                => array( 2, 3, 4, 5, 6 ),
+		'substring_index'             => array( 3 ),
+		'_helper_substr_index_binary' => array( 3 ),
 	);
 
 	/** @var string[] Compiled PCRE patterns, keyed by byte mode, "\G" variant, match type, and pattern. */
@@ -1158,6 +1162,158 @@ class WP_SQLite_PDO_User_Defined_Functions {
 			return implode( '', array_reverse( $matches[0] ) );
 		}
 		return strrev( $str );
+	}
+
+	/**
+	 * Method to emulate MySQL SUBSTRING_INDEX() function.
+	 *
+	 * Returns the substring of a string before a given number of
+	 * occurrences of a delimiter. A positive count searches from the left
+	 * and a negative count searches from the right. A count of zero, an
+	 * empty delimiter, or fewer delimiters than requested (in the searched
+	 * direction) yields defined fallbacks matching MySQL. Any NULL input
+	 * yields NULL.
+	 *
+	 * @param string|null $str   The string to search.
+	 * @param string|null $delim The delimiter to search for.
+	 * @param mixed       $count How many delimiters to skip; negative counts from the right.
+	 *
+	 * @return string|null The substring, or NULL on NULL input.
+	 */
+	public function substring_index( $str, $delim, $count ) {
+		return $this->substring_index_with_binary_semantics( $str, $delim, $count, false );
+	}
+
+	/**
+	 * Internal callback for SUBSTRING_INDEX() when its first argument is binary.
+	 *
+	 * @param string|null $str   The string to search.
+	 * @param string|null $delim The delimiter to search for.
+	 * @param mixed       $count How many delimiters to skip; negative counts from the right.
+	 *
+	 * @return string|null The substring, or NULL on NULL input.
+	 */
+	public function substring_index_binary( $str, $delim, $count ) {
+		return $this->substring_index_with_binary_semantics( $str, $delim, $count, true );
+	}
+
+	/**
+	 * Find a SUBSTRING_INDEX() result using the selected collation semantics.
+	 *
+	 * @param string|null $str    The string to search.
+	 * @param string|null $delim  The delimiter to search for.
+	 * @param mixed       $count  How many delimiters to skip; negative counts from the right.
+	 * @param bool        $binary Whether the first argument uses binary semantics.
+	 *
+	 * @return string|null The substring, or NULL on NULL input.
+	 */
+	private function substring_index_with_binary_semantics( $str, $delim, $count, bool $binary ): ?string {
+		if ( null === $str || null === $delim || null === $count ) {
+			return null;
+		}
+		$str   = (string) $str;
+		$delim = (string) $delim;
+		$count = $this->substring_index_convert_count( $count );
+		if ( '' === $delim || 0 === $count ) {
+			return '';
+		}
+		$delim_len = strlen( $delim );
+		if ( $count > 0 ) {
+			$offset = 0;
+			for ( $i = 0; $i < $count; $i++ ) {
+				$pos = strpos( $str, $delim, $offset );
+				if ( false === $pos ) {
+					return $str;
+				}
+				$offset = $pos + $delim_len;
+			}
+			return substr( $str, 0, $offset - $delim_len );
+		}
+
+		if ( $binary ) {
+			$length = strlen( $str );
+			$end    = $length;
+			$count  = -$count;
+			for ( $i = 0; $i < $count; $i++ ) {
+				if ( $end < $delim_len ) {
+					return $str;
+				}
+				$offset = $end - $delim_len - $length;
+				$pos    = strrpos( $str, $delim, $offset );
+				if ( false === $pos ) {
+					return $str;
+				}
+				if ( $i === $count - 1 ) {
+					return substr( $str, $pos + $delim_len );
+				}
+				$end = $pos;
+			}
+			return $str;
+		}
+
+		$delimiter_count = 0;
+		$offset          = 0;
+		while ( false !== ( $pos = strpos( $str, $delim, $offset ) ) ) {
+			++$delimiter_count;
+			$offset = $pos + $delim_len;
+		}
+		$count += $delimiter_count + 1;
+		if ( $count <= 0 ) {
+			return $str;
+		}
+
+		$offset = 0;
+		for ( $i = 0; $i < $count; $i++ ) {
+			$pos = strpos( $str, $delim, $offset );
+			if ( false === $pos ) {
+				return $str;
+			}
+			$offset = $pos + $delim_len;
+		}
+		return substr( $str, $offset );
+	}
+
+	/**
+	 * Convert a SUBSTRING_INDEX() count argument to an integer the way MySQL does.
+	 *
+	 * A string is read as its leading integer part, so '1.6' is 1. A number is
+	 * rounded. Either way, a value outside the integer range saturates at
+	 * PHP_INT_MAX or its negation instead of overflowing to an arbitrary value.
+	 * Saturating at PHP_INT_MAX rather than PHP_INT_MIN keeps the negation in
+	 * the binary branch in integer range.
+	 *
+	 * @param mixed $count The count argument.
+	 * @return int The converted count.
+	 */
+	private function substring_index_convert_count( $count ): int {
+		if ( is_int( $count ) ) {
+			return $count;
+		}
+		if ( ! is_string( $count ) ) {
+			$count = (float) $count;
+			if ( $count >= (float) PHP_INT_MAX ) {
+				return PHP_INT_MAX;
+			}
+			if ( $count <= - (float) PHP_INT_MAX ) {
+				return -PHP_INT_MAX;
+			}
+			return (int) round( $count );
+		}
+		if ( 1 !== preg_match( '/\A\s*([+-]?)(\d+)/', $count, $matches ) ) {
+			return 0;
+		}
+		$digits = ltrim( $matches[2], '0' );
+		if ( '' === $digits ) {
+			return 0;
+		}
+		$limit = (string) PHP_INT_MAX;
+		if ( strlen( $digits ) > strlen( $limit )
+			|| ( strlen( $digits ) === strlen( $limit ) && strcmp( $digits, $limit ) > 0 )
+		) {
+			return '-' === $matches[1] ? -PHP_INT_MAX : PHP_INT_MAX;
+		}
+		$value = (int) $digits;
+		return '-' === $matches[1] ? -$value : $value;
 	}
 
 	/**
