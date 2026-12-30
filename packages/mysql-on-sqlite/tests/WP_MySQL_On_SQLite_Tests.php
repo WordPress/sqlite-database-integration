@@ -19266,4 +19266,48 @@ END;
 			'MySQL query not supported. Cause: GROUP_CONCAT() with DISTINCT and several expressions'
 		);
 	}
+
+	/**
+	 * @dataProvider getLogFunctionData
+	 */
+	public function testLogFunction( string $expression, ?float $expected ): void {
+		$result = $this->assertQuery( "SELECT $expression AS result" );
+
+		if ( null === $expected ) {
+			$this->assertNull( $result[0]->result );
+		} else {
+			$this->assertEqualsWithDelta( $expected, (float) $result[0]->result, 1e-12 );
+		}
+	}
+
+	public function getLogFunctionData(): array {
+		return array(
+			// The natural logarithm.
+			array( 'LOG(1)', 0.0 ),
+			array( 'LOG(8)', log( 8 ) ),
+
+			// The first of two arguments is the base.
+			array( 'LOG(2, 8)', 3.0 ),
+			array( 'LOG(10, 100)', 2.0 ),
+			array( 'LOG(10, 1)', 0.0 ),
+			array( 'LOG(0.5, 8)', -3.0 ),
+			array( "LOG('2', '8')", 3.0 ),
+
+			// Values outside of the function domain.
+			array( 'LOG(0)', null ),
+			array( 'LOG(-1)', null ),
+			array( 'LOG(2, 0)', null ),
+			array( 'LOG(2, -8)', null ),
+			array( 'LOG(1, 10)', null ),
+			array( 'LOG(1, 1)', null ),
+			array( 'LOG(0, 10)', null ),
+			array( 'LOG(-2, 8)', null ),
+			array( "LOG('abc')", null ),
+
+			// NULL arguments.
+			array( 'LOG(NULL)', null ),
+			array( 'LOG(NULL, 8)', null ),
+			array( 'LOG(2, NULL)', null ),
+		);
+	}
 }

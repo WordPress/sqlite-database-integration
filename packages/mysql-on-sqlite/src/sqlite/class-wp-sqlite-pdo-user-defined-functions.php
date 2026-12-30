@@ -866,31 +866,41 @@ class WP_SQLite_PDO_User_Defined_Functions {
 	 * <code>
 	 * LOG(X)
 	 * </code>
-	 * Used with two arguments, it returns the natural logarithm of X base B.
+	 * Used with two arguments, it returns the logarithm of X base B.
 	 * <code>
 	 * LOG(B, X)
 	 * </code>
 	 * In this case, it returns the value of log(X) / log(B).
 	 *
-	 * Used without an argument, it returns false. This returned value will be
-	 * rewritten to 0, because SQLite doesn't understand true/false value.
+	 * It returns NULL when an argument is NULL, when X is not positive, or when
+	 * B is not positive or equals 1. It also returns NULL for any other number
+	 * of arguments.
 	 *
 	 * @return double|null
 	 */
 	public function log() {
-		$num_args = func_num_args();
+		$args     = func_get_args();
+		$num_args = count( $args );
+		if ( $num_args < 1 || $num_args > 2 || in_array( null, $args, true ) ) {
+			return null;
+		}
+
+		// X is the last argument in both LOG(X) and LOG(B, X).
+		$x = (float) $args[ $num_args - 1 ];
+		if ( $x <= 0 ) {
+			return null;
+		}
+
 		if ( 1 === $num_args ) {
-			$arg1 = func_get_arg( 0 );
-
-			return log( $arg1 );
+			return log( $x );
 		}
-		if ( 2 === $num_args ) {
-			$arg1 = func_get_arg( 0 );
-			$arg2 = func_get_arg( 1 );
 
-			return log( $arg1 ) / log( $arg2 );
+		$base = (float) $args[0];
+		if ( $base <= 0 || 1.0 === $base ) {
+			return null;
 		}
-		return null;
+
+		return log( $x ) / log( $base );
 	}
 
 	/**
