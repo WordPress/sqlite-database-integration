@@ -2789,8 +2789,18 @@ class WP_MySQL_On_SQLite extends PDO {
 		// With JOINs, we need to use the JOIN expressions in the WHERE clause.
 		$join_exprs = array_filter( array_column( $table_alias_map, 'join_expr' ) );
 		if ( count( $join_exprs ) > 0 ) {
-			$where_clause .= $where_clause ? ' AND ' : ' WHERE ';
-			$where_clause .= implode( ' AND ', $join_exprs );
+			$grouped_join_exprs = array_map(
+				static function ( string $expr ): string {
+					return '( ' . $expr . ' )';
+				},
+				$join_exprs
+			);
+			$where_expr         = $where_clause ? preg_replace( '/^\s*WHERE\s+/i', '', $where_clause ) : '';
+			$where_clause       = 'WHERE ';
+			if ( '' !== $where_expr ) {
+				$where_clause .= '( ' . $where_expr . ' ) AND ';
+			}
+			$where_clause .= implode( ' AND ', $grouped_join_exprs );
 		}
 
 		// Compose the UPDATE query.

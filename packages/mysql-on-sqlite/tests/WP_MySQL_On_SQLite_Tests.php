@@ -19296,4 +19296,20 @@ END;
 		$result = $this->assertQuery( 'SELECT 1 && 0 AS result' );
 		$this->assertSame( '0', $result[0]->result );
 	}
+
+	public function testUpdateJoinGroupsOrPredicates(): void {
+		$this->assertQuery( 'CREATE TABLE a (id INT, x INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT, alt_id INT)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (2, 1)' );
+
+		$this->assertQuery( 'UPDATE a JOIN b ON a.id = b.id SET a.x = 9 WHERE a.x = 1 || a.x = 2' );
+		$rows = $this->assertQuery( 'SELECT id, x FROM a ORDER BY id' );
+		$this->assertSame( array( '1', '9', '3' ), array_column( $rows, 'x' ) );
+
+		$this->assertQuery( 'UPDATE a SET x = 2 WHERE id = 2' );
+		$this->assertQuery( 'UPDATE a JOIN b ON a.id = b.id || a.id = b.alt_id SET a.x = 7 WHERE a.x = 2' );
+		$rows = $this->assertQuery( 'SELECT id, x FROM a ORDER BY id' );
+		$this->assertSame( array( '1', '7', '3' ), array_column( $rows, 'x' ) );
+	}
 }
