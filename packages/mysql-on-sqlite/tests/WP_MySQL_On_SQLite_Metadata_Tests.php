@@ -1364,6 +1364,23 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 			),
 			$get_column_keys( 't6' )
 		);
+
+		// Modifying a UNIQUE column to NULL makes it ineligible even when STATISTICS.NULLABLE is stale.
+		$this->assertQuery( 'CREATE TABLE t7 (a INT NOT NULL UNIQUE, b INT)' );
+		$this->assertQuery( 'ALTER TABLE t7 MODIFY a INT NULL' );
+		$this->assertQuery( 'INSERT INTO t7 VALUES (NULL, 1)' );
+		$this->assertQuery( 'ALTER TABLE t7 ADD KEY k (b)' );
+		$this->assertSame(
+			array(
+				'a' => 'UNI',
+				'b' => 'MUL',
+			),
+			$get_column_keys( 't7' )
+		);
+		$nullable = $this->assertQuery(
+			"SELECT is_nullable FROM information_schema.columns WHERE table_name = 't7' AND column_name = 'a'"
+		);
+		$this->assertSame( 'YES', $nullable[0]->IS_NULLABLE );
 	}
 
 	private function assertTableEmpty( $table_name, $empty_var ) {

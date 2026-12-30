@@ -2189,10 +2189,15 @@ class WP_SQLite_Information_Schema_Builder {
 	 */
 	private function get_primary_index_name( bool $table_is_temporary, string $table_name ): string {
 		$statistics_table_name = $this->get_table_name( $table_is_temporary, 'statistics' );
+		$columns_table_name    = $this->get_table_name( $table_is_temporary, 'columns' );
 		return (string) $this->connection->query(
 			'
 				SELECT s.index_name
 				FROM ' . $this->connection->quote_identifier( $statistics_table_name ) . ' AS s
+				LEFT JOIN ' . $this->connection->quote_identifier( $columns_table_name ) . ' AS c
+					ON c.table_schema = s.table_schema
+					AND c.table_name = s.table_name
+					AND c.column_name = s.column_name
 				WHERE s.table_schema = ?
 				AND s.table_name = ?
 				AND s.non_unique = 0
@@ -2200,7 +2205,7 @@ class WP_SQLite_Information_Schema_Builder {
 				HAVING SUM(
 					CASE
 						WHEN s.index_name = \'PRIMARY\' THEN 0
-						WHEN s.column_name IS NULL OR s.nullable = \'YES\' THEN 1
+						WHEN s.column_name IS NULL OR COALESCE( c.is_nullable, s.nullable ) = \'YES\' THEN 1
 						ELSE 0
 					END
 				) = 0
