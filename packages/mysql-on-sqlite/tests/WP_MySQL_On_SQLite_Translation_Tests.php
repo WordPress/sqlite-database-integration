@@ -167,7 +167,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// "BINARY expr" wrapping a parenthesized expression
 		$this->assertQuery(
-			"SELECT ( `a` || `b` ) COLLATE BINARY = 'x' AS `BINARY (a || b) = 'x'` FROM `t`",
+			"SELECT ( `a` OR `b` ) COLLATE BINARY = 'x' AS `BINARY (a || b) = 'x'` FROM `t`",
 			"SELECT BINARY (a || b) = 'x' FROM t"
 		);
 
@@ -404,13 +404,13 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// UPDATE with JOIN.
 		$this->assertQuery(
-			'UPDATE `t1` SET `id` = 1 FROM `t2` WHERE `t1`.`c` = 2 AND `t1`.`c` = `t2`.`c`',
+			'UPDATE `t1` SET `id` = 1 FROM `t2` WHERE ( `t1`.`c` = 2 ) AND ( `t1`.`c` = `t2`.`c` )',
 			'UPDATE t1 JOIN t2 ON t1.c = t2.c SET t1.id = 1 WHERE t1.c = 2'
 		);
 
 		// UPDATE with JOIN using a derived table.
 		$this->assertQuery(
-			'UPDATE `t1` SET `id` = 1 FROM ( SELECT * FROM `t2` ) AS `t2` WHERE `t1`.`c` = 2 AND `t1`.`c` = `t2`.`c`',
+			'UPDATE `t1` SET `id` = 1 FROM ( SELECT * FROM `t2` ) AS `t2` WHERE ( `t1`.`c` = 2 ) AND ( `t1`.`c` = `t2`.`c` )',
 			'UPDATE t1 JOIN ( SELECT * FROM t2 ) AS t2 ON t1.c = t2.c SET t1.id = 1 WHERE t1.c = 2'
 		);
 	}
@@ -464,7 +464,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 			array_column( $this->driver->get_last_sqlite_queries(), 'sql' )
 		);
 		$this->assertContains(
-			"UPDATE `Actions` AS `t1` SET `claim_id` = 99 FROM ( SELECT `action_id` FROM `actions` WHERE `claim_id` = 0 AND `status` = 'pending' ORDER BY `action_id` ASC LIMIT 1 ) AS `t2` WHERE `t1`.`action_id` = `t2`.`action_id`",
+			"UPDATE `Actions` AS `t1` SET `claim_id` = 99 FROM ( SELECT `action_id` FROM `actions` WHERE `claim_id` = 0 AND `status` = 'pending' ORDER BY `action_id` ASC LIMIT 1 ) AS `t2` WHERE ( `t1`.`action_id` = `t2`.`action_id` )",
 			$queries
 		);
 		$this->assertSame(
@@ -1874,7 +1874,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 	public function testConcatFunction(): void {
 		$this->assertQuery(
-			"SELECT ('a' || 'b' || 'c') AS `CONCAT(\"a\", \"b\", \"c\")`",
+			"SELECT (('a') || ('b') || ('c')) AS `CONCAT(\"a\", \"b\", \"c\")`",
 			'SELECT CONCAT("a", "b", "c")'
 		);
 	}
@@ -2017,13 +2017,13 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id ORDER BY name"
 		);
 
 		// When the ORDER BY item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT `t1`.`name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY ( `name` || 'test' )",
+			"SELECT `t1`.`name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY ( `name` OR 'test' )",
 			"SELECT t1.name FROM t1 JOIN t2 ON t2.id = t1.id ORDER BY (name || 'test')"
 		);
 
@@ -2145,13 +2145,13 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id GROUP BY name"
 		);
 
 		// When the GROUP BY item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT `t1`.`name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY ( `name` || 'test' )",
+			"SELECT `t1`.`name` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY ( `name` OR 'test' )",
 			"SELECT t1.name FROM t1 JOIN t2 ON t2.id = t1.id GROUP BY (name || 'test')"
 		);
 
@@ -2248,7 +2248,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id HAVING name"
 		);
 
@@ -2308,6 +2308,24 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 		$this->assertQuery(
 			'SELECT `t1`.`name` FROM `t1` INTERSECT SELECT `t2`.`name` FROM `t2` GROUP BY 1 HAVING `t2`.`name`',
 			'SELECT t1.name FROM t1 INTERSECT SELECT t2.name FROM t2 HAVING name'
+		);
+	}
+
+	public function testLogicalOperatorSymbols(): void {
+		$this->assertQuery(
+			'SELECT `c` FROM `t` WHERE `a` = 1 AND `b` = 2',
+			'SELECT c FROM t WHERE a = 1 && b = 2'
+		);
+
+		$this->assertQuery(
+			'SELECT `c` FROM `t` WHERE `a` = 1 OR `b` = 2',
+			'SELECT c FROM t WHERE a = 1 || b = 2'
+		);
+
+		// "&&" binds tighter than "||", as in MySQL.
+		$this->assertQuery(
+			'SELECT `c` FROM `t` WHERE `a` = 1 OR `b` = 2 AND `c` = 3',
+			'SELECT c FROM t WHERE a = 1 || b = 2 && c = 3'
 		);
 	}
 

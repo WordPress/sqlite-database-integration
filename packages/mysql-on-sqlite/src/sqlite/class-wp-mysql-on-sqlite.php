@@ -2789,8 +2789,18 @@ class WP_MySQL_On_SQLite extends PDO {
 		// With JOINs, we need to use the JOIN expressions in the WHERE clause.
 		$join_exprs = array_filter( array_column( $table_alias_map, 'join_expr' ) );
 		if ( count( $join_exprs ) > 0 ) {
-			$where_clause .= $where_clause ? ' AND ' : ' WHERE ';
-			$where_clause .= implode( ' AND ', $join_exprs );
+			$grouped_join_exprs = array_map(
+				static function ( string $expr ): string {
+					return '( ' . $expr . ' )';
+				},
+				$join_exprs
+			);
+			$where_expr         = $where_clause ? preg_replace( '/^\s*WHERE\s+/i', '', $where_clause ) : '';
+			$where_clause       = 'WHERE ';
+			if ( '' !== $where_expr ) {
+				$where_clause .= '( ' . $where_expr . ' ) AND ';
+			}
+			$where_clause .= implode( ' AND ', $grouped_join_exprs );
 		}
 
 		// Compose the UPDATE query.
@@ -3559,7 +3569,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		$where = $node->get_first_child_node( 'whereClause' );
 		if ( null !== $where ) {
 			$value     = $this->translate( $where->get_first_child_node( 'expr' ) );
-			$condition = sprintf( 'AND %s', $value );
+			$condition = sprintf( 'AND ( %s )', $value );
 		} else {
 			$condition = '';
 		}
@@ -4658,6 +4668,16 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * statement translation and then removed from the output here.
 				 */
 				return null;
+			case WP_MySQL_Lexer::LOGICAL_AND_OPERATOR:
+				// MySQL's "&&" is a synonym for AND.
+				return 'AND';
+			case WP_MySQL_Lexer::LOGICAL_OR_OPERATOR:
+				/*
+				 * MySQL's "||" is a synonym for OR unless PIPES_AS_CONCAT is
+				 * active. In that mode, the lexer emits CONCAT_PIPES_SYMBOL
+				 * instead, whose SQLite translation is the same "||".
+				 */
+				return 'OR';
 			default:
 				return $token->get_value();
 		}
@@ -5510,7 +5530,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
 			case 'CONCAT':
-				return '(' . implode( ' || ', $args ) . ')';
+				$grouped_args = array_map(
+					function ( $arg ) {
+						return '(' . $arg . ')';
+					},
+					$args
+				);
+				return '(' . implode( ' || ', $grouped_args ) . ')';
 			case 'FOUND_ROWS':
 				$found_rows = $this->found_rows;
 				if ( is_int( $found_rows ) ) {
@@ -6312,7 +6338,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$value = $this->translate(
 				$where_clause->get_first_child_node( 'expr' )
 			);
-			return sprintf( 'AND %s', $value );
+			return sprintf( 'AND ( %s )', $value );
 		}
 
 		return '';

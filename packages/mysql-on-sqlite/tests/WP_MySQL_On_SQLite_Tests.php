@@ -19093,7 +19093,7 @@ END;
 			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' YEAR') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' YEAR') END",
 			$result[2]['dflt_value']
 		);
-		$this->assertSame( "('a' || 'b')", $result[3]['dflt_value'] );
+		$this->assertSame( "(('a') || ('b'))", $result[3]['dflt_value'] );
 	}
 
 	public function testReverseFunction(): void {
@@ -19265,5 +19265,76 @@ END;
 			'SELECT GROUP_CONCAT(DISTINCT x, x) AS result FROM t',
 			'MySQL query not supported. Cause: GROUP_CONCAT() with DISTINCT and several expressions'
 		);
+	}
+
+	public function testLogicalOperatorSymbols(): void {
+		$this->assertQuery( 'CREATE TABLE t (id INT, name VARCHAR(20))' );
+		$this->assertQuery( "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')" );
+
+		$result = $this->assertQuery( 'SELECT id FROM t WHERE id = 1 || id = 2 ORDER BY id' );
+		$this->assertSame( array( '1', '2' ), array_column( $result, 'id' ) );
+
+		$result = $this->assertQuery( "SELECT id FROM t WHERE id = 1 && name = 'a'" );
+		$this->assertSame( array( '1' ), array_column( $result, 'id' ) );
+
+		// "&&" binds tighter than "||", as in MySQL.
+		$result = $this->assertQuery( "SELECT id FROM t WHERE id = 3 || id = 1 && name = 'a' ORDER BY id" );
+		$this->assertSame( array( '1', '3' ), array_column( $result, 'id' ) );
+
+		// "||" is OR, not string concatenation.
+		$result = $this->assertQuery( "SELECT 'a' || 'b' AS result" );
+		$this->assertSame( '0', $result[0]->result );
+	}
+
+	public function testLogicalOperatorSymbolsWithPipesAsConcat(): void {
+		$this->assertQuery( "SET sql_mode = 'PIPES_AS_CONCAT'" );
+
+		// With PIPES_AS_CONCAT, "||" concatenates, while "&&" is still AND.
+		$result = $this->assertQuery( "SELECT ('a' || 'b') AS result" );
+		$this->assertSame( 'ab', $result[0]->result );
+
+		$result = $this->assertQuery( 'SELECT 1 && 0 AS result' );
+		$this->assertSame( '0', $result[0]->result );
+	}
+
+	public function testUpdateJoinGroupsOrPredicates(): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped(
+				sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version )
+			);
+			return;
+		}
+
+		$this->assertQuery( 'CREATE TABLE a (id INT, x INT)' );
+		$this->assertQuery( 'CREATE TABLE b (id INT, alt_id INT)' );
+		$this->assertQuery( 'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)' );
+		$this->assertQuery( 'INSERT INTO b VALUES (2, 1)' );
+
+		$this->assertQuery( 'UPDATE a JOIN b ON a.id = b.id SET a.x = 9 WHERE a.x = 1 || a.x = 2' );
+		$rows = $this->assertQuery( 'SELECT id, x FROM a ORDER BY id' );
+		$this->assertSame( array( '1', '9', '3' ), array_column( $rows, 'x' ) );
+
+		$this->assertQuery( 'UPDATE a SET x = 2 WHERE id = 2' );
+		$this->assertQuery( 'UPDATE a JOIN b ON a.id = b.id || a.id = b.alt_id SET a.x = 7 WHERE a.x = 2' );
+		$rows = $this->assertQuery( 'SELECT id, x FROM a ORDER BY id' );
+		$this->assertSame( array( '1', '7', '3' ), array_column( $rows, 'x' ) );
+	}
+
+	public function testShowFiltersAndConcatGroupLogicalOperators(): void {
+		$this->assertQuery( 'CREATE TABLE show_a (x INT, KEY idx_a (x))' );
+		$this->assertQuery( 'CREATE TABLE show_b (y INT, KEY idx_b (y))' );
+
+		$columns = $this->assertQuery( "SHOW COLUMNS FROM show_a WHERE Field = 'x' || Field = 'y'" );
+		$this->assertSame( array( 'x' ), array_column( $columns, 'Field' ) );
+
+		$indexes = $this->assertQuery( "SHOW INDEX FROM show_a WHERE Key_name = 'idx_a' || Key_name = 'idx_b'" );
+		$this->assertSame( array( 'idx_a' ), array_column( $indexes, 'Key_name' ) );
+
+		$result = $this->assertQuery( 'SELECT CONCAT(1 && 1, 2) AS result' );
+		$this->assertSame( '12', $result[0]->result );
+
+		$result = $this->assertQuery( 'SELECT CONCAT(0 || 1, 2) AS result' );
+		$this->assertSame( '12', $result[0]->result );
 	}
 }
