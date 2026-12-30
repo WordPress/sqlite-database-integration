@@ -608,27 +608,14 @@ class WP_SQLite_Information_Schema_Builder {
 				if ( null === $column_node ) {
 					continue;
 				}
-				$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
-				$column_data = $this->extract_column_data(
+				$column_name                                      = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
+				$column_nullability[ strtolower( $column_name ) ] = $this->record_create_table_column(
+					$table_is_temporary,
 					$table_name,
 					$column_name,
 					$column_node,
 					$column_position
 				);
-
-				try {
-					$this->insert_values(
-						$this->get_table_name( $table_is_temporary, 'columns' ),
-						$column_data
-					);
-				} catch ( PDOException $e ) {
-					if ( '23000' === $e->getCode() ) {
-						throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
-					}
-					throw $e;
-				}
-
-				$column_nullability[ strtolower( $column_name ) ] = 'YES' === $column_data['is_nullable'];
 				$column_position                                 += 1;
 			}
 		}
@@ -641,27 +628,13 @@ class WP_SQLite_Information_Schema_Builder {
 				if ( $has_column_after_constraint ) {
 					$is_nullable = $column_nullability[ strtolower( $column_name ) ];
 				} else {
-					// Column definition.
-					$column_data = $this->extract_column_data(
+					$is_nullable      = $this->record_create_table_column(
+						$table_is_temporary,
 						$table_name,
 						$column_name,
 						$column_node,
 						$column_position
 					);
-
-					try {
-						$this->insert_values(
-							$this->get_table_name( $table_is_temporary, 'columns' ),
-							$column_data
-						);
-					} catch ( PDOException $e ) {
-						if ( '23000' === $e->getCode() ) {
-							throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
-						}
-						throw $e;
-					}
-
-					$is_nullable      = 'YES' === $column_data['is_nullable'];
 					$column_position += 1;
 				}
 
@@ -743,6 +716,45 @@ class WP_SQLite_Information_Schema_Builder {
 		if ( $has_inline_unique_not_null ) {
 			$this->sync_column_key_info( $table_is_temporary, $table_name );
 		}
+	}
+
+	/**
+	 * Record a column definition from a CREATE TABLE statement.
+	 *
+	 * @param bool           $table_is_temporary Whether the table is temporary.
+	 * @param string         $table_name         The table name.
+	 * @param string         $column_name        The column name.
+	 * @param WP_Parser_Node $column_node        The "columnDefinition" AST node.
+	 * @param int            $column_position    The column ordinal position.
+	 * @return bool                              Whether the column is nullable.
+	 */
+	private function record_create_table_column(
+		bool $table_is_temporary,
+		string $table_name,
+		string $column_name,
+		WP_Parser_Node $column_node,
+		int $column_position
+	): bool {
+		$column_data = $this->extract_column_data(
+			$table_name,
+			$column_name,
+			$column_node,
+			$column_position
+		);
+
+		try {
+			$this->insert_values(
+				$this->get_table_name( $table_is_temporary, 'columns' ),
+				$column_data
+			);
+		} catch ( PDOException $e ) {
+			if ( '23000' === $e->getCode() ) {
+				throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
+			}
+			throw $e;
+		}
+
+		return 'YES' === $column_data['is_nullable'];
 	}
 
 	/**
