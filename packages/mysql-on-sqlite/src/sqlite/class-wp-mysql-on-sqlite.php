@@ -7717,7 +7717,8 @@ class WP_MySQL_On_SQLite extends PDO {
 				'INTEGER' === $type
 				&& 'PRI' === $column['COLUMN_KEY']
 				&& ! str_contains( $column['EXTRA'], 'auto_increment' )
-				&& count( $grouped_constraints['PRIMARY'] ) === 1
+				&& isset( $grouped_constraints['PRIMARY'] )
+				&& 1 === count( $grouped_constraints['PRIMARY'] )
 			) {
 				$type = 'INT';
 			}

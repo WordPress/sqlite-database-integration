@@ -1285,6 +1285,134 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 		);
 	}
 
+	public function testShowColumnsImplicitPrimaryKeyFromUniqueNotNullIndex(): void {
+		$get_column_keys = function ( string $table_name ): array {
+			$columns = $this->assertQuery(
+				"SELECT column_name, column_key FROM information_schema.columns WHERE table_name = '$table_name' ORDER BY ordinal_position"
+			);
+			$keys    = array();
+			foreach ( $columns as $column ) {
+				$keys[ $column->COLUMN_NAME ] = $column->COLUMN_KEY;
+			}
+			return $keys;
+		};
+
+		// A UNIQUE NOT NULL index acts as the primary key when there is no PRIMARY KEY.
+		$this->assertQuery( 'CREATE TABLE t1 (code VARCHAR(20) NOT NULL, label VARCHAR(20), UNIQUE KEY code (code))' );
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			$get_column_keys( 't1' )
+		);
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			array_column( $this->assertQuery( 'SHOW COLUMNS FROM t1' ), 'Key', 'Field' )
+		);
+
+		// An inline UNIQUE NOT NULL column also becomes the primary key.
+		$this->assertQuery( 'CREATE TABLE t2 (code INT NOT NULL UNIQUE, label INT)' );
+		$this->assertSame(
+			array(
+				'code'  => 'PRI',
+				'label' => '',
+			),
+			$get_column_keys( 't2' )
+		);
+
+		// All columns of a composite UNIQUE NOT NULL index become PRI.
+		$this->assertQuery( 'CREATE TABLE t3 (a INT NOT NULL, b INT NOT NULL, c INT, UNIQUE KEY u (a, b))' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'PRI',
+				'c' => '',
+			),
+			$get_column_keys( 't3' )
+		);
+
+		// The first UNIQUE NOT NULL index in definition order wins.
+		$this->assertQuery( 'CREATE TABLE t4 (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY zz (a), UNIQUE KEY aa (b))' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'UNI',
+			),
+			$get_column_keys( 't4' )
+		);
+
+		// A nullable UNIQUE index is not eligible, but a later NOT NULL one is.
+		$this->assertQuery( 'CREATE TABLE t5 (a INT UNIQUE, b INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'a' => 'UNI',
+				'b' => 'PRI',
+			),
+			$get_column_keys( 't5' )
+		);
+
+		// An explicit PRIMARY KEY takes precedence and other unique indexes stay UNI.
+		$this->assertQuery( 'CREATE TABLE t6 (id INT PRIMARY KEY, code INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'id'   => 'PRI',
+				'code' => 'UNI',
+			),
+			$get_column_keys( 't6' )
+		);
+
+		// Modifying a UNIQUE column to NULL makes it ineligible even when STATISTICS.NULLABLE is stale.
+		$this->assertQuery( 'CREATE TABLE t7 (a INT NOT NULL UNIQUE, b INT)' );
+		$this->assertQuery( 'ALTER TABLE t7 MODIFY a INT NULL' );
+		$this->assertQuery( 'INSERT INTO t7 VALUES (NULL, 1)' );
+		$this->assertQuery( 'ALTER TABLE t7 ADD KEY k (b)' );
+		$this->assertSame(
+			array(
+				'a' => 'UNI',
+				'b' => 'MUL',
+			),
+			$get_column_keys( 't7' )
+		);
+		$nullable = $this->assertQuery(
+			"SELECT is_nullable FROM information_schema.columns WHERE table_name = 't7' AND column_name = 'a'"
+		);
+		$this->assertSame( 'YES', $nullable[0]->IS_NULLABLE );
+
+		// A SERIAL column implies a UNIQUE NOT NULL index and keeps PRI ahead of later unique indexes.
+		$this->assertQuery( 'CREATE TABLE t8 (id SERIAL, code INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'id'   => 'PRI',
+				'code' => 'UNI',
+			),
+			$get_column_keys( 't8' )
+		);
+
+		// Mixed table-level and inline indexes preserve CREATE TABLE definition order.
+		$this->assertQuery( 'CREATE TABLE t9 (a INT NOT NULL, UNIQUE KEY first_key (a), b INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'UNI',
+			),
+			$get_column_keys( 't9' )
+		);
+
+		// A table-level index may reference a column defined later in CREATE TABLE.
+		$this->assertQuery( 'CREATE TABLE t10 (a INT, UNIQUE KEY u (b), b INT NOT NULL)' );
+		$this->assertSame(
+			array(
+				'a' => '',
+				'b' => 'PRI',
+			),
+			$get_column_keys( 't10' )
+		);
+	}
+
 	private function assertTableEmpty( $table_name, $empty_var ) {
 
 		$this->assertQuery(
