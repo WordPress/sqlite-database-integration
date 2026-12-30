@@ -5522,6 +5522,31 @@ class WP_MySQL_On_SQLite extends PDO {
 						$args[ $literal_index ] = $this->quote_sqlite_value( $literal[0] );
 					}
 				}
+				/*
+				 * Pass integer literal counts as text. PDO SQLite before
+				 * PHP 8.4 narrows integer callback arguments to 32 bits.
+				 * Decimal counts stay numeric, so they still round.
+				 */
+				if ( isset( $argument_nodes[2], $args[2] ) ) {
+					$literal = $this->substring_index_numeric_literal( $argument_nodes[2] );
+					if ( null !== $literal && $literal[1] ) {
+						$digits = ltrim( $literal[0], '+-' );
+						$limit  = '-' === substr( $literal[0], 0, 1 )
+							? substr( (string) PHP_INT_MIN, 1 )
+							: (string) PHP_INT_MAX;
+						/*
+						 * Only literals that SQLite stores as integers cast
+						 * to their exact digits as text. Larger ones are
+						 * already reals, passed as doubles for the count
+						 * converter to saturate.
+						 */
+						if ( strlen( $digits ) < strlen( $limit )
+							|| ( strlen( $digits ) === strlen( $limit ) && strcmp( $digits, $limit ) <= 0 )
+						) {
+							$args[2] = sprintf( 'CAST(%s AS TEXT)', $args[2] );
+						}
+					}
+				}
 				$args_sql  = implode( ', ', $args );
 				$is_binary = isset( $argument_nodes[0] ) ? $this->substring_index_arg_is_binary( $argument_nodes[0] ) : null;
 				if ( true === $is_binary ) {

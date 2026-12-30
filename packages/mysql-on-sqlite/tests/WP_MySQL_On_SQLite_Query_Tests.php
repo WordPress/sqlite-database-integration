@@ -369,7 +369,11 @@ SELECT SUBSTRING_INDEX('www.mysql.com', '.', 2) AS two_from_left,
        SUBSTRING_INDEX(123456789012345.0, '.', 1) AS large_decimal_subject,
        SUBSTRING_INDEX(-1.20, '.', -1) AS signed_decimal_subject,
        SUBSTRING_INDEX((1.20), '.', -1) AS parenthesized_decimal_subject,
-       SUBSTRING_INDEX('a1.20b1.20c', 1.20, -1) AS decimal_delimiter
+       SUBSTRING_INDEX('a1.20b1.20c', 1.20, -1) AS decimal_delimiter,
+       SUBSTRING_INDEX('a.b.c', '.', 4294967296) AS huge_int_count,
+       SUBSTRING_INDEX(BINARY 'a.b.c', '.', 4294967296) AS huge_int_count_binary,
+       SUBSTRING_INDEX('a.b.c', '.', -4294967296) AS negative_huge_int_count,
+       SUBSTRING_INDEX('a.b.c', '.', 2) AS int_count
 QUERY;
 
 		$this->assertQuery( $query );
@@ -403,6 +407,10 @@ QUERY;
 		$this->assertSame( '20', $actual[0]->signed_decimal_subject );
 		$this->assertSame( '20', $actual[0]->parenthesized_decimal_subject );
 		$this->assertSame( 'c', $actual[0]->decimal_delimiter );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_int_count );
+		$this->assertSame( 'a.b.c', $actual[0]->huge_int_count_binary );
+		$this->assertSame( 'a.b.c', $actual[0]->negative_huge_int_count );
+		$this->assertSame( 'a.b', $actual[0]->int_count );
 	}
 
 	public function testSubstringIndexArgumentCount() {
