@@ -5561,6 +5561,22 @@ class WP_MySQL_On_SQLite extends PDO {
 				 * storage type decides at runtime. Bind the arguments once, so
 				 * that nested calls do not multiply the emitted SQL.
 				 */
+				$innermost = $this->substring_index_innermost_arg( $argument_nodes[0] );
+				if ( $innermost !== $argument_nodes[0] ) {
+					/*
+					 * The value is a nested SUBSTRING_INDEX() result, which is
+					 * text in SQLite either way. Dispatch on the storage type
+					 * of the innermost argument instead, bound alongside.
+					 */
+					return sprintf(
+						"(SELECT CASE WHEN f = 'blob' THEN _helper_substr_index_binary(v, d, c) ELSE %s(v, d, c) END FROM (SELECT %s AS v, %s AS d, %s AS c, typeof(%s) AS f))",
+						$name,
+						$args[0],
+						$args[1],
+						$args[2],
+						$this->translate( $innermost )
+					);
+				}
 				return sprintf(
 					"(SELECT CASE WHEN typeof(v) = 'blob' THEN _helper_substr_index_binary(v, d, c) ELSE %s(v, d, c) END FROM (SELECT %s AS v, %s AS d, %s AS c))",
 					$name,
@@ -5687,6 +5703,51 @@ class WP_MySQL_On_SQLite extends PDO {
 				return 1 === count( $exprs ) ? $this->substring_index_arg_is_binary( $exprs[0] ) : null;
 			default:
 				return null;
+		}
+	}
+
+	/**
+	 * Find the innermost first argument through nested SUBSTRING_INDEX() calls.
+	 *
+	 * Parentheses around a call are unwound. When the argument is not a
+	 * nested SUBSTRING_INDEX() call, the argument node itself is returned.
+	 *
+	 * @param WP_Parser_Node $node The first argument expression to inspect.
+	 * @return WP_Parser_Node The innermost first argument node.
+	 */
+	private function substring_index_innermost_arg( WP_Parser_Node $node ): WP_Parser_Node {
+		$current = $node;
+		while ( true ) {
+			$body = $current;
+			while ( 'simpleExprBody' !== $body->rule_name ) {
+				$children = $body->get_child_nodes();
+				if ( 1 !== count( $children ) ) {
+					return $current;
+				}
+				$body = $children[0];
+			}
+			$first_token = $body->get_first_child_token();
+			if ( null !== $first_token && WP_MySQL_Lexer::OPEN_PAR_SYMBOL === $first_token->id ) {
+				$expr_list = $body->get_first_child_node( 'exprList' );
+				$exprs     = null !== $expr_list ? $expr_list->get_child_nodes( 'expr' ) : array();
+				if ( 1 !== count( $exprs ) ) {
+					return $current;
+				}
+				$current = $exprs[0];
+				continue;
+			}
+			$call       = $body->get_first_child_node( 'functionCall' );
+			$name_node  = null !== $call ? $call->get_first_child_node( 'pureIdentifier' ) : null;
+			$name_token = null !== $name_node ? $name_node->get_first_child_token() : null;
+			if ( null === $name_token || 'SUBSTRING_INDEX' !== strtoupper( trim( $name_token->get_value(), '`' ) ) ) {
+				return $current;
+			}
+			$list       = $call->get_first_child_node( 'udfExprList' );
+			$inner_args = null !== $list ? $list->get_child_nodes() : array();
+			if ( ! isset( $inner_args[0] ) ) {
+				return $current;
+			}
+			$current = $inner_args[0];
 		}
 	}
 
