@@ -5513,20 +5513,21 @@ class WP_MySQL_On_SQLite extends PDO {
 				if ( true === $is_binary ) {
 					return sprintf( '_helper_substr_index_binary(%s)', $args_sql );
 				}
-				if ( false === $is_binary || ! isset( $args[0] ) ) {
+				if ( false === $is_binary || 3 !== count( $args ) ) {
 					return sprintf( '%s(%s)', $name, $args_sql );
 				}
 				/*
 				 * The syntax does not determine the type, such as a BINARY or
 				 * VARBINARY column. Those values are blobs in SQLite, so the
-				 * storage type decides at runtime.
+				 * storage type decides at runtime. Bind the arguments once, so
+				 * that nested calls do not multiply the emitted SQL.
 				 */
 				return sprintf(
-					"CASE WHEN typeof(%s) = 'blob' THEN _helper_substr_index_binary(%s) ELSE %s(%s) END",
-					$args[0],
-					$args_sql,
+					"(SELECT CASE WHEN typeof(v) = 'blob' THEN _helper_substr_index_binary(v, d, c) ELSE %s(v, d, c) END FROM (SELECT %s AS v, %s AS d, %s AS c))",
 					$name,
-					$args_sql
+					$args[0],
+					$args[1],
+					$args[2]
 				);
 			case 'CHAR_LENGTH':
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
