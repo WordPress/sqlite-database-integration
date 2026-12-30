@@ -3569,7 +3569,7 @@ class WP_MySQL_On_SQLite extends PDO {
 		$where = $node->get_first_child_node( 'whereClause' );
 		if ( null !== $where ) {
 			$value     = $this->translate( $where->get_first_child_node( 'expr' ) );
-			$condition = sprintf( 'AND %s', $value );
+			$condition = sprintf( 'AND ( %s )', $value );
 		} else {
 			$condition = '';
 		}
@@ -5530,7 +5530,13 @@ class WP_MySQL_On_SQLite extends PDO {
 				// @TODO LENGTH and CHAR_LENGTH aren't always the same in MySQL for utf8 characters.
 				return 'LENGTH(' . $args[0] . ')';
 			case 'CONCAT':
-				return '(' . implode( ' || ', $args ) . ')';
+				$grouped_args = array_map(
+					function ( $arg ) {
+						return '(' . $arg . ')';
+					},
+					$args
+				);
+				return '(' . implode( ' || ', $grouped_args ) . ')';
 			case 'FOUND_ROWS':
 				$found_rows = $this->found_rows;
 				if ( is_int( $found_rows ) ) {
@@ -6332,7 +6338,7 @@ class WP_MySQL_On_SQLite extends PDO {
 			$value = $this->translate(
 				$where_clause->get_first_child_node( 'expr' )
 			);
-			return sprintf( 'AND %s', $value );
+			return sprintf( 'AND ( %s )', $value );
 		}
 
 		return '';

@@ -1874,7 +1874,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 	public function testConcatFunction(): void {
 		$this->assertQuery(
-			"SELECT ('a' || 'b' || 'c') AS `CONCAT(\"a\", \"b\", \"c\")`",
+			"SELECT (('a') || ('b') || ('c')) AS `CONCAT(\"a\", \"b\", \"c\")`",
 			'SELECT CONCAT("a", "b", "c")'
 		);
 	}
@@ -2017,7 +2017,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` ORDER BY `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id ORDER BY name"
 		);
 
@@ -2145,7 +2145,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id GROUP BY name"
 		);
 
@@ -2248,7 +2248,7 @@ class WP_MySQL_On_SQLite_Translation_Tests extends TestCase {
 
 		// When the SELECT item is nested in a complex expression, the column is not disambiguated (like in MySQL).
 		$this->assertQuery(
-			"SELECT (`t1`.`name` || 'test') AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `name`",
+			"SELECT ((`t1`.`name`) || ('test')) AS `CONCAT(t1.name, 'test')` FROM `t1` JOIN `t2` ON `t2`.`id` = `t1`.`id` GROUP BY 1 HAVING `name`",
 			"SELECT CONCAT(t1.name, 'test') FROM t1 JOIN t2 ON t2.id = t1.id HAVING name"
 		);
 

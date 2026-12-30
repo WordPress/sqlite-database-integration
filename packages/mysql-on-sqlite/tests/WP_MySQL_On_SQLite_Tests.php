@@ -19093,7 +19093,7 @@ END;
 			"CASE WHEN LENGTH(CURRENT_TIMESTAMP) = 10 THEN DATE(CURRENT_TIMESTAMP, (1) || ' YEAR') ELSE DATETIME(CURRENT_TIMESTAMP, (1) || ' YEAR') END",
 			$result[2]['dflt_value']
 		);
-		$this->assertSame( "('a' || 'b')", $result[3]['dflt_value'] );
+		$this->assertSame( "(('a') || ('b'))", $result[3]['dflt_value'] );
 	}
 
 	public function testReverseFunction(): void {
@@ -19298,6 +19298,14 @@ END;
 	}
 
 	public function testUpdateJoinGroupsOrPredicates(): void {
+		$sqlite_version = $this->engine->get_sqlite_version();
+		if ( version_compare( $sqlite_version, '3.33.0', '<' ) ) {
+			$this->markTestSkipped(
+				sprintf( "SQLite version %s doesn't support UPDATE with FROM clause.", $sqlite_version )
+			);
+			return;
+		}
+
 		$this->assertQuery( 'CREATE TABLE a (id INT, x INT)' );
 		$this->assertQuery( 'CREATE TABLE b (id INT, alt_id INT)' );
 		$this->assertQuery( 'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)' );
@@ -19311,5 +19319,22 @@ END;
 		$this->assertQuery( 'UPDATE a JOIN b ON a.id = b.id || a.id = b.alt_id SET a.x = 7 WHERE a.x = 2' );
 		$rows = $this->assertQuery( 'SELECT id, x FROM a ORDER BY id' );
 		$this->assertSame( array( '1', '7', '3' ), array_column( $rows, 'x' ) );
+	}
+
+	public function testShowFiltersAndConcatGroupLogicalOperators(): void {
+		$this->assertQuery( 'CREATE TABLE show_a (x INT, KEY idx_a (x))' );
+		$this->assertQuery( 'CREATE TABLE show_b (y INT, KEY idx_b (y))' );
+
+		$columns = $this->assertQuery( "SHOW COLUMNS FROM show_a WHERE Field = 'x' || Field = 'y'" );
+		$this->assertSame( array( 'x' ), array_column( $columns, 'Field' ) );
+
+		$indexes = $this->assertQuery( "SHOW INDEX FROM show_a WHERE Key_name = 'idx_a' || Key_name = 'idx_b'" );
+		$this->assertSame( array( 'idx_a' ), array_column( $indexes, 'Key_name' ) );
+
+		$result = $this->assertQuery( 'SELECT CONCAT(1 && 1, 2) AS result' );
+		$this->assertSame( '12', $result[0]->result );
+
+		$result = $this->assertQuery( 'SELECT CONCAT(0 || 1, 2) AS result' );
+		$this->assertSame( '12', $result[0]->result );
 	}
 }
