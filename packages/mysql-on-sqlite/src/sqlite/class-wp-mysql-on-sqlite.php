@@ -5573,7 +5573,9 @@ class WP_MySQL_On_SQLite extends PDO {
 	 * Only the outermost form counts: the BINARY operator and casts to BINARY
 	 * or VARBINARY are binary, while a cast to any other type is not, even
 	 * when the value inside the cast is binary. A parenthesized argument
-	 * takes the determination of the expression inside the parentheses.
+	 * takes the determination of the expression inside the parentheses, and
+	 * a nested SUBSTRING_INDEX() call takes the determination of its own
+	 * first argument.
 	 *
 	 * @param WP_Parser_Node $node The first argument expression to inspect.
 	 * @return bool|null True when the outermost form is binary, false when it
@@ -5589,6 +5591,22 @@ class WP_MySQL_On_SQLite extends PDO {
 				return null;
 			}
 			$current = $children[0];
+		}
+		$call = $current->get_first_child_node( 'functionCall' );
+		if ( null !== $call ) {
+			/*
+			 * A nested SUBSTRING_INDEX() call takes the classification of its
+			 * own first argument. Its result is text in SQLite either way, so
+			 * the storage type cannot recover the inner classification.
+			 */
+			$name_node  = $call->get_first_child_node( 'pureIdentifier' );
+			$name_token = null !== $name_node ? $name_node->get_first_child_token() : null;
+			if ( null === $name_token || 'SUBSTRING_INDEX' !== strtoupper( trim( $name_token->get_value(), '`' ) ) ) {
+				return null;
+			}
+			$list       = $call->get_first_child_node( 'udfExprList' );
+			$inner_args = null !== $list ? $list->get_child_nodes() : array();
+			return isset( $inner_args[0] ) ? $this->substring_index_arg_is_binary( $inner_args[0] ) : null;
 		}
 		$first_token = $current->get_first_child_token();
 		if ( null === $first_token ) {
