@@ -19276,6 +19276,7 @@ END;
 		if ( null === $expected ) {
 			$this->assertNull( $result[0]->result );
 		} else {
+			$this->assertNotNull( $result[0]->result );
 			$this->assertEqualsWithDelta( $expected, (float) $result[0]->result, 1e-12 );
 		}
 	}
