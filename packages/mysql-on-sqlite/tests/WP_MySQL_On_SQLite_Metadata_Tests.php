@@ -1381,6 +1381,26 @@ class WP_MySQL_On_SQLite_Metadata_Tests extends TestCase {
 			"SELECT is_nullable FROM information_schema.columns WHERE table_name = 't7' AND column_name = 'a'"
 		);
 		$this->assertSame( 'YES', $nullable[0]->IS_NULLABLE );
+
+		// A SERIAL column implies a UNIQUE NOT NULL index and keeps PRI ahead of later unique indexes.
+		$this->assertQuery( 'CREATE TABLE t8 (id SERIAL, code INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'id'   => 'PRI',
+				'code' => 'UNI',
+			),
+			$get_column_keys( 't8' )
+		);
+
+		// Mixed table-level and inline indexes preserve CREATE TABLE definition order.
+		$this->assertQuery( 'CREATE TABLE t9 (a INT NOT NULL, UNIQUE KEY first_key (a), b INT NOT NULL UNIQUE)' );
+		$this->assertSame(
+			array(
+				'a' => 'PRI',
+				'b' => 'UNI',
+			),
+			$get_column_keys( 't9' )
+		);
 	}
 
 	private function assertTableEmpty( $table_name, $empty_var ) {

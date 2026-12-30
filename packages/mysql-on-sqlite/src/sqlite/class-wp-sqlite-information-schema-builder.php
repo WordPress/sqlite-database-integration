@@ -578,99 +578,107 @@ class WP_SQLite_Information_Schema_Builder {
 			}
 		}
 
-		// 2. Columns.
+		// 2. Columns, constraints, and indexes in definition order.
+		$table_element_list         = $node->get_first_descendant_node( 'tableElementList' );
 		$column_position            = 1;
 		$has_inline_unique_not_null = false;
-		foreach ( $node->get_descendant_nodes( 'columnDefinition' ) as $column_node ) {
-			$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
+		$table_elements             = null !== $table_element_list
+			? $table_element_list->get_descendant_nodes( 'tableElement' )
+			: array();
+		foreach ( $table_elements as $table_element ) {
+			$column_node = $table_element->get_first_child_node( 'columnDefinition' );
+			if ( null !== $column_node ) {
+				$column_name = $this->get_value( $column_node->get_first_child_node( 'fieldIdentifier' ) );
 
-			// Column definition.
-			$column_data = $this->extract_column_data(
-				$table_name,
-				$column_name,
-				$column_node,
-				$column_position
-			);
-
-			try {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'columns' ),
-					$column_data
+				// Column definition.
+				$column_data = $this->extract_column_data(
+					$table_name,
+					$column_name,
+					$column_node,
+					$column_position
 				);
-			} catch ( PDOException $e ) {
-				if ( '23000' === $e->getCode() ) {
-					throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
+
+				try {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'columns' ),
+						$column_data
+					);
+				} catch ( PDOException $e ) {
+					if ( '23000' === $e->getCode() ) {
+						throw WP_SQLite_Information_Schema_Exception::duplicate_column_name( $column_name );
+					}
+					throw $e;
 				}
-				throw $e;
-			}
 
-			// Extract inline column constraints and indexes.
-			$index_data                  = $this->extract_column_statistics_data(
-				$table_name,
-				$column_name,
-				$column_node,
-				'YES' === $column_data['is_nullable']
-			);
-			$constraint_data             = $this->extract_table_constraint_data(
-				$column_node,
-				$table_name,
-				$index_data['index_name'] ?? null
-			);
-			$referential_constraint_data = $this->extract_referential_constraint_data(
-				$column_node,
-				$table_name
-			);
-			$key_column_usage_data       = $this->extract_key_column_usage_data(
-				$column_node,
-				$table_name,
-				$index_data['index_name'] ?? null
-			);
-			$check_constraint_data       = $this->extract_check_constraint_data(
-				$column_node,
-				$table_name
-			);
-
-			// Save inline column constraints and indexes.
-			if ( null !== $index_data ) {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'statistics' ),
-					$index_data
+				// Extract inline column constraints and indexes.
+				$index_data                  = $this->extract_column_statistics_data(
+					$table_name,
+					$column_name,
+					$column_node,
+					'YES' === $column_data['is_nullable']
 				);
-				if ( 'PRIMARY' !== $index_data['index_name'] && '' === $index_data['nullable'] ) {
-					$has_inline_unique_not_null = true;
+				$constraint_data             = $this->extract_table_constraint_data(
+					$column_node,
+					$table_name,
+					$index_data['index_name'] ?? null
+				);
+				$referential_constraint_data = $this->extract_referential_constraint_data(
+					$column_node,
+					$table_name
+				);
+				$key_column_usage_data       = $this->extract_key_column_usage_data(
+					$column_node,
+					$table_name,
+					$index_data['index_name'] ?? null
+				);
+				$check_constraint_data       = $this->extract_check_constraint_data(
+					$column_node,
+					$table_name
+				);
+
+				// Save inline column constraints and indexes.
+				if ( null !== $index_data ) {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'statistics' ),
+						$index_data
+					);
+					if ( 'PRIMARY' !== $index_data['index_name'] && '' === $index_data['nullable'] ) {
+						$has_inline_unique_not_null = true;
+					}
 				}
-			}
-			if ( null !== $constraint_data ) {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'table_constraints' ),
-					$constraint_data
-				);
-			}
-			if ( null !== $referential_constraint_data ) {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'referential_constraints' ),
-					$referential_constraint_data
-				);
-			}
-			foreach ( $key_column_usage_data as $key_column_usage_item ) {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'key_column_usage' ),
-					$key_column_usage_item
-				);
-			}
-			if ( null !== $check_constraint_data ) {
-				$this->insert_values(
-					$this->get_table_name( $table_is_temporary, 'check_constraints' ),
-					$check_constraint_data
-				);
+				if ( null !== $constraint_data ) {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'table_constraints' ),
+						$constraint_data
+					);
+				}
+				if ( null !== $referential_constraint_data ) {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'referential_constraints' ),
+						$referential_constraint_data
+					);
+				}
+				foreach ( $key_column_usage_data as $key_column_usage_item ) {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'key_column_usage' ),
+						$key_column_usage_item
+					);
+				}
+				if ( null !== $check_constraint_data ) {
+					$this->insert_values(
+						$this->get_table_name( $table_is_temporary, 'check_constraints' ),
+						$check_constraint_data
+					);
+				}
+
+				$column_position += 1;
+				continue;
 			}
 
-			$column_position += 1;
-		}
-
-		// 3. Constraints and indexes.
-		foreach ( $node->get_descendant_nodes( 'tableConstraintDef' ) as $constraint_node ) {
-			$this->record_add_constraint_or_index( $table_is_temporary, $table_name, $constraint_node );
+			$constraint_node = $table_element->get_first_child_node( 'tableConstraintDef' );
+			if ( null !== $constraint_node ) {
+				$this->record_add_constraint_or_index( $table_is_temporary, $table_name, $constraint_node );
+			}
 		}
 
 		/**
@@ -1754,9 +1762,11 @@ class WP_SQLite_Information_Schema_Builder {
 		WP_Parser_Node $node,
 		bool $nullable
 	): ?array {
-		// Handle inline PRIMARY KEY and UNIQUE constraints.
+		// Handle inline PRIMARY KEY, SERIAL (implied UNIQUE NOT NULL), and UNIQUE constraints.
 		$has_inline_primary_key = null !== $node->get_first_descendant_token( WP_MySQL_Lexer::KEY_SYMBOL );
-		$has_inline_unique_key  = null !== $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL );
+		$data_type              = $node->get_first_descendant_node( 'dataType' );
+		$is_serial              = null !== $data_type && null !== $data_type->get_first_descendant_token( WP_MySQL_Lexer::SERIAL_SYMBOL );
+		$has_inline_unique_key  = $is_serial || null !== $node->get_first_descendant_token( WP_MySQL_Lexer::UNIQUE_SYMBOL );
 		if ( $has_inline_primary_key || $has_inline_unique_key ) {
 			$index_name = $has_inline_primary_key ? 'PRIMARY' : $column_name;
 			return array(
