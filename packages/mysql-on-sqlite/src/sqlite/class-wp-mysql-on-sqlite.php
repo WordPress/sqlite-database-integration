@@ -5266,10 +5266,6 @@ class WP_MySQL_On_SQLite extends PDO {
 		}
 
 		/*
-		 * @TODO: Implement the ESCAPE '...' clause.
-		 */
-
-		/*
 		 * @TODO: Implement more correct LIKE behavior.
 		 *
 		 * While SQLite supports the LIKE operator, it seems to differ from the
@@ -5283,7 +5279,17 @@ class WP_MySQL_On_SQLite extends PDO {
 		 * We'll probably need to overload the like() function:
 		 *   https://www.sqlite.org/lang_corefunc.html#like
 		 */
-		$statement = $this->translate_sequence( $node->get_children() );
+		$children = $node->get_children();
+		if ( $node->has_child_token( WP_MySQL_Lexer::ESCAPE_SYMBOL ) ) {
+			// In MySQL, an empty string means there is no escape character.
+			// SQLite only accepts a single character, but has none by default.
+			if ( "''" === $this->translate( end( $children ) ) ) {
+				$children = array_slice( $children, 0, -2 );
+			}
+			return $this->translate_sequence( $children );
+		}
+
+		$statement = $this->translate_sequence( $children );
 		if ( $this->is_sql_mode_active( 'NO_BACKSLASH_ESCAPES' ) ) {
 			return $statement;
 		}
