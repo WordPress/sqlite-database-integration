@@ -13948,8 +13948,8 @@ END;
 			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
 		);
 		$this->assertQueryError(
-			'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT, q INT, CONSTRAINT f1 FOREIGN KEY (p) REFERENCES gp (id), CONSTRAINT f1 FOREIGN KEY (q) REFERENCES gp (id))',
-			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
+			'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT, q INT, CONSTRAINT f2 FOREIGN KEY (p) REFERENCES gp (id), CONSTRAINT f2 FOREIGN KEY (q) REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f2'"
 		);
 		$this->assertCount(
 			1,
