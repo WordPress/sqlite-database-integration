@@ -628,6 +628,12 @@ class WP_SQLite_Information_Schema_Builder {
 				$column_node,
 				$table_name
 			);
+			if ( null !== $referential_constraint_data ) {
+				$this->assert_foreign_key_constraint_name_available(
+					$table_is_temporary,
+					$referential_constraint_data['constraint_name']
+				);
+			}
 
 			// Save inline column constraints and indexes.
 			if ( null !== $index_data ) {
@@ -1468,6 +1474,13 @@ class WP_SQLite_Information_Schema_Builder {
 		$referential_constraint_data = $this->extract_referential_constraint_data( $node, $table_name );
 		$key_column_usage_data       = $this->extract_key_column_usage_data( $node, $table_name, $index_name );
 		$check_constraint_data       = $this->extract_check_constraint_data( $node, $table_name );
+
+		if ( null !== $referential_constraint_data ) {
+			$this->assert_foreign_key_constraint_name_available(
+				$table_is_temporary,
+				$referential_constraint_data['constraint_name']
+			);
+		}
 
 		// Save constraint data.
 		if ( null !== $constraint_data ) {
@@ -3510,6 +3523,33 @@ class WP_SQLite_Information_Schema_Builder {
 			$last_no_space = $no_space || WP_MySQL_Lexer::AT_AT_SIGN_SYMBOL === $token->id;
 		}
 		return $value;
+	}
+
+	/**
+	 * Check that a foreign key constraint name is not used in the database.
+	 *
+	 * MySQL requires foreign key constraint names to be unique per schema.
+	 *
+	 * @param  bool   $table_is_temporary Whether the table is temporary.
+	 * @param  string $constraint_name    The foreign key constraint name.
+	 * @throws WP_SQLite_Information_Schema_Exception When the name is already used.
+	 */
+	private function assert_foreign_key_constraint_name_available(
+		bool $table_is_temporary,
+		string $constraint_name
+	): void {
+		$table_name = $this->get_table_name( $table_is_temporary, 'referential_constraints' );
+		$exists     = $this->connection->query(
+			sprintf(
+				'SELECT 1 FROM %s WHERE constraint_schema = ? AND constraint_name = ?',
+				$this->connection->quote_identifier( $table_name )
+			),
+			array( self::SAVED_DATABASE_NAME, $constraint_name )
+		)->fetchColumn();
+
+		if ( false !== $exists ) {
+			throw WP_SQLite_Information_Schema_Exception::duplicate_foreign_key_name( $constraint_name );
+		}
 	}
 
 	/**

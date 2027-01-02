@@ -8670,6 +8670,17 @@ class WP_MySQL_On_SQLite extends PDO {
 					null,
 					array( '42000', 1061, $driver_message )
 				);
+			case WP_SQLite_Information_Schema_Exception::TYPE_DUPLICATE_FOREIGN_KEY_NAME:
+				$driver_message = sprintf(
+					"Duplicate foreign key constraint name '%s'",
+					$e->get_data()['constraint_name']
+				);
+				return $this->new_driver_exception(
+					'SQLSTATE[HY000]: General error: 1826 ' . $driver_message,
+					'HY000',
+					null,
+					array( 'HY000', 1826, $driver_message )
+				);
 			case WP_SQLite_Information_Schema_Exception::TYPE_KEY_COLUMN_NOT_FOUND:
 				$driver_message = sprintf( "Key column '%s' doesn't exist in table", $e->get_data()['column_name'] );
 				return $this->new_driver_exception(

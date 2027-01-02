@@ -14,6 +14,7 @@ class WP_SQLite_Information_Schema_Exception extends Exception {
 	const TYPE_DUPLICATE_COLUMN_NAME          = 'duplicate-column-name';
 	const TYPE_COLUMN_NOT_FOUND               = 'column-not-found';
 	const TYPE_DUPLICATE_KEY_NAME             = 'duplicate-key-name';
+	const TYPE_DUPLICATE_FOREIGN_KEY_NAME     = 'duplicate-foreign-key-name';
 	const TYPE_KEY_COLUMN_NOT_FOUND           = 'key-column-not-found';
 	const TYPE_CONSTRAINT_DOES_NOT_EXIST      = 'constraint-does-not-exist';
 	const TYPE_MULTIPLE_CONSTRAINTS_WITH_NAME = 'multiple-constraints-with-name';
@@ -129,6 +130,20 @@ class WP_SQLite_Information_Schema_Exception extends Exception {
 			self::TYPE_DUPLICATE_KEY_NAME,
 			sprintf( "Key '%s' already exists.", $key_name ),
 			array( 'key_name' => $key_name )
+		);
+	}
+
+	/**
+	 * Create a duplicate foreign key constraint name exception.
+	 *
+	 * @param  string $constraint_name The name of the affected foreign key constraint.
+	 * @return self                    The exception instance.
+	 */
+	public static function duplicate_foreign_key_name( string $constraint_name ): WP_SQLite_Information_Schema_Exception {
+		return new self(
+			self::TYPE_DUPLICATE_FOREIGN_KEY_NAME,
+			sprintf( "Duplicate foreign key constraint name '%s'", $constraint_name ),
+			array( 'constraint_name' => $constraint_name )
 		);
 	}
 
