@@ -13839,6 +13839,152 @@ END;
 		$this->assertEquals( array( (object) array( 'id' => '0' ) ), $result );
 	}
 
+	public function testForeignKeyDuplicateNameAlterTable(): void {
+		$this->assertQuery( 'CREATE TABLE gp (id INT NOT NULL PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT NOT NULL PRIMARY KEY, c INT, CONSTRAINT f1 FOREIGN KEY (c) REFERENCES gp (id))' );
+		$this->assertQuery( 'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT)' );
+		$this->assertQuery( 'INSERT INTO t (id, p) VALUES (1, 2)' );
+
+		$exception = $this->assertQueryError(
+			'ALTER TABLE t ADD CONSTRAINT f1 FOREIGN KEY (p) REFERENCES gp (id)',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
+		);
+		$this->assertSame( 'HY000', $exception->getCode() );
+
+		// The table is unchanged.
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't'" )
+		);
+		$result = $this->assertQuery( 'SELECT id, p FROM t' );
+		$this->assertEquals(
+			array(
+				(object) array(
+					'id' => '1',
+					'p'  => '2',
+				),
+			),
+			$result
+		);
+	}
+
+	public function testForeignKeyDuplicateNameCreateTable(): void {
+		$this->assertQuery( 'CREATE TABLE gp (id INT NOT NULL PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT NOT NULL PRIMARY KEY, c INT, CONSTRAINT f1 FOREIGN KEY (c) REFERENCES gp (id))' );
+
+		$exception = $this->assertQueryError(
+			'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT, CONSTRAINT f1 FOREIGN KEY (p) REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
+		);
+		$this->assertSame( 'HY000', $exception->getCode() );
+
+		// The table was not created.
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.tables WHERE table_name = 't'" )
+		);
+		$constraints = $this->assertQuery( 'SELECT * FROM information_schema.referential_constraints' );
+		$this->assertCount( 1, $constraints );
+		$this->assertSame( 'a', $constraints[0]->TABLE_NAME );
+		$this->assertSame( 'f1', $constraints[0]->CONSTRAINT_NAME );
+	}
+
+	public function testForeignKeyDuplicateNameIsCaseInsensitive(): void {
+		$this->assertQuery( 'CREATE TABLE gp (id INT NOT NULL PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT NOT NULL PRIMARY KEY, c INT, CONSTRAINT f1 FOREIGN KEY (c) REFERENCES gp (id))' );
+		$this->assertQuery( 'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT)' );
+
+		$this->assertQueryError(
+			'ALTER TABLE t ADD CONSTRAINT F1 FOREIGN KEY (p) REFERENCES gp (id)',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'F1'"
+		);
+		$this->assertQueryError(
+			'CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, p INT, CONSTRAINT F1 FOREIGN KEY (p) REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'F1'"
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't'" )
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.tables WHERE table_name = 't2'" )
+		);
+	}
+
+	public function testForeignKeyDuplicateGeneratedName(): void {
+		$this->assertQuery( 'CREATE TABLE gp (id INT NOT NULL PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT NOT NULL PRIMARY KEY, c INT, CONSTRAINT t_ibfk_1 FOREIGN KEY (c) REFERENCES gp (id))' );
+
+		// CREATE TABLE generates t_ibfk_1, which is already used by table a.
+		$this->assertQueryError(
+			'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 't_ibfk_1'"
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.tables WHERE table_name = 't'" )
+		);
+
+		// ALTER TABLE generates t2_ibfk_1, which is already used by table a2.
+		$this->assertQuery( 'CREATE TABLE a2 (id INT NOT NULL PRIMARY KEY, c INT, CONSTRAINT t2_ibfk_1 FOREIGN KEY (c) REFERENCES gp (id))' );
+		$this->assertQuery( 'CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, p INT)' );
+		$this->assertQueryError(
+			'ALTER TABLE t2 ADD FOREIGN KEY (p) REFERENCES gp (id)',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 't2_ibfk_1'"
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 't2'" )
+		);
+	}
+
+	public function testForeignKeyDuplicateNameOnSameTable(): void {
+		$this->assertQuery( 'CREATE TABLE gp (id INT NOT NULL PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT NOT NULL PRIMARY KEY, c INT, d INT, CONSTRAINT f1 FOREIGN KEY (c) REFERENCES gp (id))' );
+
+		$this->assertQueryError(
+			'ALTER TABLE a ADD CONSTRAINT f1 FOREIGN KEY (d) REFERENCES gp (id)',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
+		);
+		$this->assertQueryError(
+			'CREATE TABLE t (id INT NOT NULL PRIMARY KEY, p INT, q INT, CONSTRAINT f1 FOREIGN KEY (p) REFERENCES gp (id), CONSTRAINT f1 FOREIGN KEY (q) REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 'f1'"
+		);
+		$this->assertCount(
+			1,
+			$this->assertQuery( "SELECT * FROM information_schema.referential_constraints WHERE table_name = 'a'" )
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.tables WHERE table_name = 't'" )
+		);
+	}
+
+	public function testForeignKeyDuplicateNameInlineReferencesInMySQL9(): void {
+		$this->engine = new WP_MySQL_On_SQLite(
+			'mysql-on-sqlite:dbname=wp',
+			null,
+			null,
+			array(
+				'sqlite_pdo'    => $this->sqlite,
+				'mysql_version' => 90000,
+			)
+		);
+
+		$this->assertQuery( 'CREATE TABLE gp (id INT PRIMARY KEY)' );
+		$this->assertQuery( 'CREATE TABLE a (id INT PRIMARY KEY, c INT, CONSTRAINT t_ibfk_1 FOREIGN KEY (c) REFERENCES gp (id))' );
+
+		$this->assertQueryError(
+			'CREATE TABLE t (id INT PRIMARY KEY, a INT REFERENCES gp (id))',
+			"SQLSTATE[HY000]: General error: 1826 Duplicate foreign key constraint name 't_ibfk_1'"
+		);
+		$this->assertSame(
+			array(),
+			$this->assertQuery( "SELECT * FROM information_schema.tables WHERE table_name = 't'" )
+		);
+	}
+
 	public function testInlineReferencesIgnored(): void {
 		$this->assertQuery( 'CREATE TABLE p (id INT PRIMARY KEY)' );
 		$this->assertQuery( 'CREATE TABLE t (id INT, a INT REFERENCES p (id))' );
