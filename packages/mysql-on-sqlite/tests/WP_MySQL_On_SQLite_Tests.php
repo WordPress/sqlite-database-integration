@@ -8846,6 +8846,27 @@ QUERY
 		}
 	}
 
+	/**
+	 * @dataProvider getLikeEscapeData
+	 */
+	public function testLikeEscapeClause( string $expression, string $expected ): void {
+		$result = $this->assertQuery( "SELECT $expression AS result" );
+		$this->assertSame( $expected, $result[0]->result );
+	}
+
+	public static function getLikeEscapeData(): array {
+		return array(
+			'escaped wildcard is literal'        => array( "'a%' LIKE 'a!%' ESCAPE '!'", '1' ),
+			'escaped wildcard does not match'    => array( "'ab' LIKE 'a!%' ESCAPE '!'", '0' ),
+			'other wildcards still match'        => array( "'a_bc' LIKE 'a!_%' ESCAPE '!'", '1' ),
+			'NOT LIKE'                           => array( "'ab' NOT LIKE 'a!%' ESCAPE '!'", '1' ),
+			'explicit backslash'                 => array( "'a%' LIKE 'a\\\\%' ESCAPE '\\\\'", '1' ),
+			'backslash is an ordinary character' => array( "'a\\\\b' LIKE 'a\\\\%' ESCAPE '!'", '1' ),
+			'empty string disables escaping'     => array( "'a\\\\b' LIKE 'a\\\\%' ESCAPE ''", '1' ),
+			'only the inner LIKE has a clause'   => array( "'1' LIKE ('a%' LIKE 'a!%' ESCAPE '!')", '1' ),
+		);
+	}
+
 	public function testLikeBinaryWithNumericPatterns(): void {
 		$this->assertSame( '1', $this->engine->query( "SELECT '123' LIKE BINARY 123" )->fetchColumn() );
 		$this->assertSame( '1', $this->engine->query( "SELECT '12.5' LIKE BINARY 12.5" )->fetchColumn() );
